@@ -66,6 +66,7 @@ export async function searchArtists(params: {
   order?: string;
   hasTag?: string;
   isDeleted?: string;
+  minPosts?: number;
   page?: number;
   limit?: number;
 }): Promise<MediaArtistsSearchResult> {
@@ -76,6 +77,7 @@ export async function searchArtists(params: {
     order: params.order || "created_at",
     hasTag: params.hasTag || "",
     isDeleted: params.isDeleted || "",
+    minPosts: params.minPosts && params.minPosts > 0 ? params.minPosts : null,
     page: params.page ?? 1,
     limit: params.limit ?? 24,
   });

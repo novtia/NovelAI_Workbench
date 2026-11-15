@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowLeft,
+  CornerDownLeft,
   ExternalLink,
   Globe,
   RefreshCw,
@@ -11,11 +12,25 @@ import { pushToast, useSession, useTabs } from "@/state";
 
 export function WebPageView() {
   const activeTab = useTabs((s) => s.tabs.find((t) => t.id === s.activeId));
+  const updateWebTabUrl = useTabs((s) => s.updateWebTabUrl);
   const setView = useSession((s) => s.setView);
   const [reloadKey, setReloadKey] = useState(0);
 
   const webUrl = normalizeWebUrl(activeTab?.webUrl || "");
   const webTitle = activeTab?.webTitle || webUrl || "网页";
+  const [draftUrl, setDraftUrl] = useState(webUrl);
+
+  useEffect(() => {
+    setDraftUrl(webUrl);
+  }, [webUrl]);
+
+  function handleNavigateUrl(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeTab) return;
+    const next = normalizeWebUrl(draftUrl);
+    if (!next) return;
+    updateWebTabUrl(activeTab.id, next);
+  }
 
   async function handleOpenExternal() {
     if (!webUrl) return;
@@ -47,9 +62,24 @@ export function WebPageView() {
             </span>
           </div>
 
-          <div className="w-addr" title={webUrl}>
-            <span className="w-addr-text">{webUrl || "未指定网址"}</span>
-          </div>
+          <form className="w-addr" onSubmit={handleNavigateUrl}>
+            <input
+              type="text"
+              className="w-addr-input"
+              spellCheck={false}
+              placeholder="输入任意网址后按回车跳转（如 https://www.pixiv.net）…"
+              value={draftUrl}
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={(e) => setDraftUrl(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="w-addr-go"
+              title="跳转到输入的网址"
+            >
+              <CornerDownLeft />
+            </button>
+          </form>
 
           <div className="w-bar-right">
             <button

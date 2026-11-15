@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { removeTabDraft } from "@/data/studio";
+import { MEDIA_STATE_KEY_PREFIX } from "./mediaStore";
 import { disposeTab, MAIN_TAB_ID, setActiveTab } from "./scoped";
 
 export type ViewId = "gallery" | "lottery" | "studio" | "media" | "history" | "settings" | "album" | "web";
@@ -42,6 +43,8 @@ type TabsState = {
   openAlbumTab: (albumId: string) => string;
   /** 在工作台内置标签栏中打开自定义网页（相同站点或网址已打开时直接切过去）。 */
   openWebTab: (site: WebTabTarget) => string;
+  /** 在当前已打开的网页标签内直接输入并跳转新网址。 */
+  updateWebTabUrl: (id: string, nextUrl: string, nextTitle?: string) => void;
 };
 
 function newTabId() {
@@ -151,6 +154,11 @@ export const useTabs = create<TabsState>((set, get) => {
       const rest = tabs.filter((t) => t.id !== id);
       disposeTab(id);
       removeTabDraft(id);
+      try {
+        localStorage.removeItem(`${MEDIA_STATE_KEY_PREFIX}:${id}`);
+      } catch {
+        /* ignore */
+      }
       if (!rest.length) {
         const fresh = newTabId();
         commit({ tabs: [{ id: fresh, view: "gallery" }], activeId: fresh });
@@ -228,6 +236,29 @@ export const useTabs = create<TabsState>((set, get) => {
       next.splice(at < 0 ? next.length : at + 1, 0, newTab);
       commit({ tabs: next, activeId: id });
       return id;
+    },
+    updateWebTabUrl: (id, nextUrl, nextTitle) => {
+      const rawUrl = (nextUrl || "").trim();
+      if (!rawUrl) return;
+      const webUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+      const fallbackTitle =
+        (nextTitle || "").trim() ||
+        webUrl.replace(/^https?:\/\//i, "").split("/")[0] ||
+        webUrl;
+      const { tabs, activeId } = get();
+      if (!tabs.some((t) => t.id === id && t.view === "web")) return;
+      commit({
+        tabs: tabs.map((t) =>
+          t.id === id
+            ? {
+                ...t,
+                webUrl,
+                webTitle: nextTitle?.trim() || t.webTitle || fallbackTitle,
+              }
+            : t,
+        ),
+        activeId,
+      });
     },
   };
 });

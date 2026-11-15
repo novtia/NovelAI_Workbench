@@ -1,14 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
-  ChevronLeft,
-  ChevronRight,
   Copy,
   ExternalLink,
   Images,
   Search,
   ShoppingBasket,
+  SlidersHorizontal,
   UserPlus,
   X,
 } from "lucide-react";
@@ -28,8 +27,13 @@ import {
   useBasketActions,
   useMediaArtistPreviewQuery,
   useMediaStore,
-  type MediaArtistOrder,
 } from "@/state";
+import {
+  ArtistFilterDialog,
+  countActiveArtistFilters,
+  type ArtistFilterDraft,
+} from "./ArtistFilterDialog";
+import { MediaPager } from "./MediaPager";
 
 function ArtistCard({
   artist,
@@ -43,7 +47,7 @@ function ArtistCard({
   onOpenDetail: () => void;
 }) {
   // 自动为该画师抓取 1 张代表作品图（解决原版 Danbooru 画师列表无图痛点）
-  const previewQ = useMediaArtistPreviewQuery(artist.name, artist.postCount > 0);
+  const previewQ = useMediaArtistPreviewQuery(artist.name, true);
   const previewPost = previewQ.data?.post || artist.previewPost || null;
   const thumbUrl = previewPost
     ? mediaProxyImageUrl(
@@ -106,7 +110,7 @@ function ArtistCard({
             loading="lazy"
             decoding="async"
           />
-        ) : previewQ.isLoading && artist.postCount > 0 ? (
+        ) : previewQ.isLoading ? (
           <div className="m-db-artist-placeholder">
             <div className="m-spinner" />
             <span>正在抓取代表图…</span>
@@ -231,39 +235,75 @@ export function DanbooruArtistsView({
   const artistOrder = useMediaStore((s) => s.artistOrder);
   const artistHasTag = useMediaStore((s) => s.artistHasTag);
   const artistDeleted = useMediaStore((s) => s.artistDeleted);
+  const artistMinPosts = useMediaStore((s) => s.artistMinPosts);
+  const artistOnlyHasAlias = useMediaStore((s) => s.artistOnlyHasAlias);
+  const artistOnlyHasUrls = useMediaStore((s) => s.artistOnlyHasUrls);
+  const artistExcludeInLib = useMediaStore((s) => s.artistExcludeInLib);
   const artistPage = useMediaStore((s) => s.artistPage);
   const submitArtistSearch = useMediaStore((s) => s.submitArtistSearch);
+  const resetArtistFilters = useMediaStore((s) => s.resetArtistFilters);
   const setArtistPage = useMediaStore((s) => s.setArtistPage);
   const openArtistDetail = useMediaStore((s) => s.openArtistDetail);
 
   const [draftName, setDraftName] = useState(artistQuery);
   const [draftUrl, setDraftUrl] = useState(artistUrlQuery);
-  const [draftOrder, setDraftOrder] = useState<MediaArtistOrder>(artistOrder);
-  const [draftHasTag, setDraftHasTag] = useState<"" | "true" | "false">(artistHasTag);
-  const [draftDeleted, setDraftDeleted] = useState<"" | "true" | "false">(artistDeleted);
+  const [filterOpen, setFilterOpen] = useState(false);
 
   useEffect(() => {
     setDraftName(artistQuery);
     setDraftUrl(artistUrlQuery);
-    setDraftOrder(artistOrder);
-    setDraftHasTag(artistHasTag);
-    setDraftDeleted(artistDeleted);
-  }, [artistQuery, artistUrlQuery, artistOrder, artistHasTag, artistDeleted]);
+  }, [artistQuery, artistUrlQuery]);
+
+  const filterValue: ArtistFilterDraft = useMemo(
+    () => ({
+      minPosts: artistMinPosts,
+      order: artistOrder,
+      hasTag: artistHasTag,
+      isDeleted: artistDeleted,
+      onlyHasAlias: artistOnlyHasAlias,
+      onlyHasUrls: artistOnlyHasUrls,
+      excludeInLib: artistExcludeInLib,
+    }),
+    [
+      artistMinPosts,
+      artistOrder,
+      artistHasTag,
+      artistDeleted,
+      artistOnlyHasAlias,
+      artistOnlyHasUrls,
+      artistExcludeInLib,
+    ],
+  );
+  const activeFilterCount = countActiveArtistFilters(filterValue);
+
+  const visibleArtists = useMemo(() => {
+    return artists.filter((a) => {
+      if (artistMinPosts > 0 && a.postCount <= artistMinPosts) return false;
+      if (artistOnlyHasAlias && (!a.otherNames || a.otherNames.length === 0)) return false;
+      if (artistOnlyHasUrls && (!a.urls || a.urls.length === 0)) return false;
+      if (artistExcludeInLib && singleArtistKeys.has(tagKey(a.name))) return false;
+      return true;
+    });
+  }, [
+    artists,
+    artistMinPosts,
+    artistOnlyHasAlias,
+    artistOnlyHasUrls,
+    artistExcludeInLib,
+    singleArtistKeys,
+  ]);
 
   function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     submitArtistSearch({
       name: draftName,
       url: draftUrl,
-      order: draftOrder,
-      hasTag: draftHasTag,
-      isDeleted: draftDeleted,
     });
   }
 
   return (
     <div className="m-artists-page">
-      {/* 顶部 Danbooru Artists 搜索筛选面板（还原并强化截图中的 Name / URL / Deleted? / Has tag? / Order） */}
+      {/* 顶部 Danbooru Artists 搜索栏 + 筛选弹窗按钮 */}
       <form className="m-artists-filter-bar" onSubmit={onSubmit}>
         <div className="m-af-field">
           <label>画师名 / 别名 (Name)</label>
@@ -315,66 +355,128 @@ export function DanbooruArtistsView({
           </div>
         </div>
 
-        <div className="m-af-field small">
-          <label>排序 (Order)</label>
-          <select
-            value={draftOrder}
-            onChange={(e) => {
-              const v = e.target.value as MediaArtistOrder;
-              setDraftOrder(v);
-              submitArtistSearch({ order: v });
-            }}
-          >
-            <option value="created_at">最新收录 (Recently created)</option>
-            <option value="updated_at">最近更新 (Last updated)</option>
-            <option value="post_count">作品最多 (Most posts)</option>
-            <option value="name">按名称 (Name)</option>
-          </select>
-        </div>
-
-        <div className="m-af-field small">
-          <label>有作品 (Has tag?)</label>
-          <select
-            value={draftHasTag}
-            onChange={(e) => {
-              const v = e.target.value as "" | "true" | "false";
-              setDraftHasTag(v);
-              submitArtistSearch({ hasTag: v });
-            }}
-          >
-            <option value="">全部</option>
-            <option value="true">有作品 (&gt;0)</option>
-            <option value="false">无作品 (0)</option>
-          </select>
-        </div>
-
-        <div className="m-af-field small">
-          <label>状态 (Deleted?)</label>
-          <select
-            value={draftDeleted}
-            onChange={(e) => {
-              const v = e.target.value as "" | "true" | "false";
-              setDraftDeleted(v);
-              submitArtistSearch({ isDeleted: v });
-            }}
-          >
-            <option value="false">正常</option>
-            <option value="">全部</option>
-            <option value="true">已删除</option>
-          </select>
-        </div>
+        <button
+          type="button"
+          className={`btn m-af-filter-btn${activeFilterCount > 0 ? " active" : ""}`}
+          onClick={() => setFilterOpen(true)}
+        >
+          <SlidersHorizontal />
+          <span>筛选</span>
+          {activeFilterCount > 0 ? (
+            <span className="m-af-filter-badge">{activeFilterCount}</span>
+          ) : null}
+        </button>
 
         <button type="submit" className="btn btn-primary m-af-submit">
           搜索画师
         </button>
       </form>
 
+      {/* 已生效筛选条件快捷摘要条 */}
+      {activeFilterCount > 0 ? (
+        <div className="m-af-active-chips">
+          <span className="m-af-chips-label">当前筛选：</span>
+          {artistMinPosts > 0 ? (
+            <button
+              type="button"
+              className="m-af-chip"
+              title="点击移除该筛选"
+              onClick={() => submitArtistSearch({ minPosts: 0 })}
+            >
+              <span>画师图 &gt; {artistMinPosts}</span>
+              <X />
+            </button>
+          ) : null}
+          {artistOrder !== "created_at" ? (
+            <button
+              type="button"
+              className="m-af-chip"
+              title="点击恢复默认排序"
+              onClick={() => submitArtistSearch({ order: "created_at" })}
+            >
+              <span>
+                排序：
+                {artistOrder === "post_count"
+                  ? "作品最多"
+                  : artistOrder === "updated_at"
+                    ? "最近更新"
+                    : "按名称"}
+              </span>
+              <X />
+            </button>
+          ) : null}
+          {artistHasTag !== "true" ? (
+            <button
+              type="button"
+              className="m-af-chip"
+              title="点击恢复只看有作品"
+              onClick={() => submitArtistSearch({ hasTag: "true" })}
+            >
+              <span>{artistHasTag === "false" ? "无作品 (0)" : "包含无作品画师"}</span>
+              <X />
+            </button>
+          ) : null}
+          {artistDeleted !== "false" ? (
+            <button
+              type="button"
+              className="m-af-chip"
+              title="点击恢复正常画师"
+              onClick={() => submitArtistSearch({ isDeleted: "false" })}
+            >
+              <span>{artistDeleted === "true" ? "仅已删除" : "包含已删除"}</span>
+              <X />
+            </button>
+          ) : null}
+          {artistOnlyHasAlias ? (
+            <button
+              type="button"
+              className="m-af-chip"
+              onClick={() => submitArtistSearch({ onlyHasAlias: false })}
+            >
+              <span>有别名/译名</span>
+              <X />
+            </button>
+          ) : null}
+          {artistOnlyHasUrls ? (
+            <button
+              type="button"
+              className="m-af-chip"
+              onClick={() => submitArtistSearch({ onlyHasUrls: false })}
+            >
+              <span>有主页外链</span>
+              <X />
+            </button>
+          ) : null}
+          {artistExcludeInLib ? (
+            <button
+              type="button"
+              className="m-af-chip"
+              onClick={() => submitArtistSearch({ excludeInLib: false })}
+            >
+              <span>未入单画师库</span>
+              <X />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="m-af-chip-reset"
+            onClick={() => resetArtistFilters()}
+          >
+            清空全部
+          </button>
+        </div>
+      ) : null}
+
       {/* 画师卡片宫格列表（每位画师自动抓取 1 张代表作品图 + 作品数 + 别名） */}
       {loading && artists.length === 0 ? (
         <div className="m-state-card">
           <div className="m-spinner" />
           <h3>正在读取 Danbooru 画师列表…</h3>
-          <p>正在同步画师名、作品数、别名与代表作品图</p>
+          <p>
+            {artistMinPosts > 0
+              ? `正在筛选作品数 > ${artistMinPosts} 张的画师并同步代表作品图…`
+              : "正在同步画师名、作品数、别名与代表作品图"}
+          </p>
         </div>
       ) : error ? (
         <div className="m-state-card error">
@@ -386,15 +488,26 @@ export function DanbooruArtistsView({
             </button>
           </div>
         </div>
-      ) : artists.length === 0 ? (
+      ) : visibleArtists.length === 0 ? (
         <div className="m-state-card">
           <h3>没有找到匹配的画师</h3>
-          <p>试试更换画师名称、别名或清空筛选条件。</p>
+          <p>试试调整筛选条件、降低作品数门槛或清空搜索关键词。</p>
+          {activeFilterCount > 0 ? (
+            <div className="m-state-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => resetArtistFilters()}
+              >
+                重置筛选条件
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <>
           <div className="m-db-artists-grid">
-            {artists.map((artist) => (
+            {visibleArtists.map((artist) => (
               <ArtistCard
                 key={artist.id}
                 artist={artist}
@@ -405,27 +518,37 @@ export function DanbooruArtistsView({
             ))}
           </div>
 
-          <div className="m-bottom-pager">
-            <button
-              type="button"
-              className="btn"
-              disabled={artistPage <= 1 || loading}
-              onClick={() => setArtistPage(artistPage - 1)}
-            >
-              <ChevronLeft /> 上一页
-            </button>
-            <span className="m-page-num">第 {artistPage} 页</span>
-            <button
-              type="button"
-              className="btn"
-              disabled={!hasMore || loading}
-              onClick={() => setArtistPage(artistPage + 1)}
-            >
-              下一页 <ChevronRight />
-            </button>
-          </div>
+          <MediaPager
+            page={artistPage}
+            hasMore={hasMore}
+            loading={loading}
+            variant="bottom"
+            onPageChange={setArtistPage}
+          />
         </>
       )}
+
+      <ArtistFilterDialog
+        open={filterOpen}
+        value={filterValue}
+        onClose={() => setFilterOpen(false)}
+        onApply={(next) => {
+          submitArtistSearch({
+            minPosts: next.minPosts,
+            order: next.order,
+            hasTag: next.hasTag,
+            isDeleted: next.isDeleted,
+            onlyHasAlias: next.onlyHasAlias,
+            onlyHasUrls: next.onlyHasUrls,
+            excludeInLib: next.excludeInLib,
+          });
+          setFilterOpen(false);
+        }}
+        onReset={() => {
+          resetArtistFilters();
+          setFilterOpen(false);
+        }}
+      />
     </div>
   );
 }

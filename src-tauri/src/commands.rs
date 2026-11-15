@@ -781,6 +781,7 @@ pub async fn media_search_artists(
     order: Option<String>,
     has_tag: Option<String>,
     is_deleted: Option<String>,
+    min_posts: Option<i64>,
     page: Option<i64>,
     limit: Option<i64>,
 ) -> R {
@@ -793,6 +794,7 @@ pub async fn media_search_artists(
             order.as_deref().unwrap_or("created_at"),
             has_tag.as_deref().unwrap_or(""),
             is_deleted.as_deref().unwrap_or(""),
+            min_posts,
             page.unwrap_or(1),
             limit.unwrap_or(20),
         )

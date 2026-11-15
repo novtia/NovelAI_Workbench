@@ -159,10 +159,12 @@ mod tests {
             "group_name": "",
             "is_deleted": false,
             "updated_at": "2026-11-14T20:00:00.000-05:00",
+            "tag": { "post_count": 42 },
             "urls": [{ "url": "https://www.pixiv.net/users/12345", "is_active": true }]
         }))
         .expect("parse artist");
         assert_eq!(artist.name, "shuanggan_kan");
+        assert_eq!(artist.post_count, 42);
         assert_eq!(artist.other_names, vec!["双柑kan"]);
         assert_eq!(artist.urls, vec!["https://www.pixiv.net/users/12345"]);
 

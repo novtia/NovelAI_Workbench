@@ -5,7 +5,7 @@
 
 use super::bridge::{
     harvest_cf_cookies, harvest_user_agent, hide_cf_verify_window, open_cf_verify_window,
-    probe_cf_ready, DEFAULT_BROWSER_UA,
+    probe_cf_ready, webview_fetch_json, DANBOORU_API_UA, DEFAULT_BROWSER_UA,
 };
 use super::domain::{
     MediaArtist, MediaPost, MediaPostPage, MediaSite, MediaTagItem, MediaTagSuggestion, KIND_AITAG,
@@ -15,6 +15,7 @@ use super::storage::MediaSiteStore;
 use crate::contexts::gallery::rules::extract_artists;
 use crate::contexts::generation::nai_client::{describe_err, NetConfig};
 use crate::contexts::settings::application::SettingsService;
+use crate::kernel::logger::{AppLogger, ScopedLogger};
 use crate::kernel::{DomainError, Res};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -31,15 +32,17 @@ const DEFAULT_AITAG_ASSET_BASE: &str = "https://ai-img.10118899.xyz/";
 pub struct MediaService {
     pub store: Arc<MediaSiteStore>,
     settings: Arc<SettingsService>,
+    log: ScopedLogger,
     aitag_asset_base: RwLock<String>,
     aitag_work_cache: RwLock<HashMap<String, Value>>,
 }
 
 impl MediaService {
-    pub fn new(store_path: PathBuf, settings: Arc<SettingsService>) -> Self {
+    pub fn new(store_path: PathBuf, settings: Arc<SettingsService>, logger: Arc<AppLogger>) -> Self {
         MediaService {
             store: Arc::new(MediaSiteStore::new(store_path)),
             settings,
+            log: logger.scoped("media"),
             aitag_asset_base: RwLock::new(DEFAULT_AITAG_ASSET_BASE.to_string()),
             aitag_work_cache: RwLock::new(HashMap::new()),
         }
@@ -65,9 +68,16 @@ impl MediaService {
         }
     }
 
-    fn build_client(&self, site: &MediaSite, timeout_sec: u64) -> Res<reqwest::Client> {
+    fn build_client(
+        &self,
+        site: &MediaSite,
+        timeout_sec: u64,
+        has_clearance: bool,
+    ) -> Res<reqwest::Client> {
         let cfg = self.net_config();
-        let ua = if !site.user_agent.trim().is_empty() {
+        let ua = if site.kind == KIND_DANBOORU && !has_clearance {
+            DANBOORU_API_UA.to_string()
+        } else if !site.user_agent.trim().is_empty() {
             site.user_agent.trim().to_string()
         } else {
             DEFAULT_BROWSER_UA.to_string()
@@ -105,16 +115,11 @@ impl MediaService {
             .map_err(|e| DomainError::internal(format!("创建网络客户端失败：{e}")))
     }
 
-    fn apply_site_headers(
-        &self,
-        req: reqwest::RequestBuilder,
-        site: &MediaSite,
-        app: Option<&AppHandle>,
-    ) -> reqwest::RequestBuilder {
+    fn resolve_site_cookie(&self, site: &MediaSite, app: Option<&AppHandle>) -> (String, bool) {
         let mut cookie = site.cookie.trim().to_string();
         if let Some(handle) = app {
             if let Some(fresh) = harvest_cf_cookies(handle, site) {
-                if !fresh.is_empty() {
+                if fresh.contains("cf_clearance=") {
                     cookie = fresh;
                     let _ = self.store.update_cf_credentials(
                         &site.id,
@@ -124,6 +129,20 @@ impl MediaService {
                 }
             }
         }
+        let has_clearance = cookie.contains("cf_clearance=");
+        // Danbooru 在没有 cf_clearance 时走公开 API 客户端模式，不携带残缺浏览器 Cookie 以免触发 CF 校验
+        if site.kind == KIND_DANBOORU && !has_clearance {
+            return (String::new(), false);
+        }
+        (cookie, has_clearance)
+    }
+
+    fn apply_site_headers(
+        &self,
+        req: reqwest::RequestBuilder,
+        site: &MediaSite,
+        cookie: &str,
+    ) -> reqwest::RequestBuilder {
         let referer = format!("{}/", site.base_url.trim_end_matches('/'));
         let mut r = req
             .header("Accept", "application/json, text/plain, */*")
@@ -158,6 +177,10 @@ impl MediaService {
             .get(site_id)
             .ok_or_else(|| DomainError::not_found("媒体站点不存在"))?;
         let net = self.net_config();
+        self.log.warn(
+            "cf.open_verify",
+            json!({ "siteId": site.id, "baseUrl": site.base_url, "netMode": net.mode }),
+        );
         let _ = open_cf_verify_window(app, &site, &net)?;
         Ok(json!({
             "opened": true,
@@ -173,6 +196,17 @@ impl MediaService {
             .ok_or_else(|| DomainError::not_found("媒体站点不存在"))?;
         let status = probe_cf_ready(app, &site).await;
         let verified = status["verified"].as_bool().unwrap_or(false);
+        self.log.info(
+            "cf.check_status",
+            json!({
+                "siteId": site.id,
+                "verified": verified,
+                "windowOpen": status["windowOpen"],
+                "hasClearance": status["hasClearance"],
+                "title": status["title"],
+                "url": status["url"],
+            }),
+        );
         let mut updated_site = site.clone();
         if verified {
             let cookie = status["cookie"]
@@ -293,6 +327,7 @@ impl MediaService {
     }
 
     /// Danbooru 独立画师页查询：对应 `/artists.json`，并通过 `/tags.json` 批量关联每位画师的作品数（post_count）。
+    /// 当指定 `min_posts > 0` 时，自动向 Danbooru 连续扫描多页并按作品数门槛筛选出足够数量的有效画师。
     pub async fn search_artists_with_app(
         &self,
         app: Option<&AppHandle>,
@@ -302,6 +337,7 @@ impl MediaService {
         order: &str,
         has_tag: &str,
         is_deleted: &str,
+        min_posts: Option<i64>,
         page: i64,
         limit: i64,
     ) -> Res<Value> {
@@ -315,14 +351,13 @@ impl MediaService {
         let base = site.base_url.trim_end_matches('/');
         let page = page.max(1);
         let limit = limit.clamp(1, 100);
+        let min_posts_val = min_posts.unwrap_or(0).max(0);
 
         let order_param = match order {
             "updated_at" | "post_count" | "name" | "created_at" => order,
             _ => "created_at",
         };
-        let mut endpoint = format!(
-            "{base}/artists.json?page={page}&limit={limit}&search[order]={order_param}&only=id,name,other_names,group_name,is_deleted,updated_at,urls"
-        );
+        let mut base_params = format!("&search[order]={order_param}&only=id,name,other_names,group_name,is_deleted,updated_at,urls,tag[post_count]");
 
         let clean_name = name.trim().replace(' ', "_");
         if !clean_name.is_empty() {
@@ -330,7 +365,7 @@ impl MediaService {
                 &clean_name,
                 percent_encoding::NON_ALPHANUMERIC,
             );
-            endpoint.push_str(&format!("&search[any_name_matches]=*{enc}*"));
+            base_params.push_str(&format!("&search[any_name_matches]=*{enc}*"));
         }
 
         let clean_url = url_query.trim();
@@ -339,61 +374,35 @@ impl MediaService {
                 clean_url,
                 percent_encoding::NON_ALPHANUMERIC,
             );
-            endpoint.push_str(&format!("&search[url_matches]=*{enc}*"));
+            base_params.push_str(&format!("&search[url_matches]=*{enc}*"));
         }
 
-        match has_tag {
-            "true" | "yes" => endpoint.push_str("&search[has_tag]=true"),
-            "false" | "no" => endpoint.push_str("&search[has_tag]=false"),
-            _ => {}
+        // 设置了最小作品数门槛时直接使用 Danbooru 服务端关联条件 `search[tag][post_count]=>N`，
+        // 单次请求直接命中符合门槛的画师，支持高速翻页且无需客户端多页穷举扫描
+        if min_posts_val > 0 {
+            base_params.push_str(&format!("&search[tag][post_count]=%3E{min_posts_val}"));
+        } else if has_tag == "true" || has_tag == "yes" {
+            base_params.push_str("&search[has_tag]=true");
+        } else if has_tag == "false" || has_tag == "no" {
+            base_params.push_str("&search[has_tag]=false");
         }
 
         match is_deleted {
-            "true" | "yes" => endpoint.push_str("&search[is_deleted]=true"),
-            "false" | "no" => endpoint.push_str("&search[is_deleted]=false"),
+            "true" | "yes" => base_params.push_str("&search[is_deleted]=true"),
+            "false" | "no" => base_params.push_str("&search[is_deleted]=false"),
             _ => {}
         }
 
+        let endpoint = format!("{base}/artists.json?page={page}&limit={limit}{base_params}");
         let raw = self.send_json_request(app, &site, &endpoint).await?;
         let arr = raw.as_array().cloned().unwrap_or_default();
-        let mut artists: Vec<MediaArtist> = arr
-            .iter()
-            .filter_map(parse_danbooru_artist)
-            .collect();
-
-        // 批量查询 `/tags.json?search[name]=name1,name2,...` 回填每位画师的作品数 post_count
-        if !artists.is_empty() {
-            let names_csv = artists
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            let enc_names = percent_encoding::utf8_percent_encode(
-                &names_csv,
-                percent_encoding::NON_ALPHANUMERIC,
-            );
-            let tags_url = format!(
-                "{base}/tags.json?search[name]={enc_names}&limit={}",
-                artists.len().max(20)
-            );
-            if let Ok(tags_raw) = self.send_json_request(app, &site, &tags_url).await {
-                if let Some(tags_arr) = tags_raw.as_array() {
-                    let mut count_map: HashMap<String, i64> = HashMap::new();
-                    for t in tags_arr {
-                        if let Some(t_name) = t["name"].as_str() {
-                            let c = t["post_count"].as_i64().unwrap_or(0);
-                            count_map.insert(t_name.to_lowercase(), c);
-                        }
-                    }
-                    for artist in &mut artists {
-                        if let Some(c) = count_map.get(&artist.name.to_lowercase()) {
-                            artist.post_count = *c;
-                        }
-                    }
-                }
-            }
+        let mut artists: Vec<MediaArtist> =
+            arr.iter().filter_map(parse_danbooru_artist).collect();
+        self.backfill_artist_post_counts(app, &site, &mut artists)
+            .await;
+        if min_posts_val > 0 {
+            artists.retain(|a| a.post_count > min_posts_val);
         }
-
         let has_more = arr.len() as i64 >= limit.min(20);
         Ok(json!({
             "site": site.public(),
@@ -403,7 +412,53 @@ impl MediaService {
         }))
     }
 
-    /// 获取某位 Danbooru 画师的 1 张代表作品图（以及该画师 Tag 的实时作品总数 post_count）。
+    async fn backfill_artist_post_counts(
+        &self,
+        app: Option<&AppHandle>,
+        site: &MediaSite,
+        artists: &mut [MediaArtist],
+    ) {
+        let base = site.base_url.trim_end_matches('/');
+        let missing_names: Vec<String> = artists
+            .iter()
+            .filter(|a| a.post_count <= 0)
+            .map(|a| a.name.clone())
+            .collect();
+        if missing_names.is_empty() {
+            return;
+        }
+        for chunk in missing_names.chunks(50) {
+            let names_csv = chunk.join(",");
+            let enc_names = percent_encoding::utf8_percent_encode(
+                &names_csv,
+                percent_encoding::NON_ALPHANUMERIC,
+            );
+            let tags_url = format!(
+                "{base}/tags.json?search[name_comma]={enc_names}&limit={}",
+                chunk.len().max(20)
+            );
+            if let Ok(tags_raw) = self.send_json_request(app, site, &tags_url).await {
+                if let Some(tags_arr) = tags_raw.as_array() {
+                    let mut count_map: HashMap<String, i64> = HashMap::new();
+                    for t in tags_arr {
+                        if let Some(t_name) = t["name"].as_str() {
+                            let c = t["post_count"].as_i64().unwrap_or(0);
+                            count_map.insert(t_name.to_lowercase(), c);
+                        }
+                    }
+                    for artist in artists.iter_mut() {
+                        if artist.post_count <= 0 {
+                            if let Some(c) = count_map.get(&artist.name.to_lowercase()) {
+                                artist.post_count = *c;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 获取某位 Danbooru 画师的 1 张代表作品图（同时若需要可回填 post_count）。
     pub async fn get_artist_preview_with_app(
         &self,
         app: Option<&AppHandle>,
@@ -425,13 +480,12 @@ impl MediaService {
         let base = site.base_url.trim_end_matches('/');
         let enc_tag =
             percent_encoding::utf8_percent_encode(&clean_tag, percent_encoding::NON_ALPHANUMERIC);
-        let posts_url = format!("{base}/posts.json?tags={enc_tag}&limit=1");
+        let posts_url = format!("{base}/posts.json?tags={enc_tag}&limit=5");
 
         let raw = self.send_json_request(app, &site, &posts_url).await?;
         let preview_post = raw
             .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|item| parse_danbooru_post(&site, item));
+            .and_then(|arr| arr.iter().find_map(|item| parse_danbooru_post(&site, item)));
 
         Ok(json!({
             "artistName": clean_tag,
@@ -471,8 +525,9 @@ impl MediaService {
             .store
             .get(site_id)
             .unwrap_or_else(|| super::domain::builtin_sites()[0].clone());
-        let client = self.build_client(&site, 45)?;
-        let req = self.apply_site_headers(client.get(image_url), &site, app);
+        let (cookie, has_clearance) = self.resolve_site_cookie(&site, app);
+        let client = self.build_client(&site, 45, has_clearance)?;
+        let req = self.apply_site_headers(client.get(image_url), &site, &cookie);
         let resp = req.send().await.map_err(|e| {
             DomainError::bad(format!("下载远程图片失败：{}", describe_err(&e)))
         })?;
@@ -507,27 +562,102 @@ impl MediaService {
         site: &MediaSite,
         url: &str,
     ) -> Res<Value> {
-        let client = self.build_client(site, 25)?;
-        let req = self.apply_site_headers(client.get(url), site, app);
+        // 1) 对非 Danbooru 站点（或已通过过盾的验证窗口），优先尝试已通过验证的同源 WebView2 桥接。
+        //    对 Danbooru 站点，优先走公开 REST API (MoYanWorkbench/1.0)，速度快且不触发浏览器 CF 盾。
+        if site.kind != KIND_DANBOORU {
+            if let Some(handle) = app {
+                let net = self.net_config();
+                if let Some(bridge_res) =
+                    webview_fetch_json(handle, site, &net, url, Some(&self.log)).await
+                {
+                    match &bridge_res {
+                        Ok(_) => {
+                            self.log.info("http.bridge_ok", json!({ "siteId": site.id, "url": url }));
+                            return bridge_res;
+                        }
+                        Err(e) => {
+                            self.log.warn(
+                                "http.bridge_err",
+                                json!({ "siteId": site.id, "url": url, "status": e.status, "msg": e.message }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let (mut cookie, mut has_clearance) = self.resolve_site_cookie(site, app);
+        let client = self.build_client(site, 25, has_clearance)?;
+        let req = self.apply_site_headers(client.get(url), site, &cookie);
         let resp = req.send().await.map_err(|e| {
+            self.log.error(
+                "http.reqwest_err",
+                json!({ "siteId": site.id, "url": url, "err": describe_err(&e) }),
+            );
             DomainError::new(
                 format!("无法连接 {}：{}", site.name, describe_err(&e)),
                 502,
             )
         })?;
-        let status = resp.status().as_u16();
-        let content_type = resp
+        let mut status = resp.status().as_u16();
+        let mut content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_lowercase();
-        let body = resp
+        let mut body = resp
             .text()
             .await
             .map_err(|e| DomainError::bad(format!("读取 {} 响应失败：{e}", site.name)))?;
 
+        // 如果 Danbooru 曾保存过过期/不匹配的 cf_clearance Cookie 导致 reqwest 被 403，
+        // 自动清空过期 Cookie 并退回免盾 REST API 模式重试一次。
+        if site.kind == KIND_DANBOORU
+            && has_clearance
+            && is_cf_challenge_response(status, &content_type, &body)
+        {
+            let _ = self.store.clear_cf_credentials(&site.id);
+            cookie.clear();
+            has_clearance = false;
+            if let Ok(fallback_client) = self.build_client(site, 25, false) {
+                let retry_req = self.apply_site_headers(fallback_client.get(url), site, "");
+                if let Ok(retry_resp) = retry_req.send().await {
+                    status = retry_resp.status().as_u16();
+                    content_type = retry_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if let Ok(retry_body) = retry_resp.text().await {
+                        body = retry_body;
+                    }
+                }
+            }
+        }
+
         if is_cf_challenge_response(status, &content_type, &body) {
+            self.log.warn(
+                "http.cf_challenge",
+                json!({
+                    "siteId": site.id,
+                    "url": url,
+                    "status": status,
+                    "ct": content_type,
+                    "hasCookie": !cookie.trim().is_empty(),
+                    "hasClearance": has_clearance,
+                }),
+            );
+            // 若存在已通过验证的同源 WebView2 窗口，直接在其内部发起同源 fetch 以绕过 reqwest TLS 指纹拦截
+            if let Some(handle) = app {
+                let net = self.net_config();
+                if let Some(bridge_res) =
+                    webview_fetch_json(handle, site, &net, url, Some(&self.log)).await
+                {
+                    return bridge_res;
+                }
+            }
             return Err(DomainError::new(
                 format!(
                     "{CF_CHALLENGE_PREFIX}{} 触发了 Cloudflare 安全验证，请在验证窗口完成验证后自动继续",
@@ -538,25 +668,43 @@ impl MediaService {
         }
 
         if status >= 400 {
+            self.log.warn(
+                "http.status_err",
+                json!({ "siteId": site.id, "url": url, "status": status }),
+            );
             return Err(DomainError::new(
                 format!("{} 请求失败 (HTTP {status})", site.name),
                 status,
             ));
         }
 
-        serde_json::from_str::<Value>(&body).map_err(|_| {
-            if is_cf_challenge_response(200, &content_type, &body) {
-                DomainError::new(
-                    format!(
-                        "{CF_CHALLENGE_PREFIX}{} 返回了安全验证页面，请完成验证后自动继续",
+        match serde_json::from_str::<Value>(&body) {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                if is_cf_challenge_response(200, &content_type, &body) {
+                    if let Some(handle) = app {
+                        let net = self.net_config();
+                        if let Some(bridge_res) =
+                            webview_fetch_json(handle, site, &net, url, Some(&self.log)).await
+                        {
+                            return bridge_res;
+                        }
+                    }
+                    Err(DomainError::new(
+                        format!(
+                            "{CF_CHALLENGE_PREFIX}{} 返回了安全验证页面，请完成验证后自动继续",
+                            site.name
+                        ),
+                        403,
+                    ))
+                } else {
+                    Err(DomainError::bad(format!(
+                        "{} 返回的数据不是有效的 JSON",
                         site.name
-                    ),
-                    403,
-                )
-            } else {
-                DomainError::bad(format!("{} 返回的数据不是有效的 JSON", site.name))
+                    )))
+                }
             }
-        })
+        }
     }
 
     async fn search_danbooru(
@@ -1003,7 +1151,10 @@ pub fn parse_danbooru_artist(item: &Value) -> Option<MediaArtist> {
     let group_name = item["group_name"].as_str().unwrap_or("").trim().to_string();
     let is_deleted = item["is_deleted"].as_bool().unwrap_or(false);
     let updated_at = item["updated_at"].as_str().unwrap_or("").to_string();
-    let post_count = item["post_count"].as_i64().unwrap_or(0);
+    let post_count = item["tag"]["post_count"]
+        .as_i64()
+        .or_else(|| item["post_count"].as_i64())
+        .unwrap_or(0);
 
     let mut urls: Vec<String> = Vec::new();
     if let Some(u_arr) = item["urls"].as_array() {

@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Check,
-  ChevronLeft,
-  ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
   Heart,
@@ -33,6 +33,7 @@ import {
   useStudioStore,
   useTabs,
 } from "@/state";
+import { MediaPager } from "./MediaPager";
 
 export function DanbooruArtistDetailView({
   artist,
@@ -59,6 +60,45 @@ export function DanbooruArtistDetailView({
   const { add: addToBasket } = useBasketActions();
   const qc = useQueryClient();
   const [grabbingPostId, setGrabbingPostId] = useState<string | null>(null);
+
+  // 向下滚动后，顶部信息卡保持文档流原始高度不变（绝不改变 scrollHeight），
+  // 同时在滚动容器顶部平滑浮出紧凑悬浮导航栏，彻底杜绝吸顶高度缩减导致的 scrollTop 临界闪烁死循环
+  const rootRef = useRef<HTMLDivElement>(null);
+  const heroRef = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(false);
+  const [expandedInCompact, setExpandedInCompact] = useState(false);
+
+  useEffect(() => {
+    const el = rootRef.current;
+    const scroller = el?.closest(".m-feed-scroll") as HTMLElement | null;
+    if (!scroller) return;
+
+    const update = () => {
+      const top = scroller.scrollTop;
+      const heroHeight = heroRef.current?.offsetHeight || 110;
+      const enterThreshold = Math.max(72, heroHeight - 24);
+      const exitThreshold = Math.max(24, enterThreshold - 36);
+      setCompact((prev) => {
+        if (!prev && top > enterThreshold) return true;
+        if (prev && top < exitThreshold) return false;
+        return prev;
+      });
+    };
+    update();
+    scroller.addEventListener("scroll", update, { passive: true });
+    return () => scroller.removeEventListener("scroll", update);
+  }, [artist.name, page]);
+
+  useEffect(() => {
+    if (!compact) setExpandedInCompact(false);
+  }, [compact]);
+
+  const totalPages =
+    artist.postCount > 0 ? Math.ceil(artist.postCount / 40) : null;
+  const hasExtraMeta = Boolean(
+    (artist.otherNames && artist.otherNames.length > 0) ||
+      (artist.urls && artist.urls.length > 0),
+  );
 
   async function handleGrabPostAsRepresentative(post: MediaPost) {
     if (grabbingPostId) return;
@@ -100,51 +140,241 @@ export function DanbooruArtistDetailView({
   }
 
   return (
-    <div className="m-artist-detail-page">
-      {/* 画师详细页头部信息卡 */}
-      <div className="m-ad-hero">
+    <div className="m-artist-detail-page" ref={rootRef}>
+      {/* 滚动吸顶悬浮层：通过 height: 0 零高度粘性锚点悬浮在视口顶部，完全不改变文档流高度 */}
+      <div className="m-ad-sticky-anchor" aria-hidden={!compact}>
+        <div
+          className={`m-ad-sticky-bar${compact ? " is-visible" : ""}${expandedInCompact ? " is-expanded" : ""}`}
+        >
+          <div className="m-ad-hero-top">
+            <div className="m-ad-hero-left">
+              <button
+                type="button"
+                className="btn m-back-btn"
+                tabIndex={compact ? 0 : -1}
+                onClick={goBack}
+              >
+                <ArrowLeft />
+                <span>返回</span>
+              </button>
+
+              <div className="m-ad-title-row">
+                <h2 className="m-ad-name" title={artist.name}>
+                  {artist.name}
+                </h2>
+                <span className="m-ad-count-badge">
+                  <Images /> {artist.postCount.toLocaleString()} 张作品
+                </span>
+                {hasExtraMeta ? (
+                  <button
+                    type="button"
+                    className="btn m-ad-expand-btn"
+                    tabIndex={compact ? 0 : -1}
+                    title={
+                      expandedInCompact
+                        ? "收起画师别名与外链"
+                        : "展开查看画师别名与主页外链"
+                    }
+                    onClick={() => setExpandedInCompact((v) => !v)}
+                  >
+                    {expandedInCompact ? <ChevronUp /> : <ChevronDown />}
+                    <span>{expandedInCompact ? "收起详情" : "别名/外链"}</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="m-ad-hero-actions">
+              <div className="m-ad-sticky-pager">
+                <MediaPager
+                  page={page}
+                  hasMore={hasMore}
+                  loading={postsQ.isFetching}
+                  totalPages={totalPages}
+                  onPageChange={setPage}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn"
+                tabIndex={compact ? 0 : -1}
+                title={`复制 ${artistTag}`}
+                onClick={() => {
+                  void copyText(artistTag);
+                  pushToast(`已复制 ${artistTag}`);
+                }}
+              >
+                <Copy />
+                <span>复制</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                tabIndex={compact ? 0 : -1}
+                title="将画师加入画师串"
+                onClick={() => {
+                  addToBasket([displayName]);
+                  pushToast(`已将 ${displayName} 加入画师串`);
+                }}
+              >
+                <ShoppingBasket />
+                <span>画师串</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                tabIndex={compact ? 0 : -1}
+                title="将画师带入生图室"
+                onClick={handleSendArtistToStudio}
+              >
+                <Sparkles />
+                <span>生图室</span>
+              </button>
+              {posts[0] ? (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  tabIndex={compact ? 0 : -1}
+                  disabled={Boolean(grabbingPostId)}
+                  title={
+                    inSingleLib
+                      ? "已在单画师库，点击追加首图到单画师库"
+                      : "将画师名与当前页首图存入单画师库"
+                  }
+                  onClick={() => void handleGrabPostAsRepresentative(posts[0])}
+                >
+                  {inSingleLib ? <Check /> : <UserPlus />}
+                  <span>
+                    {grabbingPostId === posts[0].id
+                      ? "入库中…"
+                      : inSingleLib
+                        ? "已入库"
+                        : "存画师库"}
+                  </span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {hasExtraMeta && expandedInCompact ? (
+            <div className="m-ad-sticky-drawer">
+              {artist.otherNames && artist.otherNames.length > 0 ? (
+                <div className="m-ad-aliases">
+                  <span className="m-ad-label">常用名 / 别名 (Other Names)：</span>
+                  {artist.otherNames.map((alias) => (
+                    <span key={alias} className="m-db-alias-chip">
+                      {alias}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+
+              {artist.urls && artist.urls.length > 0 ? (
+                <div className="m-ad-urls">
+                  <span className="m-ad-label">画师主页 / 外链 (URLs)：</span>
+                  <div className="m-ad-url-list">
+                    {artist.urls.slice(0, 8).map((u) => (
+                      <button
+                        key={u}
+                        type="button"
+                        className="m-ad-url-chip"
+                        title="在工作台内置网页标签页打开"
+                        onClick={() =>
+                          useTabs.getState().openWebTab({
+                            name: `${displayName} · 主页`,
+                            baseUrl: u,
+                          })
+                        }
+                      >
+                        <ExternalLink />
+                        <span>{u}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* 画师详细页头部完整信息卡：始终在文档流内保持固定高度，绝不动态缩减高度 */}
+      <div className="m-ad-hero" ref={heroRef}>
         <div className="m-ad-hero-top">
-          <button
-            type="button"
-            className="btn m-back-btn"
-            onClick={goBack}
-          >
-            <ArrowLeft /> 返回画师列表
-          </button>
+          <div className="m-ad-hero-left">
+            <button
+              type="button"
+              className="btn m-back-btn"
+              onClick={goBack}
+            >
+              <ArrowLeft />
+              <span>返回画师列表</span>
+            </button>
+
+            <div className="m-ad-title-row">
+              <h2 className="m-ad-name" title={artist.name}>
+                {artist.name}
+              </h2>
+              <span className="m-ad-count-badge">
+                <Images /> {artist.postCount.toLocaleString()} 张作品
+              </span>
+              {artist.groupName ? (
+                <span className="m-ad-group-badge">
+                  社团/组合：{artist.groupName}
+                </span>
+              ) : null}
+              {artist.updatedAt ? (
+                <span className="m-ad-updated">
+                  更新于 {formatRelativeTime(artist.updatedAt)}
+                </span>
+              ) : null}
+            </div>
+          </div>
 
           <div className="m-ad-hero-actions">
             <button
               type="button"
               className="btn"
+              title={`复制 ${artistTag}`}
               onClick={() => {
                 void copyText(artistTag);
                 pushToast(`已复制 ${artistTag}`);
               }}
             >
-              <Copy /> 复制 {artistTag}
+              <Copy />
+              <span>复制 {artistTag}</span>
             </button>
             <button
               type="button"
               className="btn"
+              title="将画师加入画师串"
               onClick={() => {
                 addToBasket([displayName]);
                 pushToast(`已将 ${displayName} 加入画师串`);
               }}
             >
-              <ShoppingBasket /> 加入画师串
+              <ShoppingBasket />
+              <span>加入画师串</span>
             </button>
             <button
               type="button"
               className="btn"
+              title="将画师带入生图室"
               onClick={handleSendArtistToStudio}
             >
-              <Sparkles /> 带入生图室
+              <Sparkles />
+              <span>带入生图室</span>
             </button>
             {posts[0] ? (
               <button
                 type="button"
                 className="btn btn-primary"
                 disabled={Boolean(grabbingPostId)}
+                title={
+                  inSingleLib
+                    ? "已在单画师库，点击追加首图到单画师库"
+                    : "将画师名与当前页首图存入单画师库"
+                }
                 onClick={() => void handleGrabPostAsRepresentative(posts[0])}
               >
                 {inSingleLib ? <Check /> : <UserPlus />}
@@ -160,58 +390,45 @@ export function DanbooruArtistDetailView({
           </div>
         </div>
 
-        <div className="m-ad-hero-main">
-          <div className="m-ad-title-row">
-            <h2 className="m-ad-name">{artist.name}</h2>
-            <span className="m-ad-count-badge">
-              <Images /> {artist.postCount.toLocaleString()} 张作品
-            </span>
-            {artist.groupName ? (
-              <span className="m-ad-group-badge">社团/组合：{artist.groupName}</span>
-            ) : null}
-            {artist.updatedAt ? (
-              <span className="m-ad-updated">
-                更新于 {formatRelativeTime(artist.updatedAt)}
-              </span>
-            ) : null}
-          </div>
-
-          {artist.otherNames && artist.otherNames.length > 0 ? (
-            <div className="m-ad-aliases">
-              <span className="m-ad-label">常用名 / 别名 (Other Names)：</span>
-              {artist.otherNames.map((alias) => (
-                <span key={alias} className="m-db-alias-chip">
-                  {alias}
-                </span>
-              ))}
-            </div>
-          ) : null}
-
-          {artist.urls && artist.urls.length > 0 ? (
-            <div className="m-ad-urls">
-              <span className="m-ad-label">画师主页 / 外链 (URLs)：</span>
-              <div className="m-ad-url-list">
-                {artist.urls.slice(0, 8).map((u) => (
-                  <button
-                    key={u}
-                    type="button"
-                    className="m-ad-url-chip"
-                    title="在工作台内置网页标签页打开"
-                    onClick={() =>
-                      useTabs.getState().openWebTab({
-                        name: `${displayName} · 主页`,
-                        baseUrl: u,
-                      })
-                    }
-                  >
-                    <ExternalLink />
-                    <span>{u}</span>
-                  </button>
+        {hasExtraMeta ? (
+          <div className="m-ad-hero-main">
+            {artist.otherNames && artist.otherNames.length > 0 ? (
+              <div className="m-ad-aliases">
+                <span className="m-ad-label">常用名 / 别名 (Other Names)：</span>
+                {artist.otherNames.map((alias) => (
+                  <span key={alias} className="m-db-alias-chip">
+                    {alias}
+                  </span>
                 ))}
               </div>
-            </div>
-          ) : null}
-        </div>
+            ) : null}
+
+            {artist.urls && artist.urls.length > 0 ? (
+              <div className="m-ad-urls">
+                <span className="m-ad-label">画师主页 / 外链 (URLs)：</span>
+                <div className="m-ad-url-list">
+                  {artist.urls.slice(0, 8).map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      className="m-ad-url-chip"
+                      title="在工作台内置网页标签页打开"
+                      onClick={() =>
+                        useTabs.getState().openWebTab({
+                          name: `${displayName} · 主页`,
+                          baseUrl: u,
+                        })
+                      }
+                    >
+                      <ExternalLink />
+                      <span>{u}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       {/* 画师作品网格 */}
@@ -220,25 +437,13 @@ export function DanbooruArtistDetailView({
           <h3>
             画师作品集（共 {artist.postCount.toLocaleString()} 张 · 当前第 {page} 页）
           </h3>
-          <div className="m-pager">
-            <button
-              type="button"
-              className="btn m-page-btn"
-              disabled={page <= 1 || postsQ.isFetching}
-              onClick={() => setPage(page - 1)}
-            >
-              <ChevronLeft />
-            </button>
-            <span className="m-page-num">P.{page}</span>
-            <button
-              type="button"
-              className="btn m-page-btn"
-              disabled={!hasMore || postsQ.isFetching}
-              onClick={() => setPage(page + 1)}
-            >
-              <ChevronRight />
-            </button>
-          </div>
+          <MediaPager
+            page={page}
+            hasMore={hasMore}
+            loading={postsQ.isFetching}
+            totalPages={totalPages}
+            onPageChange={setPage}
+          />
         </div>
 
         {postsQ.isLoading ? (
@@ -265,6 +470,7 @@ export function DanbooruArtistDetailView({
             <h3>该画师暂无作品记录</h3>
           </div>
         ) : (
+          <>
           <div className="m-grid">
             {posts.map((post) => {
               const thumbSrc = mediaProxyImageUrl(
@@ -339,6 +545,15 @@ export function DanbooruArtistDetailView({
               );
             })}
           </div>
+          <MediaPager
+            page={page}
+            hasMore={hasMore}
+            loading={postsQ.isFetching}
+            totalPages={totalPages}
+            variant="bottom"
+            onPageChange={setPage}
+          />
+          </>
         )}
       </div>
     </div>

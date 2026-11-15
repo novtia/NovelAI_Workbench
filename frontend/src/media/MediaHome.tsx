@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -27,8 +28,10 @@ import {
   pushToast,
   useMediaSitesQuery,
   useMediaStore,
+  useSession,
   useTabs,
 } from "@/state";
+import { useScrollMemory } from "@/ui/useScrollMemory";
 
 export function MediaHome() {
   const sitesQ = useMediaSitesQuery();
@@ -43,6 +46,35 @@ export function MediaHome() {
   const filtered = filterMediaSites(allSites, homeFilter);
   const { builtins, customs } = splitBuiltinAndCustomSites(filtered);
   const allCustoms = splitBuiltinAndCustomSites(allSites).customs;
+  const trimmedHomeFilter = homeFilter.trim();
+  const isUrlLike =
+    /^https?:\/\//i.test(trimmedHomeFilter) ||
+    (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(trimmedHomeFilter) &&
+      !trimmedHomeFilter.includes(" "));
+
+  function handleOpenDirectUrl(rawInput: string) {
+    const clean = rawInput.trim();
+    if (!clean) return;
+    const host = extractSiteHost(clean);
+    useTabs.getState().openWebTab({
+      name: host || clean,
+      baseUrl: clean,
+    });
+  }
+
+  const homeScrollRef = useRef<HTMLDivElement>(null);
+  const view = useSession((s) => s.view);
+  const mode = useMediaStore((s) => s.mode);
+  const countRef = useRef(allSites.length);
+  countRef.current = allSites.length;
+  const onHomeScroll = useScrollMemory({
+    ref: homeScrollRef,
+    storeKey: "media-home",
+    storageKey: "wb.mediaScroll",
+    ready: sitesQ.isSuccess,
+    active: view === "media" && mode === "home",
+    getShown: () => countRef.current,
+  });
 
   function handleOpenCustom(site: MediaSite) {
     useTabs.getState().openWebTab({
@@ -83,7 +115,7 @@ export function MediaHome() {
   }
 
   return (
-    <div className="m-home">
+    <div className="m-home" ref={homeScrollRef} onScroll={onHomeScroll}>
       <div className="m-home-inner">
         <header className="m-home-hero">
           <div className="m-home-brand">
@@ -102,13 +134,17 @@ export function MediaHome() {
             <Search className="m-home-search-ico" aria-hidden="true" />
             <input
               type="text"
-              placeholder="筛选导航卡片，或输入画师 / 标签后按回车直接检索…"
+              placeholder="输入画师/标签检索，或直接输入网址（如 pixiv.net）按回车打开网页…"
               value={homeFilter}
               onChange={(e) => setHomeFilter(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && homeFilter.trim()) {
+                if (e.key === "Enter" && trimmedHomeFilter) {
                   e.preventDefault();
-                  enterSite("danbooru", homeFilter.trim(), "artists");
+                  if (isUrlLike) {
+                    handleOpenDirectUrl(trimmedHomeFilter);
+                  } else {
+                    enterSite("danbooru", trimmedHomeFilter, "artists");
+                  }
                 }
               }}
             />
@@ -122,13 +158,22 @@ export function MediaHome() {
                 <X />
               </button>
             ) : null}
-            {homeFilter.trim() ? (
+            {trimmedHomeFilter ? (
               <div className="m-home-search-quick">
+                {isUrlLike ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => handleOpenDirectUrl(trimmedHomeFilter)}
+                  >
+                    <Globe /> 打开该网页
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="btn btn-sm"
                   onClick={() =>
-                    enterSite("danbooru", homeFilter.trim(), "artists")
+                    enterSite("danbooru", trimmedHomeFilter, "artists")
                   }
                 >
                   搜 Danbooru 画师
@@ -137,7 +182,7 @@ export function MediaHome() {
                   type="button"
                   className="btn btn-sm"
                   onClick={() =>
-                    enterSite("danbooru", homeFilter.trim(), "feed")
+                    enterSite("danbooru", trimmedHomeFilter, "feed")
                   }
                 >
                   搜 Danbooru 作品
@@ -145,7 +190,7 @@ export function MediaHome() {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => enterSite("aitag", homeFilter.trim(), "feed")}
+                  onClick={() => enterSite("aitag", trimmedHomeFilter, "feed")}
                 >
                   搜 AI TAG
                 </button>

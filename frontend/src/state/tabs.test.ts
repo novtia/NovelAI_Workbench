@@ -156,5 +156,14 @@ describe("tabs", () => {
     });
     useTabs.getState().setTabView("main", "web");
     expect(useTabs.getState().tabs[0].view).toBe("gallery");
+
+    const wId = useTabs.getState().openWebTab({
+      name: "Pixiv",
+      baseUrl: "https://www.pixiv.net",
+    });
+    useTabs.getState().updateWebTabUrl(wId, "civitai.com/models");
+    expect(useTabs.getState().tabs.find((t) => t.id === wId)?.webUrl).toBe(
+      "https://civitai.com/models",
+    );
   });
 });

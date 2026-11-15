@@ -62,11 +62,12 @@ pub fn build(data_dir: &Path) -> Res<Services> {
     let gallery = Arc::new(GalleryService::new(kernel.clone()));
     let lottery = Arc::new(LotteryService::new(kernel.clone(), gallery.clone()));
     let settings = Arc::new(SettingsService::new(kernel.clone()));
+    let logger = AppLogger::new(settings.value_bool("system", "debugMode", false));
     let media = Arc::new(MediaService::new(
         data_dir.join("secrets").join("media_sites.json"),
         settings.clone(),
+        logger.clone(),
     ));
-    let logger = AppLogger::new(settings.value_bool("system", "debugMode", false));
 
     {
         let s = settings.clone();

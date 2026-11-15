@@ -153,10 +153,11 @@ export function useMediaArtistsQuery(enabled = true) {
   const order = useMediaStore((s) => s.artistOrder);
   const hasTag = useMediaStore((s) => s.artistHasTag);
   const isDeleted = useMediaStore((s) => s.artistDeleted);
+  const minPosts = useMediaStore((s) => s.artistMinPosts);
   const page = useMediaStore((s) => s.artistPage);
   const mode = useMediaStore((s) => s.mode);
   return useQuery({
-    queryKey: queryKeys.mediaArtists(siteId, name, url, order, hasTag, isDeleted, page),
+    queryKey: queryKeys.mediaArtists(siteId, name, url, order, hasTag, isDeleted, minPosts, page),
     queryFn: () =>
       mediaApi.searchArtists({
         siteId,
@@ -165,6 +166,7 @@ export function useMediaArtistsQuery(enabled = true) {
         order,
         hasTag,
         isDeleted,
+        minPosts,
         page,
         limit: 24,
       }),

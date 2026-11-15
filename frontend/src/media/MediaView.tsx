@@ -36,9 +36,12 @@ import {
   useMediaStore,
   useSession,
 } from "@/state";
+import { createLogger } from "@/lib/logger";
+import { useScrollMemory } from "@/ui/useScrollMemory";
 import { DanbooruArtistDetailView } from "./DanbooruArtistDetailView";
 import { DanbooruArtistsView } from "./DanbooruArtistsView";
 import { MediaHome } from "./MediaHome";
+import { MediaPager } from "./MediaPager";
 import { MediaPostDetailView } from "./MediaPostDetailView";
 import { MediaToolbar } from "./MediaToolbar";
 import { SiteDialog } from "./SiteDialog";
@@ -246,6 +249,7 @@ function MediaPostCard({
 }
 
 export function MediaView() {
+  const mediaLog = useMemo(() => createLogger("media"), []);
   const view = useSession((s) => s.view);
   const mode = useMediaStore((s) => s.mode);
   const siteId = useMediaStore((s) => s.siteId);
@@ -254,11 +258,20 @@ export function MediaView() {
   const page = useMediaStore((s) => s.page);
   const sort = useMediaStore((s) => s.sort);
   const rating = useMediaStore((s) => s.rating);
+  const aiTypeFilter = useMediaStore((s) => s.aiTypeFilter);
+  const showR18 = useMediaStore((s) => s.showR18);
   const artistQuery = useMediaStore((s) => s.artistQuery);
+  const artistUrlQuery = useMediaStore((s) => s.artistUrlQuery);
+  const artistOrder = useMediaStore((s) => s.artistOrder);
+  const artistHasTag = useMediaStore((s) => s.artistHasTag);
+  const artistDeleted = useMediaStore((s) => s.artistDeleted);
+  const artistMinPosts = useMediaStore((s) => s.artistMinPosts);
   const artistPage = useMediaStore((s) => s.artistPage);
   const activeArtist = useMediaStore((s) => s.activeArtist);
+  const artistDetailPage = useMediaStore((s) => s.artistDetailPage);
   const activePostSnapshot = useMediaStore((s) => s.activePostSnapshot);
   const openPostDetail = useMediaStore((s) => s.openPostDetail);
+  const setPage = useMediaStore((s) => s.setPage);
   const backToHome = useMediaStore((s) => s.backToHome);
 
   const feedQ = useMediaFeedQuery(view === "media" && mode === "feed");
@@ -301,16 +314,24 @@ export function MediaView() {
         : null;
   const isCfError = Boolean(activeError && isCfChallengeError(activeError));
   const autoOpenedKeyRef = useRef<string>("");
+  const cfRetryCountRef = useRef<number>(0);
 
   // 遇到 CF_CHALLENGE 时自动弹出内置验证窗口，并轮询 checkCfStatus；一旦验证完成自动收起并刷新
   useEffect(() => {
-    if (view !== "media" || mode === "home" || !isCfError) {
+    if (view !== "media" || mode === "home") {
       autoOpenedKeyRef.current = "";
+      cfRetryCountRef.current = 0;
+      return;
+    }
+    if (!isCfError) {
+      autoOpenedKeyRef.current = "";
+      cfRetryCountRef.current = 0;
       return;
     }
     const triggerKey = `${siteId}:${mode}:${query}:${artistQuery}:${page}:${artistPage}`;
-    if (autoOpenedKeyRef.current !== triggerKey) {
+    if (autoOpenedKeyRef.current !== triggerKey && cfRetryCountRef.current === 0) {
       autoOpenedKeyRef.current = triggerKey;
+      mediaLog.warn("cf.auto_open_verify", { siteId, mode, triggerKey });
       void mediaApi.openCfVerify(siteId).catch(() => undefined);
     }
 
@@ -320,14 +341,31 @@ export function MediaView() {
       try {
         const res = await mediaApi.checkCfStatus(siteId);
         if (stopped) return;
+        mediaLog.info("cf.poll_status", {
+          siteId,
+          verified: res.verified,
+          windowOpen: res.windowOpen,
+          hasClearance: res.hasClearance,
+          retryCount: cfRetryCountRef.current,
+        });
         if (res.verified) {
           window.clearInterval(timer);
+          cfRetryCountRef.current += 1;
           await qc.invalidateQueries({ queryKey: queryKeys.mediaSites });
-          pushToast("安全验证已通过，正在加载数据…");
-          if (mode === "artists") {
-            void artistsQ.refetch();
+          if (cfRetryCountRef.current <= 1) {
+            pushToast("安全验证已通过，正在加载数据…");
+            if (mode === "artists") {
+              void artistsQ.refetch();
+            } else {
+              void feedQ.refetch();
+            }
           } else {
-            void feedQ.refetch();
+            // 已经自动重试过一次仍被拦截，不再自动重弹或循环 toast
+            mediaLog.warn("cf.retry_exhausted", { siteId, mode, retryCount: cfRetryCountRef.current });
+            pushToast(
+              "验证窗口已通过，但后台请求仍被拦截；请点击「我已完成验证，立即刷新」",
+              "error",
+            );
           }
         }
       } catch {
@@ -352,12 +390,68 @@ export function MediaView() {
     sort,
     rating,
     qc,
-    feedQ,
-    artistsQ,
   ]);
 
   const posts = feedQ.data?.posts || [];
   const artists = artistsQ.data?.artists || [];
+
+  // 滚动条位置持久化：
+  // 作品列表页（feed）、独立画师页（artists）、画师详细页（artistDetail）共用 `.m-feed-scroll` 滚动容器，
+  // 按各自检索条件 + 页码记忆滚动位置，从详细页返回、切换标签页或重启后自动停在原处。
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollStoreKey = useMemo(() => {
+    if (mode === "artists") {
+      return `artists|${siteId}|${artistQuery}|${artistUrlQuery}|${artistOrder}|${artistHasTag}|${artistDeleted}|${artistMinPosts}|${artistPage}`;
+    }
+    if (mode === "artistDetail") {
+      return `artistDetail|${activeArtist?.name || ""}|${artistDetailPage}`;
+    }
+    return `feed|${siteId}|${query}|${promptQuery}|${sort}|${rating}|${aiTypeFilter}|${showR18 ? 1 : 0}|${page}`;
+  }, [
+    mode,
+    siteId,
+    query,
+    promptQuery,
+    sort,
+    rating,
+    aiTypeFilter,
+    showR18,
+    page,
+    artistQuery,
+    artistUrlQuery,
+    artistOrder,
+    artistHasTag,
+    artistDeleted,
+    artistMinPosts,
+    artistPage,
+    activeArtist?.name,
+    artistDetailPage,
+  ]);
+
+  const scrollReady =
+    !isCfError &&
+    (mode === "artists"
+      ? artistsQ.isSuccess && artists.length > 0
+      : mode === "feed"
+        ? feedQ.isSuccess && posts.length > 0
+        : mode === "artistDetail"
+          ? Boolean(activeArtist)
+          : false);
+
+  const itemCountRef = useRef(0);
+  itemCountRef.current =
+    mode === "artists" ? artists.length : mode === "feed" ? posts.length : 1;
+
+  const onFeedScroll = useScrollMemory({
+    ref: scrollRef,
+    storeKey: scrollStoreKey,
+    storageKey: "wb.mediaScroll",
+    ready: scrollReady,
+    active:
+      view === "media" &&
+      (mode === "feed" || mode === "artists" || mode === "artistDetail"),
+    getShown: () => itemCountRef.current,
+  });
 
   async function handleManualOpenVerify() {
     try {
@@ -384,16 +478,7 @@ export function MediaView() {
       {mode === "home" ? (
         <MediaHome />
       ) : mode === "postDetail" && activePostSnapshot ? (
-        <div className="m-feed-layout">
-          <MediaToolbar
-            total={null}
-            hasMore={false}
-            loading={false}
-            onRefresh={() => undefined}
-            onOpenVerify={() => void handleManualOpenVerify()}
-          />
-          <MediaPostDetailView post={activePostSnapshot} />
-        </div>
+        <MediaPostDetailView post={activePostSnapshot} />
       ) : mode === "artistDetail" && activeArtist ? (
         <div className="m-feed-layout">
           <MediaToolbar
@@ -404,7 +489,11 @@ export function MediaView() {
             onOpenVerify={() => void handleManualOpenVerify()}
           />
           <div className="m-feed-body">
-            <div className="m-feed-scroll">
+            <div
+              className="m-feed-scroll"
+              ref={scrollRef}
+              onScroll={onFeedScroll}
+            >
               <DanbooruArtistDetailView
                 artist={activeArtist}
                 singleArtistKeys={singleArtistKeys}
@@ -430,7 +519,11 @@ export function MediaView() {
           />
 
           <div className="m-feed-body">
-            <div className="m-feed-scroll">
+            <div
+              className="m-feed-scroll"
+              ref={scrollRef}
+              onScroll={onFeedScroll}
+            >
               {isCfError ? (
                 <div className="m-state-card cf">
                   <ShieldAlert className="m-cf-ico" />
@@ -517,17 +610,33 @@ export function MediaView() {
                   <p>试试更换检索关键词，或返回导航首页切换其它站点。</p>
                 </div>
               ) : (
-                <div className="m-grid">
-                  {posts.map((post) => (
-                    <MediaPostCard
-                      key={`${post.siteId}-${post.id}`}
-                      post={post}
-                      singleArtistKeys={singleArtistKeys}
-                      singleAlbumId={singleAlbumId}
-                      onOpenDetail={(merged) => openPostDetail(merged)}
-                    />
-                  ))}
-                </div>
+                <>
+                  <div className="m-grid">
+                    {posts.map((post) => (
+                      <MediaPostCard
+                        key={`${post.siteId}-${post.id}`}
+                        post={post}
+                        singleArtistKeys={singleArtistKeys}
+                        singleAlbumId={singleAlbumId}
+                        onOpenDetail={(merged) => openPostDetail(merged)}
+                      />
+                    ))}
+                  </div>
+                  <MediaPager
+                    page={page}
+                    hasMore={Boolean(feedQ.data?.hasMore)}
+                    loading={feedQ.isFetching}
+                    totalPages={
+                      siteId === "aitag" &&
+                      feedQ.data?.total != null &&
+                      feedQ.data.total > 0
+                        ? Math.ceil(feedQ.data.total / 60)
+                        : null
+                    }
+                    variant="bottom"
+                    onPageChange={setPage}
+                  />
+                </>
               )}
             </div>
           </div>

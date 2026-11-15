@@ -49,6 +49,14 @@ export type MediaState = {
   artistOrder: MediaArtistOrder;
   artistHasTag: "" | "true" | "false";
   artistDeleted: "" | "true" | "false";
+  /** 最少作品数门槛（0 表示不限；10/50/100 表示 >10 / >50 / >100） */
+  artistMinPosts: number;
+  /** 本地精细筛选：只看有别名 */
+  artistOnlyHasAlias: boolean;
+  /** 本地精细筛选：只看有关联外链 */
+  artistOnlyHasUrls: boolean;
+  /** 本地精细筛选：隐藏已存入单画师库 */
+  artistExcludeInLib: boolean;
   artistPage: number;
 
   /** 当前查看的 Danbooru 画师详细页对象与作品页码 */
@@ -96,7 +104,12 @@ export type MediaState = {
     order?: MediaArtistOrder;
     hasTag?: "" | "true" | "false";
     isDeleted?: "" | "true" | "false";
+    minPosts?: number;
+    onlyHasAlias?: boolean;
+    onlyHasUrls?: boolean;
+    excludeInLib?: boolean;
   }) => void;
+  resetArtistFilters: () => void;
   setArtistPage: (page: number) => void;
 
   setSelectedPostId: (id: string | null) => void;
@@ -106,31 +119,195 @@ export type MediaState = {
   closeSiteDialog: () => void;
 };
 
-export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) => ({
-  mode: "home",
-  returnMode: "feed",
-  siteId: "danbooru",
-  homeFilter: "",
-  query: "",
-  promptQuery: "",
-  page: 1,
-  sort: "new",
-  rating: "all",
-  aiTypeFilter: "all",
-  showR18: false,
+export const MEDIA_STATE_KEY_PREFIX = "wb.mediaState";
 
-  artistQuery: "",
-  artistUrlQuery: "",
-  artistOrder: "created_at",
-  artistHasTag: "",
-  artistDeleted: "false",
-  artistPage: 1,
+type PersistedMediaSlice = Pick<
+  MediaState,
+  | "mode"
+  | "returnMode"
+  | "siteId"
+  | "homeFilter"
+  | "query"
+  | "promptQuery"
+  | "page"
+  | "sort"
+  | "rating"
+  | "aiTypeFilter"
+  | "showR18"
+  | "artistQuery"
+  | "artistUrlQuery"
+  | "artistOrder"
+  | "artistHasTag"
+  | "artistDeleted"
+  | "artistMinPosts"
+  | "artistOnlyHasAlias"
+  | "artistOnlyHasUrls"
+  | "artistExcludeInLib"
+  | "artistPage"
+  | "activeArtist"
+  | "artistDetailPage"
+  | "selectedPostId"
+  | "activePostSnapshot"
+>;
 
-  activeArtist: null,
-  artistDetailPage: 1,
+function mediaStorageKey(tabId: string) {
+  return `${MEDIA_STATE_KEY_PREFIX}:${tabId}`;
+}
 
-  selectedPostId: null,
-  activePostSnapshot: null,
+function loadMediaSlice(tabId: string): Partial<PersistedMediaSlice> {
+  try {
+    if (typeof localStorage === "undefined") return {};
+    const raw = JSON.parse(localStorage.getItem(mediaStorageKey(tabId)) || "null") as Partial<PersistedMediaSlice> | null;
+    if (!raw || typeof raw !== "object") return {};
+    const out: Partial<PersistedMediaSlice> = {};
+    if (
+      raw.mode === "home" ||
+      raw.mode === "feed" ||
+      raw.mode === "artists" ||
+      (raw.mode === "artistDetail" && raw.activeArtist) ||
+      (raw.mode === "postDetail" && raw.activePostSnapshot)
+    ) {
+      out.mode = raw.mode;
+    }
+    if (
+      raw.returnMode === "home" ||
+      raw.returnMode === "feed" ||
+      raw.returnMode === "artists" ||
+      raw.returnMode === "artistDetail"
+    ) {
+      out.returnMode = raw.returnMode;
+    }
+    if (typeof raw.siteId === "string" && raw.siteId.trim()) out.siteId = raw.siteId.trim();
+    if (typeof raw.homeFilter === "string") out.homeFilter = raw.homeFilter;
+    if (typeof raw.query === "string") out.query = raw.query;
+    if (typeof raw.promptQuery === "string") out.promptQuery = raw.promptQuery;
+    if (typeof raw.page === "number" && Number.isFinite(raw.page) && raw.page >= 1) {
+      out.page = Math.floor(raw.page);
+    }
+    if (raw.sort === "new" || raw.sort === "monthly" || raw.sort === "score" || raw.sort === "favcount") {
+      out.sort = raw.sort;
+    }
+    if (raw.rating === "all" || raw.rating === "g" || raw.rating === "s" || raw.rating === "q" || raw.rating === "e") {
+      out.rating = raw.rating;
+    }
+    if (raw.aiTypeFilter === "all" || raw.aiTypeFilter === "NAI" || raw.aiTypeFilter === "SD" || raw.aiTypeFilter === "ComfyUI") {
+      out.aiTypeFilter = raw.aiTypeFilter;
+    }
+    if (typeof raw.showR18 === "boolean") out.showR18 = raw.showR18;
+    if (typeof raw.artistQuery === "string") out.artistQuery = raw.artistQuery;
+    if (typeof raw.artistUrlQuery === "string") out.artistUrlQuery = raw.artistUrlQuery;
+    if (
+      raw.artistOrder === "created_at" ||
+      raw.artistOrder === "updated_at" ||
+      raw.artistOrder === "post_count" ||
+      raw.artistOrder === "name"
+    ) {
+      out.artistOrder = raw.artistOrder;
+    }
+    if (raw.artistHasTag === "" || raw.artistHasTag === "true" || raw.artistHasTag === "false") {
+      out.artistHasTag = raw.artistHasTag;
+    }
+    if (raw.artistDeleted === "" || raw.artistDeleted === "true" || raw.artistDeleted === "false") {
+      out.artistDeleted = raw.artistDeleted;
+    }
+    if (typeof raw.artistMinPosts === "number" && Number.isFinite(raw.artistMinPosts) && raw.artistMinPosts >= 0) {
+      out.artistMinPosts = Math.floor(raw.artistMinPosts);
+    }
+    if (typeof raw.artistOnlyHasAlias === "boolean") out.artistOnlyHasAlias = raw.artistOnlyHasAlias;
+    if (typeof raw.artistOnlyHasUrls === "boolean") out.artistOnlyHasUrls = raw.artistOnlyHasUrls;
+    if (typeof raw.artistExcludeInLib === "boolean") out.artistExcludeInLib = raw.artistExcludeInLib;
+    if (typeof raw.artistPage === "number" && Number.isFinite(raw.artistPage) && raw.artistPage >= 1) {
+      out.artistPage = Math.floor(raw.artistPage);
+    }
+    if (raw.activeArtist && typeof raw.activeArtist === "object") {
+      out.activeArtist = raw.activeArtist;
+    }
+    if (typeof raw.artistDetailPage === "number" && Number.isFinite(raw.artistDetailPage) && raw.artistDetailPage >= 1) {
+      out.artistDetailPage = Math.floor(raw.artistDetailPage);
+    }
+    if (typeof raw.selectedPostId === "string" || raw.selectedPostId === null) {
+      out.selectedPostId = raw.selectedPostId;
+    }
+    if (raw.activePostSnapshot && typeof raw.activePostSnapshot === "object") {
+      out.activePostSnapshot = raw.activePostSnapshot;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveMediaSlice(tabId: string, s: MediaState) {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const slice: PersistedMediaSlice = {
+      mode: s.mode,
+      returnMode: s.returnMode,
+      siteId: s.siteId,
+      homeFilter: s.homeFilter,
+      query: s.query,
+      promptQuery: s.promptQuery,
+      page: s.page,
+      sort: s.sort,
+      rating: s.rating,
+      aiTypeFilter: s.aiTypeFilter,
+      showR18: s.showR18,
+      artistQuery: s.artistQuery,
+      artistUrlQuery: s.artistUrlQuery,
+      artistOrder: s.artistOrder,
+      artistHasTag: s.artistHasTag,
+      artistDeleted: s.artistDeleted,
+      artistMinPosts: s.artistMinPosts,
+      artistOnlyHasAlias: s.artistOnlyHasAlias,
+      artistOnlyHasUrls: s.artistOnlyHasUrls,
+      artistExcludeInLib: s.artistExcludeInLib,
+      artistPage: s.artistPage,
+      activeArtist: s.activeArtist,
+      artistDetailPage: s.artistDetailPage,
+      selectedPostId: s.selectedPostId,
+      activePostSnapshot: s.activePostSnapshot,
+    };
+    localStorage.setItem(mediaStorageKey(tabId), JSON.stringify(slice));
+  } catch {
+    /* ignore */
+  }
+}
+
+export const useMediaStore = createTabScopedStore<MediaState>((tabId) => (set, get) => {
+  const saved = loadMediaSlice(tabId);
+  const setAndPersist: typeof set = (partial, replace) => {
+    (set as (p: unknown, r?: boolean) => void)(partial, replace);
+    saveMediaSlice(tabId, get());
+  };
+  return {
+  mode: saved.mode ?? "home",
+  returnMode: saved.returnMode ?? "feed",
+  siteId: saved.siteId ?? "danbooru",
+  homeFilter: saved.homeFilter ?? "",
+  query: saved.query ?? "",
+  promptQuery: saved.promptQuery ?? "",
+  page: saved.page ?? 1,
+  sort: saved.sort ?? "new",
+  rating: saved.rating ?? "all",
+  aiTypeFilter: saved.aiTypeFilter ?? "all",
+  showR18: saved.showR18 ?? false,
+
+  artistQuery: saved.artistQuery ?? "",
+  artistUrlQuery: saved.artistUrlQuery ?? "",
+  artistOrder: saved.artistOrder ?? "created_at",
+  artistHasTag: saved.artistHasTag ?? "true",
+  artistDeleted: saved.artistDeleted ?? "false",
+  artistMinPosts: saved.artistMinPosts ?? 0,
+  artistOnlyHasAlias: saved.artistOnlyHasAlias ?? false,
+  artistOnlyHasUrls: saved.artistOnlyHasUrls ?? false,
+  artistExcludeInLib: saved.artistExcludeInLib ?? false,
+  artistPage: saved.artistPage ?? 1,
+
+  activeArtist: saved.activeArtist ?? null,
+  artistDetailPage: saved.artistDetailPage ?? 1,
+
+  selectedPostId: saved.selectedPostId ?? null,
+  activePostSnapshot: saved.activePostSnapshot ?? null,
 
   artistGrabOpen: false,
   dialog: null,
@@ -143,7 +320,7 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
         : get().siteId === siteId
           ? get().query
           : "";
-    set({
+    setAndPersist({
       mode: useMode,
       returnMode: useMode,
       siteId,
@@ -159,7 +336,7 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
   },
 
   switchDanbooruTab: (tab) => {
-    set({
+    setAndPersist({
       siteId: "danbooru",
       mode: tab,
       returnMode: tab,
@@ -169,7 +346,7 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
 
   openArtistDetail: (artist) => {
     const curMode = get().mode;
-    set({
+    setAndPersist({
       siteId: "danbooru",
       mode: "artistDetail",
       returnMode: curMode === "artists" || curMode === "feed" ? curMode : "artists",
@@ -179,7 +356,7 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
     });
   },
 
-  setArtistDetailPage: (page) => set({ artistDetailPage: Math.max(1, page) }),
+  setArtistDetailPage: (page) => setAndPersist({ artistDetailPage: Math.max(1, page) }),
 
   openPostDetail: (post) => {
     const curMode = get().mode;
@@ -187,7 +364,7 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
       curMode === "feed" || curMode === "artists" || curMode === "artistDetail"
         ? curMode
         : get().returnMode;
-    set({
+    setAndPersist({
       siteId: post.siteId || get().siteId,
       mode: "postDetail",
       returnMode: ret,
@@ -199,22 +376,22 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
   goBackFromDetail: () => {
     const cur = get();
     if (cur.mode === "postDetail") {
-      set({
+      setAndPersist({
         mode: cur.returnMode || "feed",
       });
       return;
     }
     if (cur.mode === "artistDetail") {
-      set({
+      setAndPersist({
         mode: "artists",
       });
       return;
     }
-    set({ mode: "home" });
+    setAndPersist({ mode: "home" });
   },
 
   backToHome: () => {
-    set({
+    setAndPersist({
       mode: "home",
       selectedPostId: null,
       activePostSnapshot: null,
@@ -222,11 +399,11 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
     });
   },
 
-  setHomeFilter: (homeFilter) => set({ homeFilter }),
-  setQuery: (query) => set({ query }),
-  setPromptQuery: (promptQuery) => set({ promptQuery }),
+  setHomeFilter: (homeFilter) => setAndPersist({ homeFilter }),
+  setQuery: (query) => setAndPersist({ query }),
+  setPromptQuery: (promptQuery) => setAndPersist({ promptQuery }),
   submitSearch: (query, promptQuery) =>
-    set((s) => ({
+    setAndPersist((s) => ({
       mode: "feed",
       returnMode: "feed",
       query: query.trim(),
@@ -242,7 +419,7 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
     if (!tokens.includes(clean)) {
       tokens.push(clean);
     }
-    set({
+    setAndPersist({
       mode: "feed",
       returnMode: "feed",
       query: tokens.join(" "),
@@ -250,14 +427,14 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
       selectedPostId: null,
     });
   },
-  setPage: (page) => set({ page: Math.max(1, page), selectedPostId: null }),
-  setSort: (sort) => set({ sort, page: 1, selectedPostId: null }),
-  setRating: (rating) => set({ rating, page: 1, selectedPostId: null }),
-  setAiTypeFilter: (aiTypeFilter) => set({ aiTypeFilter, page: 1, selectedPostId: null }),
-  setShowR18: (showR18) => set({ showR18, page: 1, selectedPostId: null }),
+  setPage: (page) => setAndPersist({ page: Math.max(1, page), selectedPostId: null }),
+  setSort: (sort) => setAndPersist({ sort, page: 1, selectedPostId: null }),
+  setRating: (rating) => setAndPersist({ rating, page: 1, selectedPostId: null }),
+  setAiTypeFilter: (aiTypeFilter) => setAndPersist({ aiTypeFilter, page: 1, selectedPostId: null }),
+  setShowR18: (showR18) => setAndPersist({ showR18, page: 1, selectedPostId: null }),
 
   submitArtistSearch: (params) =>
-    set((s) => ({
+    setAndPersist((s) => ({
       mode: "artists",
       returnMode: "artists",
       artistQuery: params.name !== undefined ? params.name.trim() : s.artistQuery,
@@ -265,14 +442,37 @@ export const useMediaStore = createTabScopedStore<MediaState>(() => (set, get) =
       artistOrder: params.order !== undefined ? params.order : s.artistOrder,
       artistHasTag: params.hasTag !== undefined ? params.hasTag : s.artistHasTag,
       artistDeleted: params.isDeleted !== undefined ? params.isDeleted : s.artistDeleted,
+      artistMinPosts:
+        params.minPosts !== undefined ? Math.max(0, Math.floor(params.minPosts)) : s.artistMinPosts,
+      artistOnlyHasAlias:
+        params.onlyHasAlias !== undefined ? params.onlyHasAlias : s.artistOnlyHasAlias,
+      artistOnlyHasUrls:
+        params.onlyHasUrls !== undefined ? params.onlyHasUrls : s.artistOnlyHasUrls,
+      artistExcludeInLib:
+        params.excludeInLib !== undefined ? params.excludeInLib : s.artistExcludeInLib,
       artistPage: 1,
     })),
 
-  setArtistPage: (artistPage) => set({ artistPage: Math.max(1, artistPage) }),
+  resetArtistFilters: () =>
+    setAndPersist({
+      artistQuery: "",
+      artistUrlQuery: "",
+      artistOrder: "created_at",
+      artistHasTag: "true",
+      artistDeleted: "false",
+      artistMinPosts: 0,
+      artistOnlyHasAlias: false,
+      artistOnlyHasUrls: false,
+      artistExcludeInLib: false,
+      artistPage: 1,
+    }),
 
-  setSelectedPostId: (selectedPostId) => set({ selectedPostId }),
+  setArtistPage: (artistPage) => setAndPersist({ artistPage: Math.max(1, artistPage) }),
+
+  setSelectedPostId: (selectedPostId) => setAndPersist({ selectedPostId }),
   setArtistGrabOpen: (artistGrabOpen) => set({ artistGrabOpen }),
   openCreateSiteDialog: () => set({ dialog: { mode: "create" } }),
   openEditSiteDialog: (site) => set({ dialog: { mode: "edit", site } }),
   closeSiteDialog: () => set({ dialog: null }),
-}));
+  };
+});

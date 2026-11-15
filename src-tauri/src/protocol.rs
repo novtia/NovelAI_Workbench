@@ -161,6 +161,37 @@ pub fn handle(svc: &Arc<Services>, req: &Request<Vec<u8>>) -> Response<Body> {
                 Err(_) => json_error(404, "预览不存在"),
             }
         }
+        ["media", "bridge-callback"] => {
+            let method = req.method().as_str().to_uppercase();
+            if method == "OPTIONS" {
+                return Response::builder()
+                    .status(204)
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, GET, OPTIONS")
+                    .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+                    .body(Cow::Borrowed(&[][..]))
+                    .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])));
+            }
+            let query = req.uri().query().unwrap_or("");
+            let mut req_id = String::new();
+            for kv in query.split('&') {
+                if let Some(v) = kv.strip_prefix("id=") {
+                    req_id = decode(v);
+                }
+            }
+            if !req_id.is_empty() {
+                let body_bytes = req.body();
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+                    crate::contexts::media::bridge::complete_bridge_request(&req_id, val);
+                }
+            }
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Cow::Borrowed(&b"{\"ok\":true}"[..]))
+                .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
+        }
         ["media", "proxy"] => {
             let query = req.uri().query().unwrap_or("");
             let mut site_id = String::from("aitag");

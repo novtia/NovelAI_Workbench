@@ -51,6 +51,23 @@ fn resolve_legacy_dir() -> Option<PathBuf> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            // 主窗口关闭或销毁时，关闭所有隐藏的后台辅助窗口（如 Cloudflare 验证窗口）并彻底退出进程
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                        let app = window.app_handle().clone();
+                        for (label, win) in app.webview_windows() {
+                            if label != "main" {
+                                let _ = win.destroy();
+                            }
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                }
+            }
+        })
         .register_asynchronous_uri_scheme_protocol("wb", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {

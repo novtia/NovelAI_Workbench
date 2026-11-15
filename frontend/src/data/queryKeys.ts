@@ -32,8 +32,9 @@ export const queryKeys = {
     order: string,
     hasTag: string,
     isDeleted: string,
+    minPosts: number,
     page: number,
-  ) => ["media-artists", siteId, name, url, order, hasTag, isDeleted, page] as const,
+  ) => ["media-artists", siteId, name, url, order, hasTag, isDeleted, minPosts, page] as const,
   mediaArtistPreview: (siteId: string, artistName: string) =>
     ["media-artist-preview", siteId, artistName] as const,
 };

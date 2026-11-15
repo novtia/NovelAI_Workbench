@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
-  ChevronLeft,
-  ChevronRight,
   Images,
   RefreshCw,
   Search,
@@ -23,6 +21,7 @@ import {
   type MediaRating,
   type MediaSort,
 } from "@/state";
+import { MediaPager } from "./MediaPager";
 
 const CAT_LABEL: Record<MediaTagCategory, string> = {
   artist: "画师",
@@ -63,11 +62,13 @@ export function MediaToolbar({
   const rating = useMediaStore((s) => s.rating);
   const aiTypeFilter = useMediaStore((s) => s.aiTypeFilter);
   const showR18 = useMediaStore((s) => s.showR18);
+  const artistPage = useMediaStore((s) => s.artistPage);
   const backToHome = useMediaStore((s) => s.backToHome);
   const enterSite = useMediaStore((s) => s.enterSite);
   const switchDanbooruTab = useMediaStore((s) => s.switchDanbooruTab);
   const submitSearch = useMediaStore((s) => s.submitSearch);
   const setPage = useMediaStore((s) => s.setPage);
+  const setArtistPage = useMediaStore((s) => s.setArtistPage);
   const setSort = useMediaStore((s) => s.setSort);
   const setRating = useMediaStore((s) => s.setRating);
   const setAiTypeFilter = useMediaStore((s) => s.setAiTypeFilter);
@@ -377,28 +378,25 @@ export function MediaToolbar({
               <span className="m-total-count">共 {total.toLocaleString()} 件</span>
             ) : null}
 
-            <div className="m-pager">
-              <button
-                type="button"
-                className="btn m-page-btn"
-                disabled={page <= 1 || loading}
-                title="上一页"
-                onClick={() => setPage(page - 1)}
-              >
-                <ChevronLeft />
-              </button>
-              <span className="m-page-num">P.{page}</span>
-              <button
-                type="button"
-                className="btn m-page-btn"
-                disabled={!hasMore || loading}
-                title="下一页"
-                onClick={() => setPage(page + 1)}
-              >
-                <ChevronRight />
-              </button>
-            </div>
+            <MediaPager
+              page={page}
+              hasMore={hasMore}
+              loading={loading}
+              totalPages={
+                isAiTag && total != null && total > 0
+                  ? Math.ceil(total / 60)
+                  : null
+              }
+              onPageChange={setPage}
+            />
           </>
+        ) : mode === "artists" ? (
+          <MediaPager
+            page={artistPage}
+            hasMore={hasMore}
+            loading={loading}
+            onPageChange={setArtistPage}
+          />
         ) : null}
 
         <button
