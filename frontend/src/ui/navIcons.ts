@@ -1,4 +1,5 @@
 import {
+  Bot,
   Brush,
   Compass,
   Cpu,
@@ -51,6 +52,8 @@ export const NAV_ICONS = {
   system: Cpu,
   /** 设置分区：数据维护 */
   data: Database,
+  /** 全局智能体 */
+  agent: Bot,
 } satisfies Record<string, LucideIcon>;
 
 export type NavIconId = keyof typeof NAV_ICONS;

@@ -1,3 +1,4 @@
+pub mod agent_commands;
 pub mod app;
 pub mod assets;
 pub mod commands;
@@ -104,6 +105,7 @@ pub fn run() {
                     let _ = handle.emit("app-log", record);
                 }));
             }
+            services.agent.set_app_handle(app.handle().clone());
             contexts::generation::worker::start_workers(services.generation.clone());
             let debug_mode = services.settings.value_bool("system", "debugMode", false);
             let auto_open = services
@@ -197,6 +199,31 @@ pub fn run() {
             commands::media_check_cf_status,
             commands::media_import_to_album,
             commands::open_external_url,
+            agent_commands::agent_get_settings,
+            agent_commands::agent_put_settings,
+            agent_commands::agent_list_providers,
+            agent_commands::agent_save_provider,
+            agent_commands::agent_delete_provider,
+            agent_commands::agent_fetch_models,
+            agent_commands::agent_list_tools,
+            agent_commands::agent_list_agents,
+            agent_commands::agent_save_custom_agent,
+            agent_commands::agent_delete_custom_agent,
+            agent_commands::agent_list_sessions,
+            agent_commands::agent_create_session,
+            agent_commands::agent_load_session,
+            agent_commands::agent_rename_session,
+            agent_commands::agent_delete_session,
+            agent_commands::agent_update_session_model,
+            agent_commands::agent_delete_message,
+            agent_commands::agent_edit_message,
+            agent_commands::agent_upload_attachment,
+            agent_commands::agent_attach_blob,
+            agent_commands::agent_send_message,
+            agent_commands::agent_regenerate,
+            agent_commands::agent_cancel,
+            agent_commands::agent_answer_ask_user,
+            agent_commands::agent_reply_studio_rpc,
         ])
         .run(tauri::generate_context!())
         .expect("启动画师串工作台失败");

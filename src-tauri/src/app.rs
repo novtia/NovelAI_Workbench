@@ -1,5 +1,6 @@
 //! 装配：把事件库、投影器和各个上下文的服务拼起来（对应 Python 的 `create_app`）。
 
+use crate::contexts::agent::service::AgentService;
 use crate::contexts::gallery::application::{
     ensure_default_album, ensure_single_artist_album, GalleryService,
 };
@@ -47,6 +48,7 @@ pub struct Services {
     pub settings: Arc<SettingsService>,
     pub generation: Arc<GenerationService>,
     pub media: Arc<MediaService>,
+    pub agent: Arc<AgentService>,
 }
 
 pub fn build(data_dir: &Path) -> Res<Services> {
@@ -145,10 +147,25 @@ pub fn build(data_dir: &Path) -> Res<Services> {
                 }
             }
             if !ids.is_empty() {
+                gen.logger.scoped("generation").debug(
+                    "on_purge.cancel_insert",
+                    json!({"count": ids.len(), "ids": ids}),
+                );
                 gen.emit(json!({ "type": "removed", "ids": ids }));
             }
         }));
     }
+    let agent = Arc::new(
+        AgentService::build(
+            data_dir,
+            kernel.clone(),
+            gallery.clone(),
+            generation.clone(),
+            media.clone(),
+            settings.clone(),
+        )
+        .map_err(|e| crate::kernel::DomainError::internal(format!("初始化 Agent 失败：{e}")))?,
+    );
     Ok(Services {
         data_dir: data_dir.to_path_buf(),
         kernel,
@@ -158,6 +175,7 @@ pub fn build(data_dir: &Path) -> Res<Services> {
         settings,
         generation,
         media,
+        agent,
     })
 }
 

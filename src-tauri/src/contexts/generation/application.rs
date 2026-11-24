@@ -531,7 +531,7 @@ impl GenerationService {
         let send_ok = self.queue_tx.send(job_id.clone()).is_ok();
         self.log.debug(
             "submit_job",
-            json!({"jobId": job_id, "source": source, "kind": kind, "sendOk": send_ok}),
+            json!({"jobId": job_id, "source": source, "kind": kind, "sendOk": send_ok, "cancelled": self.cancelled(&job_id)}),
         );
         public.ok_or_else(|| DomainError::internal("任务创建失败"))
     }
@@ -922,10 +922,11 @@ impl GenerationService {
     }
 
     pub fn cancel(&self, job_id: &str) -> Res<Value> {
-        self.cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(job_id.to_string());
+        let cancel_len = {
+            let mut guard = self.cancel.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(job_id.to_string());
+            guard.len()
+        };
         let mut job: GenerationJob = self.k.load(job_id)?;
         if job.version() == 0 {
             return Err(DomainError::not_found("任务不存在"));
@@ -937,7 +938,12 @@ impl GenerationService {
         self.emit(json!({"type": "job", "job": public}));
         self.log.info(
             "cancel_job",
-            json!({"jobId": job_id, "prevStatus": prev_status, "nextStatus": job.status}),
+            json!({
+                "jobId": job_id,
+                "prevStatus": prev_status,
+                "nextStatus": job.status,
+                "cancelSetLen": cancel_len,
+            }),
         );
         public.ok_or_else(|| DomainError::not_found("任务不存在"))
     }
@@ -968,6 +974,7 @@ impl GenerationService {
         mutator: impl FnOnce(&mut GenerationJob),
     ) -> Option<Value> {
         if self.cancelled(job_id) {
+            self.log.debug("mutate_job.cancelled_override", json!({"jobId": job_id}));
             let mut job: GenerationJob = self.k.load(job_id).ok()?;
             if job.version() == 0 {
                 return None;

@@ -117,6 +117,7 @@ export function JobsDock() {
                   onClick={async (e) => {
                     e.stopPropagation();
                     try {
+                      log.info("cancel_btn.click", { jobId: job.id, source: job.source, status: job.status });
                       await generationApi.cancelJob(job.id);
                       await qc.invalidateQueries({ queryKey: queryKeys.jobs });
                     } catch (err) {

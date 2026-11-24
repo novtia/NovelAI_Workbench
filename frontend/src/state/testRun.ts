@@ -20,6 +20,7 @@ import {
 } from "@/data";
 import type { Artwork, Job, ParamSet, StudioForm } from "@/data/types";
 import type { TestTarget } from "@/data/testRun";
+import { createLogger } from "@/lib/logger";
 import { useCollection } from "./collection";
 import { useJobsQuery, useParamSetsQuery } from "./queries";
 import { useSession } from "./session";
@@ -27,6 +28,8 @@ import { useSettings } from "./settingsStore";
 import { confirmDialog } from "./confirm";
 import { pushToast } from "./toast";
 import { useTestRunStore } from "./testRunStore";
+
+const log = createLogger("testRun");
 
 /** 用户点了取消的测试集：排队循环下一轮就会停。 */
 const stopped = new Set<string>();
@@ -109,6 +112,7 @@ export function useTestRun() {
 
   async function cancelActive(id: string, list: Job[]) {
     const pending = list.filter((j) => j.source === "gallery" && String(j.client?.testSetId || "") === id && jobIsActive(j));
+    log.info("cancelActive", { testSetId: id, totalJobs: list.length, pendingCount: pending.length });
     await Promise.allSettled(pending.map((j) => generationApi.cancelJob(j.id)));
   }
 
@@ -137,18 +141,27 @@ export function useTestRun() {
   /** 按顺序把这些画师逐个排进队；图生成完成后由后端自动存进测试集。 */
   async function submitAll(p: ParamSet, targets: TestTarget[], id: string) {
     let n = 0;
+    log.info("submitAll.start", { testSetId: id, presetId: p.id, presetName: p.name, total: targets.length });
     try {
       for (const target of targets) {
-        if (stopped.has(id)) break;
+        if (stopped.has(id)) {
+          log.info("submitAll.stopped", { testSetId: id, submitted: n });
+          break;
+        }
         try {
-          await generationApi.submitJob(buildPayload(p, target, id));
+          const job = await generationApi.submitJob(buildPayload(p, target, id));
           n += 1;
+          if (n <= 3 || n === targets.length) {
+            log.debug("submitAll.item", { testSetId: id, n, targetIndex: target.index, artist: target.name, jobId: job.id });
+          }
         } catch (err) {
+          log.error("submitAll.err", { testSetId: id, n, targetIndex: target.index, artist: target.name, err });
           pushToast(err instanceof Error ? err.message : "排队失败", "error");
           break;
         }
       }
     } finally {
+      log.info("submitAll.done", { testSetId: id, submitted: n });
       useTestRunStore.getState().setSubmitting("");
       await qc.invalidateQueries({ queryKey: queryKeys.jobs });
     }
@@ -248,6 +261,7 @@ export function useTestRun() {
 
   async function cancel() {
     if (!testSetId) return;
+    log.info("cancel.click", { testSetId });
     stopped.add(testSetId);
     await cancelActive(testSetId, jobs);
     await qc.invalidateQueries({ queryKey: queryKeys.jobs });

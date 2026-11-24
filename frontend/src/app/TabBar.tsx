@@ -3,7 +3,7 @@ import { useStore } from "zustand";
 import type { LucideIcon } from "lucide-react";
 import { NAV_ICONS } from "@/ui/navIcons";
 import { WindowControls } from "./WindowControls";
-import { useAlbumsQuery, useSession, useStudioStore, useTabs, type Tab, type ViewId } from "@/state";
+import { useAgentStore, useAlbumsQuery, useSession, useStudioStore, useTabs, type Tab, type ViewId } from "@/state";
 
 export const VIEW_META: Record<ViewId, { label: string; Icon: LucideIcon }> = {
   gallery: { label: "图库", Icon: NAV_ICONS.gallery },
@@ -100,6 +100,9 @@ export function TabBar() {
   const closeTab = useTabs((s) => s.closeTab);
   const activateTab = useTabs((s) => s.activateTab);
   const moveTab = useTabs((s) => s.moveTab);
+  const agentOpen = useAgentStore((s) => s.panelOpen);
+  const toggleAgent = useAgentStore((s) => s.togglePanel);
+  const agentBusy = useAgentStore((s) => Object.values(s.busyBySession).some(Boolean));
   const dragId = useRef<string | null>(null);
   const [drop, setDrop] = useState<{ id: string; side: "before" | "after" } | null>(null);
 
@@ -122,6 +125,9 @@ export function TabBar() {
       } else if ((mod || e.altKey) && !e.shiftKey && key === "w") {
         e.preventDefault();
         closeTab(cur);
+      } else if (mod && !e.shiftKey && !e.altKey && key === "j") {
+        e.preventDefault();
+        useAgentStore.getState().togglePanel();
       }
     }
     window.addEventListener("keydown", onKey);
@@ -182,6 +188,17 @@ export function TabBar() {
         +
       </button>
       <div className="wb-tab-fill" data-tauri-drag-region />
+      <button
+        type="button"
+        className={`wb-agent-toggle${agentOpen ? " active" : ""}`}
+        title="开关全局智能体面板 (Ctrl+J)"
+        aria-pressed={agentOpen}
+        onClick={toggleAgent}
+      >
+        <NAV_ICONS.agent />
+        <span>灵枢</span>
+        {agentBusy ? <span className="wb-agent-toggle-dot" /> : null}
+      </button>
       <WindowControls />
     </div>
   );

@@ -20,11 +20,18 @@ pub fn rewrite_legacy(s: &str) -> Option<String> {
     if let Some(rest) = s.strip_prefix("/api/nai/jobs/") {
         return Some(format!("{}/jobs/{rest}", base()));
     }
+    if let Some(rest) = s.strip_prefix("/api/agent-media/") {
+        return Some(format!("{}/agent-media/{rest}", base()));
+    }
     None
 }
 
 pub fn blob_path(digest: &str) -> String {
     format!("/api/blobs/{digest}")
+}
+
+pub fn agent_media_path(session_id: &str, file_name: &str) -> String {
+    format!("/api/agent-media/{session_id}/{file_name}")
 }
 
 pub fn preview_path(job_id: &str, sample: i64) -> String {

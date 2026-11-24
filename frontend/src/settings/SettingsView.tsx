@@ -5,9 +5,10 @@ import { confirmDialog } from "@/state/confirm";
 import { useSettingsStore } from "@/state/settingsStore";
 import { pushToast } from "@/state/toast";
 import { NAV_ICONS } from "@/ui/navIcons";
-import { SECTIONS, DATA_PAGE, allItems, findSection, matchesQuery, type SettingsPageId } from "./catalog";
+import { SECTIONS, AGENT_PAGE, DATA_PAGE, allItems, findSection, matchesQuery, type SettingsPageId } from "./catalog";
 import { Card, SettingRow } from "./controls";
 import { AccountsPanel } from "./AccountsPanel";
+import { AgentSettingsPanel } from "./AgentSettingsPanel";
 import { DataMaintenancePanel, LotteryApplyPanel } from "./panels";
 import { SystemSettingsPanel } from "./SystemSettingsPanel";
 
@@ -23,6 +24,7 @@ const PAGE_ICONS: Record<SettingsPageId, LucideIcon> = {
   account: NAV_ICONS.account,
   network: NAV_ICONS.network,
   system: NAV_ICONS.system,
+  agent: NAV_ICONS.agent,
   data: NAV_ICONS.data,
 };
 
@@ -35,9 +37,10 @@ export function SettingsView() {
 
   const q = query.trim();
   const isDataPage = active === "data";
-  const section = isDataPage ? null : findSection(active);
-  const pageTitle = isDataPage ? DATA_PAGE.title : section!.title;
-  const pageDesc = isDataPage ? DATA_PAGE.desc : section!.desc;
+  const isAgentPage = active === "agent";
+  const section = isDataPage || isAgentPage ? null : findSection(active);
+  const pageTitle = isDataPage ? DATA_PAGE.title : isAgentPage ? AGENT_PAGE.title : section!.title;
+  const pageDesc = isDataPage ? DATA_PAGE.desc : isAgentPage ? AGENT_PAGE.desc : section!.desc;
 
   const results = useMemo(() => (q ? allItems().filter((e) => matchesQuery(e, q)) : []), [q]);
   const grouped = useMemo(() => {
@@ -100,22 +103,39 @@ export function SettingsView() {
             );
           })}
           {(() => {
+            const AgentIcon = PAGE_ICONS.agent;
             const DataIcon = PAGE_ICONS.data;
             return (
-              <button
-                key={DATA_PAGE.id}
-                type="button"
-                className={`s-nav-item${!q && active === DATA_PAGE.id ? " active" : ""}`}
-                onClick={() => {
-                  setActive(DATA_PAGE.id);
-                  setQuery("");
-                }}
-              >
-                <span className="s-nav-glyph" aria-hidden="true">
-                  <DataIcon />
-                </span>
-                <span className="s-nav-title">{DATA_PAGE.title}</span>
-              </button>
+              <>
+                <button
+                  key={AGENT_PAGE.id}
+                  type="button"
+                  className={`s-nav-item${!q && active === AGENT_PAGE.id ? " active" : ""}`}
+                  onClick={() => {
+                    setActive(AGENT_PAGE.id);
+                    setQuery("");
+                  }}
+                >
+                  <span className="s-nav-glyph" aria-hidden="true">
+                    <AgentIcon />
+                  </span>
+                  <span className="s-nav-title">{AGENT_PAGE.title}</span>
+                </button>
+                <button
+                  key={DATA_PAGE.id}
+                  type="button"
+                  className={`s-nav-item${!q && active === DATA_PAGE.id ? " active" : ""}`}
+                  onClick={() => {
+                    setActive(DATA_PAGE.id);
+                    setQuery("");
+                  }}
+                >
+                  <span className="s-nav-glyph" aria-hidden="true">
+                    <DataIcon />
+                  </span>
+                  <span className="s-nav-title">{DATA_PAGE.title}</span>
+                </button>
+              </>
             );
           })()}
         </nav>
@@ -162,6 +182,8 @@ export function SettingsView() {
             <div className="s-scroll" key={active}>
               {isDataPage ? (
                 <DataMaintenancePanel />
+              ) : isAgentPage ? (
+                <AgentSettingsPanel />
               ) : active === "system" ? (
                 <SystemSettingsPanel onNavigateData={() => setActive("data")} />
               ) : (

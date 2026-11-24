@@ -1,0 +1,1300 @@
+//! Agent 应用服务：装配工具池、多供应商引擎、会话流式调度与子代理宿主。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
+
+use super::ai::agent::config::definition::{AgentDefinition, AgentSource};
+use super::ai::agent::config::mcp::StaticMcpRegistry;
+use super::ai::agent::config::registry::AgentRegistry;
+use super::ai::agent::core::attachment::Attachment;
+use super::ai::agent::core::permission::{DefaultModeResolver, PlanModeResolver};
+use super::ai::agent::core::task::TaskStore;
+use super::ai::agent::exec::engine::{ProviderEngine, ProviderQueryEngine};
+use super::ai::agent::exec::query::{QueryEngine, ToolEventCallback};
+use super::ai::agent::exec::runner::{run_agent, RunAgentParams, RunAgentResult};
+use super::ai::agent::tools::agent_tool::{
+    AgentTool, ChatRequestFactory, ChildStreamHooks, SpawnedTempSession, SubagentSessionHost,
+};
+use super::ai::agent::tools::ask_user::AskUserTool;
+use super::ai::agent::tools::basket::ArtistBasketTool;
+use super::ai::agent::tools::fix_tool_call::FixToolCallTool;
+use super::ai::agent::tools::gallery::GallerySearchTool;
+use super::ai::agent::tools::media::MediaDanbooruTool;
+use super::ai::agent::tools::novelai::NovelAITool;
+use super::ai::agent::tools::prompt_registry::{PromptAnswer, PromptAnswerItem, PromptRegistry};
+use super::ai::agent::tools::studio_bridge::{StudioRpcRegistry, StudioWorkspaceTool};
+use super::ai::agent::tools::todo::TodoListTool;
+use super::ai::agent::tools::{
+    set_tool_description_overrides, ToolPool,
+};
+use super::ai::agent::types::{AgentRunMode, MessageEvent, QuerySource};
+use super::ai::block_timeline::restore_timeline_from_blocks;
+use super::ai::chat::{
+    AttachmentBytes, ChatRequest, HistoryTurn, TextDeltaCallback,
+};
+use super::ai::http_proxy;
+use super::ai::parameters;
+use super::ai::providers::model_list::{fetch_models, RemoteModelInfo};
+use super::ai::router;
+use super::ai::stream_split::{strip_leaked_host_tool_log, StreamContentSplitter};
+use super::error::{AppError, AppResult};
+use super::providers_vault::ProvidersVault;
+use super::storage::{now_ms, AgentStore};
+use super::types::{
+    AgentAttachment, AgentMessage, AgentSession, AgentSessionSummary, AgentSettings,
+    AgentSummaryDto, AgentToolSpecDto, CustomAgent, ModelParamSettings, ModelProvider,
+    PublicModelProvider, SessionWithMessages,
+};
+use crate::contexts::gallery::application::GalleryService;
+use crate::contexts::generation::application::GenerationService;
+use crate::contexts::generation::nai_client::NetConfig;
+use crate::contexts::media::service::MediaService;
+use crate::contexts::settings::application::SettingsService;
+use crate::kernel::bus::Kernel;
+
+type StreamBlocks = Arc<Mutex<Vec<Value>>>;
+
+pub struct AgentService {
+    pub store: Arc<AgentStore>,
+    pub vault: Arc<ProvidersVault>,
+    pub registry: Arc<AgentRegistry>,
+    pub tools: Arc<ToolPool>,
+    pub prompt_registry: Arc<PromptRegistry>,
+    pub studio_rpc: Arc<StudioRpcRegistry>,
+    pub task_store: Arc<TaskStore>,
+    pub mcp: Arc<StaticMcpRegistry>,
+    pub provider_engine: Arc<ProviderEngine>,
+    pub query_engine: Arc<dyn QueryEngine>,
+    pub app: Arc<RwLock<Option<AppHandle>>>,
+    pub kernel: Arc<Kernel>,
+    pub settings: Arc<SettingsService>,
+    aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+}
+
+struct WorkbenchChatFactory {
+    store: Arc<AgentStore>,
+    vault: Arc<ProvidersVault>,
+}
+
+impl ChatRequestFactory for WorkbenchChatFactory {
+    fn build(
+        &self,
+        prompt: &str,
+        _agent_type: &str,
+        definition: &AgentDefinition,
+        session_id: Option<&str>,
+    ) -> AppResult<(ChatRequest, Vec<Attachment>)> {
+        let settings = self.store.get_settings()?;
+        let session = session_id.and_then(|id| self.store.get_session(id).ok());
+        let (provider, model_id, llm_params) = resolve_provider_and_model(
+            &self.vault,
+            &settings,
+            session.as_ref(),
+            definition.model.as_deref(),
+        )?;
+        let params = parameters::factory().build("auto".into(), "auto".into(), llm_params);
+        let req = router::build_chat_request(
+            &provider,
+            &model_id,
+            prompt.to_string(),
+            Vec::new(),
+            settings.system_prompt.clone(),
+            Vec::new(),
+            params,
+        )?;
+        Ok((req, Vec::new()))
+    }
+}
+
+struct WorkbenchSubagentHost {
+    store: Arc<AgentStore>,
+    app: Arc<RwLock<Option<AppHandle>>>,
+    child_blocks: Mutex<HashMap<String, StreamBlocks>>,
+}
+
+impl WorkbenchSubagentHost {
+    fn new(store: Arc<AgentStore>, app: Arc<RwLock<Option<AppHandle>>>) -> Self {
+        Self {
+            store,
+            app,
+            child_blocks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn emit(&self, event: &str, payload: Value) {
+        if let Ok(g) = self.app.read() {
+            if let Some(app) = g.as_ref() {
+                let _ = app.emit(event, payload);
+            }
+        }
+    }
+}
+
+impl SubagentSessionHost for WorkbenchSubagentHost {
+    fn prepare_temp_session(
+        &self,
+        parent_session_id: &str,
+        parent_request_message_id: Option<&str>,
+        tool_call_id: &str,
+        title: &str,
+        prompt: &str,
+    ) -> AppResult<SpawnedTempSession> {
+        let parent = self.store.get_session(parent_session_id).ok();
+        let child = self.store.create_session(
+            Some(title),
+            parent.as_ref().and_then(|s| s.provider_id.as_deref()),
+            parent.as_ref().and_then(|s| s.model.as_deref()),
+            Some("general-purpose"),
+            Some(parent_session_id),
+            true,
+        )?;
+        let user_msg = self
+            .store
+            .insert_message(&child.id, "user", Some(prompt), None)?;
+        self.emit(
+            "agent://tool",
+            json!({
+                "sessionId": parent_session_id,
+                "messageId": parent_request_message_id,
+                "kind": "progress",
+                "id": tool_call_id,
+                "tool": "Agent",
+                "output": { "status": "running", "child_session_id": child.id },
+                "isError": false,
+            }),
+        );
+        Ok(SpawnedTempSession {
+            session_id: child.id,
+            user_message_id: user_msg.id,
+        })
+    }
+
+    fn begin_child_stream(
+        &self,
+        child_session_id: &str,
+        request_message_id: &str,
+    ) -> ChildStreamHooks {
+        let blocks: StreamBlocks = Arc::new(Mutex::new(Vec::new()));
+        if let Ok(mut g) = self.child_blocks.lock() {
+            g.insert(child_session_id.to_string(), blocks.clone());
+        }
+        let on_text_delta = make_stream_text_cb(
+            self.app.clone(),
+            child_session_id.to_string(),
+            request_message_id.to_string(),
+            blocks.clone(),
+        );
+        let on_tool_event = make_tool_event_cb(
+            self.app.clone(),
+            child_session_id.to_string(),
+            request_message_id.to_string(),
+            blocks,
+        );
+        ChildStreamHooks {
+            on_text_delta,
+            on_tool_event,
+        }
+    }
+
+    fn finalize_temp_session(
+        &self,
+        child: &SpawnedTempSession,
+        result: &RunAgentResult,
+        model: &str,
+        provider: &str,
+    ) -> AppResult<()> {
+        let blocks = self
+            .child_blocks
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&child.session_id))
+            .map(|b| b.lock().ok().map(|v| v.clone()).unwrap_or_default())
+            .unwrap_or_default();
+        let params = json!({
+            "model": model,
+            "provider": provider,
+            "usage": result.usage,
+            "blocks": blocks,
+            "timeline": restore_timeline_from_blocks(&blocks),
+        });
+        let text = result
+            .final_text
+            .as_deref()
+            .map(strip_leaked_host_tool_log)
+            .filter(|s| !s.trim().is_empty());
+        self.store
+            .insert_message(&child.session_id, "assistant", text.as_deref(), Some(&params))?;
+        Ok(())
+    }
+
+    fn abandon_temp_session(
+        &self,
+        child: &SpawnedTempSession,
+        parent_session_id: &str,
+        parent_request_message_id: Option<&str>,
+        tool_call_id: Option<&str>,
+        reason: &str,
+    ) {
+        if let Ok(mut g) = self.child_blocks.lock() {
+            g.remove(&child.session_id);
+        }
+        let _ = self
+            .store
+            .insert_message(&child.session_id, "error", Some(reason), None);
+        if let Some(tid) = tool_call_id {
+            self.emit(
+                "agent://tool",
+                json!({
+                    "sessionId": parent_session_id,
+                    "messageId": parent_request_message_id,
+                    "kind": "result",
+                    "id": tid,
+                    "tool": "Agent",
+                    "output": { "status": "failed", "error": reason, "child_session_id": child.session_id },
+                    "isError": true,
+                }),
+            );
+        }
+    }
+}
+
+impl AgentService {
+    pub fn build(
+        data_dir: &Path,
+        kernel: Arc<Kernel>,
+        gallery: Arc<GalleryService>,
+        generation: Arc<GenerationService>,
+        media: Arc<MediaService>,
+        settings: Arc<SettingsService>,
+    ) -> AppResult<Self> {
+        let store = Arc::new(AgentStore::open(data_dir)?);
+        let vault = Arc::new(ProvidersVault::new(
+            data_dir.join("secrets").join("agent_providers.json"),
+        ));
+        let registry = Arc::new(AgentRegistry::with_builtins());
+        let task_store = Arc::new(TaskStore::new());
+        let mcp = Arc::new(StaticMcpRegistry::new());
+        let provider_engine = Arc::new(ProviderEngine::new());
+        let app: Arc<RwLock<Option<AppHandle>>> = Arc::new(RwLock::new(None));
+        let prompt_registry = Arc::new(PromptRegistry::new());
+        let studio_rpc = Arc::new(StudioRpcRegistry::new());
+
+        let tools = Arc::new(ToolPool::new());
+        // 1-4: 保留自 MoyanAgent 的交互/任务/修正/生图工具
+        tools.register(AskUserTool::new(prompt_registry.clone()));
+        tools.register_todo_list(TodoListTool::new());
+        tools.register(FixToolCallTool::new());
+        tools.register(NovelAITool::new(generation, gallery.clone()));
+        // 5-8: 画师串工作台专属工具
+        tools.register(StudioWorkspaceTool::new(studio_rpc.clone()));
+        tools.register(ArtistBasketTool::new(
+            gallery.clone(),
+            settings.clone(),
+            app.clone(),
+        ));
+        tools.register(GallerySearchTool::new(gallery));
+        tools.register(MediaDanbooruTool::new(media, app.clone()));
+
+        let resolver: Arc<dyn super::ai::agent::PermissionResolver> =
+            Arc::new(PlanModeResolver::new(DefaultModeResolver));
+        let query_engine: Arc<dyn QueryEngine> = Arc::new(ProviderQueryEngine::new(
+            provider_engine.clone(),
+            resolver,
+        ));
+
+        // 9: 子代理工具
+        let chat_factory: Arc<dyn ChatRequestFactory> = Arc::new(WorkbenchChatFactory {
+            store: store.clone(),
+            vault: vault.clone(),
+        });
+        let session_host: Arc<dyn SubagentSessionHost> =
+            Arc::new(WorkbenchSubagentHost::new(store.clone(), app.clone()));
+        let agent_tool = AgentTool::new(
+            registry.clone(),
+            tools.clone(),
+            task_store.clone(),
+            query_engine.clone(),
+            mcp.clone(),
+        )
+        .with_chat_factory(chat_factory)
+        .with_session_host(session_host);
+        tools.register(agent_tool);
+
+        let svc = Self {
+            store,
+            vault,
+            registry,
+            tools,
+            prompt_registry,
+            studio_rpc,
+            task_store,
+            mcp,
+            provider_engine,
+            query_engine,
+            app,
+            kernel,
+            settings,
+            aborts: Mutex::new(HashMap::new()),
+        };
+        svc.sync_runtime_config();
+        Ok(svc)
+    }
+
+    pub fn set_app_handle(&self, handle: AppHandle) {
+        if let Ok(mut g) = self.app.write() {
+            *g = Some(handle.clone());
+        }
+        self.studio_rpc.set_app_handle(handle);
+    }
+
+    pub fn sync_network_proxy(&self) {
+        let cfg = NetConfig {
+            mode: self
+                .settings
+                .value("network", "proxyMode")
+                .as_str()
+                .unwrap_or("system")
+                .to_string(),
+            proxy_url: self
+                .settings
+                .value("network", "proxyUrl")
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            connect_timeout: self.settings.value_f64("network", "connectTimeoutSec", 15.0),
+        };
+        http_proxy::set_net_config(cfg);
+    }
+
+    pub fn sync_runtime_config(&self) {
+        self.sync_network_proxy();
+        if let Ok(s) = self.store.get_settings() {
+            self.tools.set_global_deny(s.disabled_tools.clone());
+            set_tool_description_overrides(s.tool_descriptions.clone());
+            super::ai::agent::exec::engine::set_agent_loop_max_retries(s.max_retries.max(0) as u32);
+        }
+        if let Ok(customs) = self.store.list_custom_agents() {
+            let defs: Vec<AgentDefinition> = customs
+                .into_iter()
+                .map(|c| {
+                    let mut d = AgentDefinition::builtin(&c.agent_type, c.system_prompt);
+                    d.source = AgentSource::User;
+                    d.when_to_use = if c.when_to_use.trim().is_empty() {
+                        c.name
+                    } else {
+                        c.when_to_use
+                    };
+                    d.model = c.model;
+                    d.tools = if c.tools.is_empty() {
+                        vec!["*".into()]
+                    } else {
+                        c.tools
+                    };
+                    d
+                })
+                .collect();
+            self.registry.set_user_config(defs, Vec::new());
+        }
+    }
+
+    fn emit(&self, event: &str, payload: Value) {
+        if let Ok(g) = self.app.read() {
+            if let Some(app) = g.as_ref() {
+                let _ = app.emit(event, payload);
+            }
+        }
+    }
+
+    // ─── Config & Catalog ──────────────────────────────────────────────────
+
+    pub fn get_settings(&self) -> AppResult<AgentSettings> {
+        self.store.get_settings()
+    }
+
+    pub fn update_settings(&self, patch: &Value) -> AppResult<AgentSettings> {
+        let mut s = self.store.get_settings()?;
+        if let Some(v) = patch.get("defaultProviderId").and_then(Value::as_str) {
+            s.default_provider_id = v.trim().to_string();
+        }
+        if let Some(v) = patch.get("defaultModel").and_then(Value::as_str) {
+            s.default_model = v.trim().to_string();
+        }
+        if let Some(v) = patch.get("quickProviderId").and_then(Value::as_str) {
+            s.quick_provider_id = v.trim().to_string();
+        }
+        if let Some(v) = patch.get("quickModel").and_then(Value::as_str) {
+            s.quick_model = v.trim().to_string();
+        }
+        if let Some(v) = patch.get("systemPrompt").and_then(Value::as_str) {
+            s.system_prompt = v.to_string();
+        }
+        if let Some(v) = patch.get("historyTurns").and_then(Value::as_i64) {
+            s.history_turns = v.clamp(1, 100);
+        }
+        if let Some(v) = patch.get("maxRetries").and_then(Value::as_i64) {
+            s.max_retries = v.clamp(0, 20);
+        }
+        if let Some(v) = patch.get("defaultParams") {
+            if let Ok(p) = serde_json::from_value::<ModelParamSettings>(v.clone()) {
+                s.default_params = p;
+            }
+        }
+        if let Some(arr) = patch.get("disabledTools").and_then(Value::as_array) {
+            s.disabled_tools = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect();
+        }
+        if let Some(obj) = patch.get("toolDescriptions").and_then(Value::as_object) {
+            s.tool_descriptions = obj
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect();
+        }
+        let saved = self.store.save_settings(&s)?;
+        self.sync_runtime_config();
+        Ok(saved)
+    }
+
+    pub fn list_providers(&self) -> Vec<PublicModelProvider> {
+        self.vault.list_public()
+    }
+
+    pub fn save_provider(&self, id: Option<&str>, patch: &Value) -> AppResult<PublicModelProvider> {
+        self.vault.save(id, patch)
+    }
+
+    pub fn delete_provider(&self, id: &str) -> AppResult<()> {
+        self.vault.delete(id)
+    }
+
+    pub async fn fetch_provider_models(
+        &self,
+        provider_id: Option<&str>,
+        sdk: &str,
+        endpoint: &str,
+        api_key: Option<&str>,
+    ) -> AppResult<Vec<RemoteModelInfo>> {
+        self.sync_network_proxy();
+        let resolved_key = api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                provider_id
+                    .and_then(|id| self.vault.get(id))
+                    .map(|p| p.api_key)
+            })
+            .unwrap_or_default();
+        fetch_models(sdk, endpoint, &resolved_key).await
+    }
+
+    pub fn list_tools(&self) -> AppResult<Vec<AgentToolSpecDto>> {
+        let s = self.store.get_settings()?;
+        let disabled: std::collections::HashSet<&str> =
+            s.disabled_tools.iter().map(String::as_str).collect();
+        let out = self
+            .tools
+            .all()
+            .into_iter()
+            .map(|t| {
+                let spec = t.spec();
+                AgentToolSpecDto {
+                    name: spec.name.clone(),
+                    description: spec.description.clone(),
+                    read_only: spec.read_only,
+                    disabled: disabled.contains(spec.name.as_str()),
+                }
+            })
+            .collect();
+        Ok(out)
+    }
+
+    pub fn list_agents(&self) -> AppResult<Vec<AgentSummaryDto>> {
+        let customs: HashMap<String, CustomAgent> = self
+            .store
+            .list_custom_agents()?
+            .into_iter()
+            .map(|c| (c.agent_type.clone(), c))
+            .collect();
+        let mut out = Vec::new();
+        for def in self.registry.active().into_values() {
+            let is_builtin = matches!(def.source, AgentSource::BuiltIn);
+            let name = customs
+                .get(&def.agent_type)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| def.agent_type.clone());
+            out.push(AgentSummaryDto {
+                agent_type: def.agent_type,
+                name,
+                when_to_use: def.when_to_use,
+                builtin: is_builtin,
+                tools: def.tools,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_custom_agents(&self) -> AppResult<Vec<CustomAgent>> {
+        self.store.list_custom_agents()
+    }
+
+    pub fn save_custom_agent(
+        &self,
+        agent_type: Option<&str>,
+        name: &str,
+        when_to_use: &str,
+        system_prompt: &str,
+        model: Option<&str>,
+        tools: &[String],
+    ) -> AppResult<CustomAgent> {
+        let saved = self.store.save_custom_agent(
+            agent_type,
+            name,
+            when_to_use,
+            system_prompt,
+            model,
+            tools,
+        )?;
+        self.sync_runtime_config();
+        Ok(saved)
+    }
+
+    pub fn delete_custom_agent(&self, agent_type: &str) -> AppResult<()> {
+        self.store.delete_custom_agent(agent_type)?;
+        self.sync_runtime_config();
+        Ok(())
+    }
+
+    // ─── Sessions & Attachments ────────────────────────────────────────────
+
+    pub fn list_sessions(&self) -> AppResult<Vec<AgentSessionSummary>> {
+        self.store.list_sessions()
+    }
+
+    pub fn create_session(
+        &self,
+        title: Option<&str>,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+        agent_type: Option<&str>,
+    ) -> AppResult<AgentSession> {
+        self.store
+            .create_session(title, provider_id, model, agent_type, None, false)
+    }
+
+    pub fn load_session(&self, id: &str) -> AppResult<SessionWithMessages> {
+        self.store.load_session(id)
+    }
+
+    pub fn rename_session(&self, id: &str, title: &str) -> AppResult<()> {
+        self.store.rename_session(id, title)
+    }
+
+    pub fn delete_session(&self, id: &str) -> AppResult<()> {
+        self.cancel(id);
+        self.store.delete_session(id)
+    }
+
+    pub fn update_session_model(
+        &self,
+        id: &str,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+        agent_type: Option<&str>,
+        llm_params: Option<&ModelParamSettings>,
+    ) -> AppResult<AgentSession> {
+        self.store
+            .update_session_model(id, provider_id, model, agent_type, llm_params)
+    }
+
+    pub fn delete_message(&self, id: &str) -> AppResult<()> {
+        self.store.delete_message(id)
+    }
+
+    pub fn update_message_text(&self, id: &str, text: &str) -> AppResult<()> {
+        self.store.update_message_text(id, text)
+    }
+
+    pub fn upload_attachment(
+        &self,
+        session_id: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> AppResult<AgentAttachment> {
+        self.store.save_uploaded_attachment(session_id, mime, bytes)
+    }
+
+    pub fn attach_blob(&self, session_id: &str, blob_hash: &str) -> AppResult<AgentAttachment> {
+        let digest = blob_hash.trim().to_lowercase();
+        let path = self
+            .kernel
+            .blobs
+            .find(&digest)
+            .ok_or_else(|| AppError::NotFound(format!("blob not found: {digest}")))?;
+        let data = std::fs::read(&path)?;
+        let mime = sniff_mime(&data);
+        let dims = image::load_from_memory(&data)
+            .ok()
+            .map(|img| (img.width() as i64, img.height() as i64));
+        self.store.save_blob_attachment(
+            session_id,
+            None,
+            "input",
+            &digest,
+            mime,
+            dims.map(|d| d.0),
+            dims.map(|d| d.1),
+            data.len() as i64,
+            0,
+        )
+    }
+
+    pub fn answer_ask_user(
+        &self,
+        session_id: Option<&str>,
+        prompt_id: &str,
+        answer: String,
+        items: Vec<(String, String)>,
+    ) -> bool {
+        let mapped: Vec<PromptAnswerItem> = items
+            .into_iter()
+            .map(|(prompt, answer)| PromptAnswerItem { prompt, answer })
+            .collect();
+        self.prompt_registry
+            .answer(session_id, prompt_id, PromptAnswer { answer, items: mapped })
+    }
+
+    pub fn reply_studio_rpc(&self, request_id: &str, result: Result<Value, String>) -> bool {
+        self.studio_rpc.reply(request_id, result)
+    }
+
+    pub fn cancel(&self, session_id: &str) {
+        if let Ok(mut g) = self.aborts.lock() {
+            if let Some(h) = g.remove(session_id) {
+                h.abort();
+            }
+        }
+    }
+
+    // ─── Chat / Agent Execution ────────────────────────────────────────────
+
+    fn read_attachment_bytes(&self, att: &AgentAttachment) -> AppResult<AttachmentBytes> {
+        let bytes = if let Some(hash) = att.blob_hash.as_deref().filter(|s| !s.is_empty()) {
+            let p = self
+                .kernel
+                .blobs
+                .find(hash)
+                .ok_or_else(|| AppError::NotFound(format!("blob missing: {hash}")))?;
+            std::fs::read(p)?
+        } else {
+            let p = self.store.media_root().join(&att.session_id).join(&att.rel_path);
+            std::fs::read(p)?
+        };
+        Ok(AttachmentBytes {
+            bytes,
+            mime: att.mime.clone(),
+            media_role: None,
+            source_url: None,
+        })
+    }
+
+    fn build_history_turns(&self, session_id: &str, exclude_msg_id: &str, limit: usize) -> AppResult<Vec<HistoryTurn>> {
+        let loaded = self.store.load_session(session_id)?;
+        let mut msgs: Vec<AgentMessage> = loaded
+            .messages
+            .into_iter()
+            .filter(|m| m.id != exclude_msg_id && (m.role == "user" || m.role == "assistant"))
+            .collect();
+        let max_msgs = limit.saturating_mul(2);
+        if max_msgs > 0 && msgs.len() > max_msgs {
+            msgs = msgs.split_off(msgs.len() - max_msgs);
+        }
+        let mut turns = Vec::with_capacity(msgs.len());
+        for m in msgs {
+            let mut images = Vec::new();
+            if m.role == "user" {
+                for att in &m.attachments {
+                    if let Ok(ab) = self.read_attachment_bytes(att) {
+                        images.push(ab);
+                    }
+                }
+            }
+            let thinking_content = m
+                .params
+                .get("thinking_content")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let timeline = if m.role == "assistant" {
+                m.params
+                    .get("blocks")
+                    .and_then(Value::as_array)
+                    .map(|b| restore_timeline_from_blocks(b))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            turns.push(HistoryTurn {
+                role: m.role,
+                text: m.text,
+                images,
+                thinking_content,
+                timeline,
+            });
+        }
+        Ok(turns)
+    }
+
+    pub async fn send_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt: &str,
+        attachment_ids: &[String],
+    ) -> AppResult<(AgentMessage, AgentMessage)> {
+        self.sync_network_proxy();
+        let session = self.store.get_session(session_id)?;
+        let user_msg = self
+            .store
+            .insert_message(session_id, "user", Some(prompt), None)?;
+        if !attachment_ids.is_empty() {
+            self.store
+                .bind_attachments_to_message(attachment_ids, &user_msg.id)?;
+        }
+        // 自动给首次发言的默认会话起标题
+        if session.title == "新对话" {
+            let short: String = prompt.trim().chars().take(18).collect();
+            if !short.is_empty() {
+                let _ = self.store.rename_session(session_id, &short);
+            }
+        }
+        self.run_turn_for_user_message(session_id, &user_msg.id)
+            .await
+    }
+
+    pub async fn regenerate(
+        self: &Arc<Self>,
+        session_id: &str,
+        user_message_id: &str,
+    ) -> AppResult<(AgentMessage, AgentMessage)> {
+        self.sync_network_proxy();
+        self.store.delete_messages_after(session_id, user_message_id)?;
+        self.run_turn_for_user_message(session_id, user_message_id)
+            .await
+    }
+
+    async fn run_turn_for_user_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        user_message_id: &str,
+    ) -> AppResult<(AgentMessage, AgentMessage)> {
+        let settings = self.store.get_settings()?;
+        let session = self.store.get_session(session_id)?;
+        let user_msg = self.store.get_message(user_message_id)?;
+        let (provider, model_id, llm_params) =
+            resolve_provider_and_model(&self.vault, &settings, Some(&session), None)?;
+
+        let mut attachments = Vec::new();
+        for att in &user_msg.attachments {
+            if let Ok(ab) = self.read_attachment_bytes(att) {
+                attachments.push(ab);
+            }
+        }
+        let history = self.build_history_turns(
+            session_id,
+            user_message_id,
+            session.history_turns.max(1) as usize,
+        )?;
+        let gen_params = parameters::factory().build("auto".into(), "auto".into(), llm_params);
+        let combined_sys = if session.system_prompt.trim().is_empty() {
+            settings.system_prompt.clone()
+        } else if settings.system_prompt.trim().is_empty() {
+            session.system_prompt.clone()
+        } else {
+            format!("{}\n\n{}", settings.system_prompt.trim(), session.system_prompt.trim())
+        };
+
+        let chat_request = router::build_chat_request(
+            &provider,
+            &model_id,
+            user_msg.text.clone().unwrap_or_default(),
+            attachments,
+            combined_sys.clone(),
+            history,
+            gen_params,
+        )?;
+
+        let definition = self
+            .registry
+            .get(&session.agent_type)
+            .or_else(|| self.registry.get("general-purpose"))
+            .ok_or_else(|| AppError::Config("未找到可用的内置 Agent 定义".into()))?;
+
+        // 构造过滤后的工具池（保留 TodoList 句柄）
+        let worker_pool = Arc::new(ToolPool::new());
+        for (_, tool) in self
+            .tools
+            .filter_for_agent(&definition.tools, &definition.disallowed_tools)
+        {
+            worker_pool.register_arc(tool);
+        }
+        worker_pool.share_todo_list_from(&self.tools);
+
+        let blocks: StreamBlocks = Arc::new(Mutex::new(Vec::new()));
+        let on_text_delta = make_stream_text_cb(
+            self.app.clone(),
+            session_id.to_string(),
+            user_message_id.to_string(),
+            blocks.clone(),
+        );
+        let on_tool_event = make_tool_event_cb(
+            self.app.clone(),
+            session_id.to_string(),
+            user_message_id.to_string(),
+            blocks.clone(),
+        );
+
+        self.emit(
+            "agent://status",
+            json!({ "sessionId": session_id, "messageId": user_message_id, "phase": "generating" }),
+        );
+
+        let query_engine = self.query_engine.clone();
+        let task_store = self.task_store.clone();
+        let mcp = self.mcp.clone();
+        let sid = session_id.to_string();
+        let uid = user_message_id.to_string();
+        let prompt_text = user_msg.text.clone().unwrap_or_default();
+        let parent_sys = (!combined_sys.trim().is_empty()).then_some(combined_sys);
+
+        let handle = tokio::spawn(async move {
+            let _ = &mcp;
+            run_agent(RunAgentParams {
+                definition,
+                prompt: prompt_text,
+                chat_request,
+                tools: worker_pool,
+                engine: query_engine,
+                task_store,
+                run_mode: AgentRunMode::Foreground,
+                parent_system_prompt: parent_sys,
+                project_cwd: None,
+                permission_override: None,
+                initial_attachments: Vec::new(),
+                abort_signal: None,
+                session_id: Some(sid),
+                role_state_scope_id: None,
+                correlation_id: Some(uid),
+                rollback_session_id: None,
+                rollback_request_id: None,
+                query_source: Some(QuerySource::ReplMainThread),
+                token_stats: None,
+                session_logger: None,
+                on_text_delta: Some(on_text_delta),
+                on_tool_event: Some(on_tool_event),
+            })
+            .await
+        });
+
+        {
+            if let Ok(mut g) = self.aborts.lock() {
+                if let Some(prev) = g.insert(session_id.to_string(), handle.abort_handle()) {
+                    prev.abort();
+                }
+            }
+        }
+
+        let join_res = handle.await;
+        if let Ok(mut g) = self.aborts.lock() {
+            g.remove(session_id);
+        }
+        self.emit(
+            "agent://status",
+            json!({ "sessionId": session_id, "messageId": user_message_id, "phase": "idle" }),
+        );
+
+        let mut final_blocks = blocks.lock().ok().map(|g| g.clone()).unwrap_or_default();
+
+        match join_res {
+            Ok(Ok(run_res)) => {
+                let text = concat_blocks_text(&final_blocks, "text")
+                    .or_else(|| run_res.final_text.clone())
+                    .map(|s| strip_leaked_host_tool_log(&s))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let thinking = concat_blocks_text(&final_blocks, "thinking")
+                    .or_else(|| run_res.thinking_content.clone())
+                    .filter(|s| !s.trim().is_empty());
+                let timeline = restore_timeline_from_blocks(&final_blocks);
+                let mut params = json!({
+                    "model": model_id,
+                    "provider": provider.name,
+                    "usage": run_res.usage,
+                    "blocks": final_blocks,
+                    "timeline": timeline,
+                });
+                if let Some(t) = thinking {
+                    params["thinking_content"] = json!(t);
+                }
+                let assistant_msg = self.store.insert_message(
+                    session_id,
+                    "assistant",
+                    text.as_deref(),
+                    Some(&params),
+                )?;
+                let fresh_user = self.store.get_message(user_message_id)?;
+                Ok((fresh_user, assistant_msg))
+            }
+            Ok(Err(err)) => {
+                normalize_interrupted_blocks(&mut final_blocks);
+                if !final_blocks.is_empty() {
+                    let text = concat_blocks_text(&final_blocks, "text");
+                    let params = json!({
+                        "model": model_id,
+                        "provider": provider.name,
+                        "blocks": final_blocks,
+                        "interrupted": true,
+                    });
+                    let _ = self.store.insert_message(
+                        session_id,
+                        "assistant",
+                        text.as_deref(),
+                        Some(&params),
+                    );
+                }
+                let _ = self.store.insert_message(
+                    session_id,
+                    "error",
+                    Some(&err.to_string()),
+                    None,
+                );
+                Err(err)
+            }
+            Err(_) => {
+                normalize_interrupted_blocks(&mut final_blocks);
+                if !final_blocks.is_empty() {
+                    let text = concat_blocks_text(&final_blocks, "text");
+                    let params = json!({
+                        "model": model_id,
+                        "provider": provider.name,
+                        "blocks": final_blocks,
+                        "cancelled": true,
+                    });
+                    let _ = self.store.insert_message(
+                        session_id,
+                        "assistant",
+                        text.as_deref(),
+                        Some(&params),
+                    );
+                }
+                Err(AppError::Canceled)
+            }
+        }
+    }
+}
+
+fn resolve_provider_and_model(
+    vault: &ProvidersVault,
+    settings: &AgentSettings,
+    session: Option<&AgentSession>,
+    model_override: Option<&str>,
+) -> AppResult<(ModelProvider, String, ModelParamSettings)> {
+    let providers = vault.list();
+    let desired_pid = session
+        .and_then(|s| s.provider_id.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let d = settings.default_provider_id.trim();
+            (!d.is_empty()).then_some(d)
+        });
+
+    let provider = desired_pid
+        .and_then(|pid| providers.iter().find(|p| p.id == pid && p.is_configured()))
+        .or_else(|| providers.iter().find(|p| p.is_configured()))
+        .cloned()
+        .ok_or_else(|| {
+            AppError::Config(
+                "尚未配置可用的 LLM 供应商，请前往「设置 → 智能体与模型」填写 API Key 并启用供应商。"
+                    .into(),
+            )
+        })?;
+
+    let model_id = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            session
+                .and_then(|s| s.model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let d = settings.default_model.trim();
+            (!d.is_empty()).then_some(d)
+        })
+        .or_else(|| provider.models.first().map(|m| m.id.as_str()))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            AppError::Config(format!(
+                "供应商「{}」尚未添加任何模型，请在设置中添加模型 ID。",
+                provider.name
+            ))
+        })?;
+
+    let llm_params = session
+        .map(|s| s.llm_params.clone())
+        .unwrap_or_else(|| settings.default_params.clone());
+
+    Ok((provider, model_id, llm_params))
+}
+
+fn concat_blocks_text(blocks: &[Value], kind: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for b in blocks {
+        if b.get("type").and_then(Value::as_str) == Some(kind) {
+            if let Some(c) = b.get("content").and_then(Value::as_str) {
+                if !c.is_empty() {
+                    parts.push(c);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.concat())
+    }
+}
+
+fn normalize_interrupted_blocks(blocks: &mut [Value]) {
+    for b in blocks.iter_mut() {
+        if b.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        let st = b.get("status").and_then(Value::as_str).unwrap_or("");
+        if matches!(st, "pending" | "running" | "") {
+            if let Some(obj) = b.as_object_mut() {
+                obj.insert("status".into(), json!("error"));
+                obj.insert("is_error".into(), json!(true));
+                obj.entry("output").or_insert(json!("已中止"));
+            }
+        }
+    }
+}
+
+fn append_text_delta(blocks: &mut Vec<Value>, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Some(last) = blocks.last_mut() {
+        if last.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(c) = last.get("content").and_then(Value::as_str) {
+                let merged = format!("{c}{delta}");
+                if let Some(obj) = last.as_object_mut() {
+                    obj.insert("content".into(), json!(merged));
+                }
+                return;
+            }
+        }
+    }
+    blocks.push(json!({ "type": "text", "content": delta }));
+}
+
+fn append_thinking_delta(blocks: &mut Vec<Value>, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    let seg_start = blocks
+        .iter()
+        .rposition(|b| matches!(b.get("type").and_then(Value::as_str), Some("tool_use")))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let now = now_ms();
+    if let Some(rel) = blocks[seg_start..]
+        .iter()
+        .position(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+    {
+        let idx = seg_start + rel;
+        if let Some(c) = blocks[idx].get("content").and_then(Value::as_str) {
+            let merged = format!("{c}{delta}");
+            let started = blocks[idx].get("started_at").and_then(Value::as_i64);
+            if let Some(obj) = blocks[idx].as_object_mut() {
+                obj.insert("content".into(), json!(merged));
+                if let Some(s) = started {
+                    obj.insert("duration_ms".into(), json!((now - s).max(0)));
+                }
+            }
+            return;
+        }
+    }
+    blocks.insert(
+        seg_start,
+        json!({
+            "type": "thinking",
+            "content": delta,
+            "started_at": now,
+            "duration_ms": 0,
+        }),
+    );
+}
+
+fn make_stream_text_cb(
+    app: Arc<RwLock<Option<AppHandle>>>,
+    session_id: String,
+    message_id: String,
+    blocks: StreamBlocks,
+) -> TextDeltaCallback {
+    let splitter = Arc::new(Mutex::new(StreamContentSplitter::default()));
+    Arc::new(move |delta| {
+        let cleaned = delta.text.as_deref().map(|t| {
+            splitter
+                .lock()
+                .map(|mut s| s.push(t))
+                .unwrap_or_else(|_| t.to_string())
+        });
+        if let Ok(mut g) = blocks.lock() {
+            if let Some(th) = delta.thinking.as_deref() {
+                append_thinking_delta(&mut g, th);
+            }
+            if let Some(tx) = cleaned.as_deref() {
+                append_text_delta(&mut g, tx);
+            }
+        }
+        if let Ok(g) = app.read() {
+            if let Some(handle) = g.as_ref() {
+                let _ = handle.emit(
+                    "agent://stream",
+                    json!({
+                        "sessionId": session_id,
+                        "messageId": message_id,
+                        "textDelta": cleaned,
+                        "thinkingDelta": delta.thinking,
+                    }),
+                );
+            }
+        }
+    })
+}
+
+fn make_tool_event_cb(
+    app: Arc<RwLock<Option<AppHandle>>>,
+    session_id: String,
+    message_id: String,
+    blocks: StreamBlocks,
+) -> ToolEventCallback {
+    Arc::new(move |evt| match evt {
+        MessageEvent::ToolUse {
+            id,
+            tool,
+            input,
+            thought_signature,
+        } => {
+            if let Ok(mut g) = blocks.lock() {
+                let mut b = json!({
+                    "type": "tool_use",
+                    "id": id.as_str(),
+                    "tool": tool,
+                    "input": input,
+                    "status": "pending",
+                });
+                if let Some(sig) = thought_signature {
+                    b["thoughtSignature"] = json!(sig);
+                }
+                g.push(b);
+            }
+            if let Ok(g) = app.read() {
+                if let Some(handle) = g.as_ref() {
+                    let _ = handle.emit(
+                        "agent://tool",
+                        json!({
+                            "sessionId": session_id,
+                            "messageId": message_id,
+                            "kind": "use",
+                            "id": id.as_str(),
+                            "tool": tool,
+                            "input": input,
+                        }),
+                    );
+                }
+            }
+        }
+        MessageEvent::ToolResult {
+            id,
+            tool,
+            output,
+            is_error,
+        } => {
+            if let Ok(mut g) = blocks.lock() {
+                if let Some(b) = g.iter_mut().rev().find(|b| {
+                    b.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && b.get("id").and_then(Value::as_str) == Some(id.as_str())
+                }) {
+                    if let Some(obj) = b.as_object_mut() {
+                        obj.insert(
+                            "status".into(),
+                            json!(if *is_error { "error" } else { "success" }),
+                        );
+                        obj.insert("output".into(), output.clone());
+                        if *is_error {
+                            obj.insert("is_error".into(), json!(true));
+                        }
+                    }
+                }
+            }
+            if let Ok(g) = app.read() {
+                if let Some(handle) = g.as_ref() {
+                    let _ = handle.emit(
+                        "agent://tool",
+                        json!({
+                            "sessionId": session_id,
+                            "messageId": message_id,
+                            "kind": "result",
+                            "id": id.as_str(),
+                            "tool": tool,
+                            "output": output,
+                            "isError": is_error,
+                        }),
+                    );
+                }
+            }
+        }
+        MessageEvent::Retry {
+            attempt,
+            max_retries,
+            ..
+        } => {
+            if let Ok(g) = app.read() {
+                if let Some(handle) = g.as_ref() {
+                    let _ = handle.emit(
+                        "agent://status",
+                        json!({
+                            "sessionId": session_id,
+                            "messageId": message_id,
+                            "phase": "retrying",
+                            "attempt": attempt,
+                            "max": max_retries,
+                        }),
+                    );
+                }
+            }
+        }
+        _ => {}
+    })
+}
+
+fn sniff_mime(head: &[u8]) -> &'static str {
+    if head.len() >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
+        "image/png"
+    } else if head.len() >= 2 && head[0] == 0xff && head[1] == 0xd8 {
+        "image/jpeg"
+    } else if head.len() >= 4 && &head[..4] == b"RIFF" {
+        "image/webp"
+    } else if head.len() >= 4 && &head[..4] == b"GIF8" {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}

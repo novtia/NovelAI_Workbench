@@ -1,0 +1,203 @@
+import { useState } from "react";
+import {
+  Bot,
+  Brush,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  Compass,
+  HelpCircle,
+  Images,
+  ListTodo,
+  ShoppingBasket,
+  Sparkles,
+  Wrench,
+} from "lucide-react";
+import type { AssistantBlock } from "@/api/agent";
+import { useAgentStore } from "@/state/agentStore";
+import { useTabs } from "@/state/tabs";
+
+type ToolBlock = Extract<AssistantBlock, { type: "tool_use" }>;
+
+const TOOL_LABELS: Record<string, string> = {
+  StudioWorkspace: "生图室联动",
+  NovelAI: "NovelAI 生图",
+  ArtistBasket: "画师串篮子",
+  GallerySearch: "本地图库检索",
+  MediaDanbooru: "Danbooru / 媒体",
+  AskUser: "向你确认",
+  TodoList: "任务清单",
+  Agent: "子代理任务",
+  FixToolCall: "修正调用",
+};
+
+function toolIcon(tool: string) {
+  switch (tool) {
+    case "StudioWorkspace":
+      return <Brush />;
+    case "NovelAI":
+      return <Sparkles />;
+    case "ArtistBasket":
+      return <ShoppingBasket />;
+    case "GallerySearch":
+      return <Images />;
+    case "MediaDanbooru":
+      return <Compass />;
+    case "AskUser":
+      return <HelpCircle />;
+    case "TodoList":
+      return <ListTodo />;
+    case "Agent":
+      return <Bot />;
+    default:
+      return <Wrench />;
+  }
+}
+
+function summarize(block: ToolBlock): string {
+  const inp = block.input || {};
+  switch (block.tool) {
+    case "StudioWorkspace": {
+      const act = String(inp.action || "get");
+      if (act === "get") return "读取当前生图室表单";
+      if (act === "generate") return "提交生图室任务";
+      const parts: string[] = [];
+      if (typeof inp.prompt === "string") parts.push("主体词");
+      if (typeof inp.uc === "string") parts.push("负面词");
+      if (Array.isArray(inp.characters)) parts.push(`${inp.characters.length} 角色卡`);
+      return parts.length ? `更新 ${parts.join(" · ")}` : "更新生图参数";
+    }
+    case "NovelAI":
+      return String(inp.prompt || "").slice(0, 48) || "生成图片";
+    case "ArtistBasket":
+      return `${String(inp.action || "get")}`;
+    case "GallerySearch":
+      return String(inp.query || inp.action || "查询图库");
+    case "MediaDanbooru":
+      return `${String(inp.action || "")} · ${String(inp.query || "")}`.trim();
+    case "Agent":
+      return String(inp.description || inp.subagent_type || "执行子任务");
+    case "TodoList":
+      return String(inp.action || "更新清单");
+    default:
+      return "";
+  }
+}
+
+export function ToolCallCard({ block }: { block: ToolBlock }) {
+  const [open, setOpen] = useState(
+    block.tool === "NovelAI" || block.tool === "TodoList" || block.status === "error",
+  );
+  const selectSession = useAgentStore((s) => s.selectSession);
+  const activeId = useAgentStore((s) => s.activeId);
+
+  const label = TOOL_LABELS[block.tool] || block.tool;
+  const statusText =
+    block.status === "pending" || block.status === "running"
+      ? "执行中…"
+      : block.status === "error"
+        ? "失败"
+        : "完成";
+
+  const outObj =
+    block.output && typeof block.output === "object"
+      ? (block.output as Record<string, unknown>)
+      : null;
+
+  const novelAiImages =
+    block.tool === "NovelAI" && Array.isArray(outObj?.images)
+      ? (outObj!.images as Array<{ url?: string; width?: number; height?: number }>).filter((i) => i.url)
+      : [];
+
+  const todoItems =
+    block.tool === "TodoList" && Array.isArray(outObj?.items)
+      ? (outObj!.items as Array<{ id?: number; title?: string; status?: string }>)
+      : [];
+
+  const childSessionId =
+    block.tool === "Agent" && typeof outObj?.child_session_id === "string"
+      ? outObj.child_session_id
+      : null;
+
+  const studioTabId =
+    block.tool === "StudioWorkspace" && typeof outObj?.tabId === "string" ? outObj.tabId : null;
+
+  return (
+    <div className={`ag-tool ${block.status}`}>
+      <button type="button" className="ag-tool-head" onClick={() => setOpen((v) => !v)}>
+        {open ? <ChevronDown /> : <ChevronRight />}
+        {toolIcon(block.tool)}
+        <span className="ag-tool-name">{label}</span>
+        <span className="ag-tool-summary">{summarize(block)}</span>
+        <span className="ag-tool-badge">{statusText}</span>
+      </button>
+
+      {open ? (
+        <div className="ag-tool-body">
+          {novelAiImages.length > 0 ? (
+            <div className="ag-tool-imgs">
+              {novelAiImages.map((img, i) => (
+                <a
+                  key={i}
+                  className="ag-tool-img"
+                  href={img.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  title="查看原图"
+                >
+                  <img src={img.url} alt="" loading="lazy" />
+                </a>
+              ))}
+            </div>
+          ) : null}
+
+          {todoItems.length > 0 ? (
+            <div className="ag-todo-list">
+              {todoItems.map((it, idx) => {
+                const done = it.status === "done" || it.status === "completed";
+                return (
+                  <div key={it.id ?? idx} className={`ag-todo-item${done ? " done" : ""}`}>
+                    <CheckSquare style={{ width: 13, height: 13, flex: "none", marginTop: 2 }} />
+                    <span>{it.title}</span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {studioTabId ? (
+            <div>
+              <button
+                type="button"
+                className="mini"
+                onClick={() => useTabs.getState().activateTab(studioTabId)}
+              >
+                切换到对应生图室标签
+              </button>
+            </div>
+          ) : null}
+
+          {childSessionId ? (
+            <div>
+              <button
+                type="button"
+                className="mini"
+                onClick={() => void selectSession(childSessionId, activeId)}
+              >
+                查看子代理执行记录
+              </button>
+            </div>
+          ) : null}
+
+          {block.output !== undefined && novelAiImages.length === 0 && todoItems.length === 0 ? (
+            <pre className="ag-tool-json">
+              {typeof block.output === "string"
+                ? block.output
+                : JSON.stringify(block.output, null, 2)}
+            </pre>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}

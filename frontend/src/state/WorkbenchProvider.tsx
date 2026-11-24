@@ -7,6 +7,7 @@ import { jobIsActive } from "@/data";
 import { useLotterySync } from "./lottery";
 import { useSession } from "./session";
 import { isViewId } from "./tabs";
+import { useAgentBridge } from "./agentBridge";
 import { useStudioSync } from "./studio";
 import { getSettings, useSettingsStore } from "./settingsStore";
 import { useStudioStore } from "./studioStore";
@@ -18,6 +19,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   useJobStream();
   useLotterySync();
   useStudioSync();
+  useAgentBridge();
   const hydrateSettings = useSettingsStore((s) => s.hydrate);
   const saveError = useSettingsStore((s) => s.saveError);
   useEffect(() => {

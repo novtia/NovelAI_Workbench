@@ -626,6 +626,10 @@ async fn sleep_unless_cancelled(svc: &GenerationService, job_id: &str, total: Du
 /// 这一串里已经发过请求时，当场抽一个新间隔再等。第一张，以及空闲约 2 秒后的下一张，直接过。
 async fn wait_turn(svc: &GenerationService, pace: &Pace, job_id: &str) -> bool {
     let log = svc.logger.scoped("generation::worker");
+    let job_status = match svc.k.load::<GenerationJob>(job_id) {
+        Ok(j) => j.status,
+        Err(_) => "unknown".into(),
+    };
     let cancelled = svc.cancelled(job_id);
     let burst = pace.burst.load(Ordering::SeqCst);
     let min_sec = svc.settings.value_i64("generation", "queueDelayMinSec", 8);
@@ -634,9 +638,17 @@ async fn wait_turn(svc: &GenerationService, pace: &Pace, job_id: &str) -> bool {
     let last_ms = if last_raw == NO_LAST_MS { None } else { Some(last_raw) };
 
     if cancelled {
+        let cancel_len = svc.cancelled_set().lock().map(|g| g.len()).unwrap_or(0);
         log.debug(
             "wait_turn.cancelled_early",
-            json!({"jobId": job_id, "burst": burst, "minSec": min_sec, "maxSec": max_sec}),
+            json!({
+                "jobId": job_id,
+                "dbStatus": job_status,
+                "burst": burst,
+                "minSec": min_sec,
+                "maxSec": max_sec,
+                "cancelSetLen": cancel_len,
+            }),
         );
         return false;
     }
@@ -659,7 +671,7 @@ async fn wait_turn(svc: &GenerationService, pace: &Pace, job_id: &str) -> bool {
                 let ok = sleep_unless_cancelled(svc, job_id, Duration::from_millis(ms)).await;
                 log.debug(
                     "wait_turn.sleep_end",
-                    json!({"jobId": job_id, "ms": ms, "proceed": ok}),
+                    json!({"jobId": job_id, "ms": ms, "proceed": ok, "cancelledAfter": svc.cancelled(job_id)}),
                 );
                 if !ok {
                     return false;

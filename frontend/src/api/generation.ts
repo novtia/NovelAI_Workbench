@@ -54,7 +54,14 @@ export async function deleteParamSet(id: string) {
 }
 
 export async function submitJob(body: Record<string, unknown>) {
-  log.debug("submitJob.req", { source: body.source, kind: body.kind, client: body.client });
+  const client = (body.client as Record<string, unknown> | undefined) || undefined;
+  log.debug("submitJob.req", {
+    source: body.source,
+    kind: body.kind,
+    artist: client?.artist,
+    testSetId: client?.testSetId,
+    testIndex: client?.testIndex,
+  });
   try {
     const data = await call<{ job: Job }>("nai_submit_job", { body });
     log.info("submitJob.res", { id: data.job?.id, status: data.job?.status, text: data.job?.progress?.text });

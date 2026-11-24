@@ -243,6 +243,9 @@ pub fn settings_put(s: S<'_>, patch: Value) -> R {
     let res = s.settings.update(&patch)?;
     let debug = s.settings.value_bool("system", "debugMode", false);
     s.logger.set_enabled(debug);
+    if patch.get("network").is_some() {
+        s.agent.sync_network_proxy();
+    }
     if patch.get("generation").is_some() {
         let min_sec = s.settings.value_i64("generation", "queueDelayMinSec", 8);
         let max_sec = s.settings.value_i64("generation", "queueDelayMaxSec", 30);

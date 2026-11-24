@@ -51,10 +51,14 @@ export function StudioSkeleton() {
     }
     window.addEventListener("resize", clamp);
     document.addEventListener("click", onDoc);
+    const root = document.getElementById("view-studio");
+    const ro = typeof ResizeObserver !== "undefined" && root ? new ResizeObserver(() => clamp()) : null;
+    if (ro && root) ro.observe(root);
     if (view === "studio") clamp();
     return () => {
       window.removeEventListener("resize", clamp);
       document.removeEventListener("click", onDoc);
+      ro?.disconnect();
     };
   }, [view]);
 

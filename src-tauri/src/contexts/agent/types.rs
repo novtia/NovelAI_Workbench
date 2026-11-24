@@ -1,0 +1,311 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const DEFAULT_HISTORY_TURNS: i64 = 12;
+pub const DEFAULT_AGENT_LOOP_MAX_RETRIES: i64 = 3;
+pub const MAX_AGENT_LOOP_MAX_RETRIES: i64 = 20;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelParamSettings {
+    #[serde(default, alias = "temperature")]
+    pub temperature: Option<f64>,
+    #[serde(default, alias = "top_p")]
+    pub top_p: Option<f64>,
+    #[serde(default, alias = "max_tokens")]
+    pub max_tokens: Option<i64>,
+    #[serde(default, alias = "frequency_penalty")]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default, alias = "presence_penalty")]
+    pub presence_penalty: Option<f64>,
+    #[serde(default, alias = "thinking_enabled")]
+    pub thinking_enabled: Option<bool>,
+    #[serde(default, alias = "thinking_effort")]
+    pub thinking_effort: Option<String>,
+    #[serde(default)]
+    pub persona: Option<String>,
+}
+
+impl ModelParamSettings {
+    pub fn resolved_persona(&self) -> Option<String> {
+        self.persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn resolved_thinking_effort(&self) -> Option<String> {
+        if !self.thinking_enabled.unwrap_or(false) {
+            return None;
+        }
+        let effort = self
+            .thinking_effort
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some(effort.unwrap_or_else(|| "high".into()))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelPricing {
+    #[serde(default, rename = "inputPer1M", skip_serializing_if = "Option::is_none")]
+    pub input_per_1m: Option<f64>,
+    #[serde(default, rename = "outputPer1M", skip_serializing_if = "Option::is_none")]
+    pub output_per_1m: Option<f64>,
+    #[serde(default, rename = "cacheReadPer1M", skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_1m: Option<f64>,
+    #[serde(default, rename = "cacheWritePer1M", skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_1m: Option<f64>,
+}
+
+impl ModelPricing {
+    pub fn is_empty(&self) -> bool {
+        self.input_per_1m.is_none()
+            && self.output_per_1m.is_none()
+            && self.cache_read_per_1m.is_none()
+            && self.cache_write_per_1m.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelServiceModel {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, alias = "context_window")]
+    pub context_window: Option<i64>,
+    #[serde(default, alias = "max_output_tokens", skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricing>,
+    #[serde(default, alias = "input_modalities", skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(default, alias = "output_modalities", skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
+    #[serde(default, alias = "route_providers", skip_serializing_if = "Vec::is_empty")]
+    pub route_providers: Vec<String>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_provider_sdk() -> String {
+    "openai".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProvider {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_provider_sdk")]
+    pub sdk: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default, alias = "api_key")]
+    pub api_key: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default, alias = "context_cache_enabled")]
+    pub context_cache_enabled: bool,
+    #[serde(default, alias = "safety_threshold", skip_serializing_if = "Option::is_none")]
+    pub safety_threshold: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paygo: Option<String>,
+    #[serde(default, alias = "batch_mode")]
+    pub batch_mode: bool,
+    #[serde(default, alias = "batch_gcs_bucket")]
+    pub batch_gcs_bucket: String,
+    #[serde(default)]
+    pub models: Vec<ModelServiceModel>,
+}
+
+impl ModelProvider {
+    pub fn vertex_batch_mode(&self) -> bool {
+        false
+    }
+
+    pub fn vertex_safety_threshold(&self) -> Option<String> {
+        self.safety_threshold.clone()
+    }
+
+    pub fn vertex_paygo(&self) -> Option<String> {
+        self.paygo.clone()
+    }
+
+    pub fn route_providers_for(&self, model: &str) -> Vec<String> {
+        self.models
+            .iter()
+            .find(|m| m.id == model)
+            .map(|m| m.route_providers.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.enabled && !self.endpoint.trim().is_empty() && !self.api_key.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicModelProvider {
+    pub id: String,
+    pub name: String,
+    pub sdk: String,
+    pub endpoint: String,
+    pub has_api_key: bool,
+    pub key_hint: String,
+    #[serde(default)]
+    pub key_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_account_email: Option<String>,
+    pub enabled: bool,
+    pub context_cache_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_threshold: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paygo: Option<String>,
+    pub models: Vec<ModelServiceModel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSettings {
+    pub default_provider_id: String,
+    pub default_model: String,
+    pub quick_provider_id: String,
+    pub quick_model: String,
+    pub system_prompt: String,
+    pub history_turns: i64,
+    pub default_params: ModelParamSettings,
+    pub disabled_tools: Vec<String>,
+    pub tool_descriptions: BTreeMap<String, String>,
+    pub max_retries: i64,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            default_provider_id: String::new(),
+            default_model: String::new(),
+            quick_provider_id: String::new(),
+            quick_model: String::new(),
+            system_prompt: String::new(),
+            history_turns: DEFAULT_HISTORY_TURNS,
+            default_params: ModelParamSettings::default(),
+            disabled_tools: Vec::new(),
+            tool_descriptions: BTreeMap::new(),
+            max_retries: DEFAULT_AGENT_LOOP_MAX_RETRIES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSession {
+    pub id: String,
+    pub title: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub agent_type: String,
+    pub system_prompt: String,
+    pub history_turns: i64,
+    pub llm_params: ModelParamSettings,
+    pub parent_session_id: Option<String>,
+    pub is_temporary: bool,
+    pub context_window: Option<i64>,
+    pub context_window_used: i64,
+    pub last_response_id: Option<String>,
+    pub cache_thinking_key: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionSummary {
+    pub id: String,
+    pub title: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub agent_type: String,
+    pub updated_at: i64,
+    pub created_at: i64,
+    pub message_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAttachment {
+    pub id: String,
+    pub session_id: String,
+    pub message_id: Option<String>,
+    pub role: String,
+    pub mime: String,
+    pub rel_path: String,
+    pub blob_hash: Option<String>,
+    pub url: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub bytes: i64,
+    pub ord: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessage {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub text: Option<String>,
+    pub params: serde_json::Value,
+    pub attachments: Vec<AgentAttachment>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWithMessages {
+    pub session: AgentSession,
+    pub messages: Vec<AgentMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAgent {
+    pub agent_type: String,
+    pub name: String,
+    pub when_to_use: String,
+    pub system_prompt: String,
+    pub model: Option<String>,
+    pub tools: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolSpecDto {
+    pub name: String,
+    pub description: String,
+    pub read_only: bool,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSummaryDto {
+    pub agent_type: String,
+    pub name: String,
+    pub when_to_use: String,
+    pub builtin: bool,
+    pub tools: Vec<String>,
+}

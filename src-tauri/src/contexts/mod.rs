@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod gallery;
 pub mod generation;
 pub mod identity;

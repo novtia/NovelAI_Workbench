@@ -122,3 +122,16 @@ html[data-theme="gold"] .basket-add:hover { color: var(--ink); }
 
 /* 点按钮时的墨滴：金色光点 */
 html[data-theme="gold"] .ink-drop { background: radial-gradient(circle, rgba(255, 214, 90, .75), rgba(255, 184, 36, 0) 70%); }
+
+/* 全局右侧智能体面板烫金适配 */
+html[data-theme="gold"] .ag-panel {
+  background: linear-gradient(180deg, rgba(17, 13, 6, .95), rgba(5, 4, 3, .95));
+  border-left-color: var(--line-2);
+}
+html[data-theme="gold"] .wb-agent-toggle.active,
+html[data-theme="gold"] .ag-send-btn {
+  background: linear-gradient(135deg, #ffe27a, #ffb824 55%, #f09a0c);
+  color: var(--on-zhu);
+  border-color: var(--zhu);
+  text-shadow: none;
+}

@@ -54,3 +54,5 @@ export { confirmDialog } from "./confirm";
 export { saveShotsToAlbum, deleteHistoryShots, loadShotParams, copyShotPrompt } from "./history";
 export type { SaveReport } from "./history";
 export { useSettingsStore, useSettings, getSettings } from "./settingsStore";
+export { useAgentStore } from "./agentStore";
+export { useAgentBridge } from "./agentBridge";

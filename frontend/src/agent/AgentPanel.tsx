@@ -1,0 +1,221 @@
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ChevronDown, PanelRightClose, Plus, Settings, Trash2 } from "lucide-react";
+import { useAgentStore } from "@/state/agentStore";
+import { useSession } from "@/state/session";
+import { AgentAskUserBar } from "./AgentAskUserBar";
+import { AgentComposer } from "./AgentComposer";
+import { MessageItem, StreamingMessage } from "./components/MessageItem";
+
+const QUICK_PROMPTS = [
+  "先查看当前生图室表单和画师串篮子，帮我优化主体提示词并设计双角色提示卡填入生图室。",
+  "帮我在本地图库里找找收藏夹，分析画师风格并推荐一组搭配画师串加入篮子。",
+  "用 Danbooru 帮我核对「水墨风白发古风少女」相关的常用精准英文标签。",
+];
+
+export function AgentPanel() {
+  const open = useAgentStore((s) => s.panelOpen);
+  const width = useAgentStore((s) => s.panelWidth);
+  const providers = useAgentStore((s) => s.providers);
+  const sessions = useAgentStore((s) => s.sessions);
+  const activeId = useAgentStore((s) => s.activeId);
+  const activeSession = useAgentStore((s) => s.activeSession);
+  const messages = useAgentStore((s) => s.messages);
+  const parentReturnId = useAgentStore((s) => s.parentReturnId);
+  const busy = useAgentStore((s) => (s.activeId ? Boolean(s.busyBySession[s.activeId]) : false));
+  const streamBlocks = useAgentStore((s) =>
+    s.activeId ? s.streamingBySession[s.activeId] ?? null : null,
+  );
+  const pendingAsk = useAgentStore((s) =>
+    s.activeId ? s.pendingAskBySession[s.activeId] ?? null : null,
+  );
+
+  const setPanelOpen = useAgentStore((s) => s.setPanelOpen);
+  const createSession = useAgentStore((s) => s.createSession);
+  const selectSession = useAgentStore((s) => s.selectSession);
+  const deleteSession = useAgentStore((s) => s.deleteSession);
+  const returnToParent = useAgentStore((s) => s.returnToParent);
+  const send = useAgentStore((s) => s.send);
+  const setView = useSession((s) => s.setView);
+
+  const [sessOpen, setSessOpen] = useState(false);
+  const popRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const app = document.getElementById("app");
+    if (app) app.style.setProperty("--wb-agent-w", `${width}px`);
+  }, [width]);
+
+  useEffect(() => {
+    if (!sessOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (popRef.current && !popRef.current.contains(e.target as Node)) {
+        setSessOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDoc);
+    return () => window.removeEventListener("mousedown", onDoc);
+  }, [sessOpen]);
+
+  // 自动贴底滚动
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    if (nearBottom || busy) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length, streamBlocks, busy]);
+
+  if (!open) return null;
+
+  const hasConfiguredProvider = providers.some((p) => p.enabled && p.hasApiKey && p.models.length > 0);
+  const title = activeSession?.title || "新对话";
+
+  return (
+    <aside className="ag-panel" aria-label="全局智能体面板">
+      <header className="ag-head" ref={popRef}>
+        <span className="pane-no" aria-hidden="true">
+          靈
+        </span>
+        <div className="ag-head-title">
+          <button
+            type="button"
+            className="ag-sess-trigger"
+            title="切换或管理对话"
+            onClick={() => setSessOpen((v) => !v)}
+          >
+            <span>{title}</span>
+            <ChevronDown />
+          </button>
+        </div>
+        <div className="ag-head-ops">
+          <button
+            type="button"
+            className="icon-btn"
+            title="新建对话"
+            onClick={() => {
+              setSessOpen(false);
+              void createSession();
+            }}
+          >
+            <Plus />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title="打开智能体与模型设置"
+            onClick={() => setView("settings")}
+          >
+            <Settings />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title="收起智能体面板 (Ctrl+J)"
+            onClick={() => setPanelOpen(false)}
+          >
+            <PanelRightClose />
+          </button>
+        </div>
+
+        {sessOpen ? (
+          <div className="ag-sess-pop">
+            <div className="ag-sess-list">
+              {sessions.length === 0 ? (
+                <div style={{ padding: "12px 8px", color: "var(--ink-4)", fontSize: 12, textAlign: "center" }}>
+                  暂无历史对话
+                </div>
+              ) : (
+                sessions.map((s) => (
+                  <div
+                    key={s.id}
+                    className={`ag-sess-item${s.id === activeId ? " active" : ""}`}
+                    onClick={() => {
+                      setSessOpen(false);
+                      void selectSession(s.id, null);
+                    }}
+                  >
+                    <span className="ag-sess-item-title">{s.title}</span>
+                    <span className="ag-sess-item-meta">{s.messageCount}</span>
+                    <button
+                      type="button"
+                      className="ag-sess-item-del"
+                      title="删除会话"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void deleteSession(s.id);
+                      }}
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : null}
+      </header>
+
+      {parentReturnId ? (
+        <div className="ag-sub-banner">
+          <button type="button" className="mini" onClick={() => void returnToParent()}>
+            <ArrowLeft style={{ width: 12, height: 12, verticalAlign: "middle", marginRight: 4 }} />
+            返回主会话
+          </button>
+          <span>正在查看子代理执行记录</span>
+        </div>
+      ) : null}
+
+      <div className="ag-body" ref={scrollRef}>
+        {messages.length === 0 && !busy ? (
+          <div className="ag-empty">
+            <div className="ag-empty-seal">靈</div>
+            <h3>灵枢创作助手</h3>
+            {hasConfiguredProvider ? (
+              <>
+                <p>
+                  可直接读写生图室提示词与角色卡、管理画师串篮子、检索本地图库与 Danbooru 标签，或通过多账号队列出图。
+                </p>
+                <div className="ag-prompts">
+                  {QUICK_PROMPTS.map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      className="ag-prompt-chip"
+                      onClick={() => void send(q)}
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <>
+                <p>尚未配置可用的大语言模型供应商。请先前往设置页填写 API Key 并启用至少一个模型。</p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setView("settings")}
+                >
+                  前往配置模型服务
+                </button>
+              </>
+            )}
+          </div>
+        ) : (
+          <>
+            {messages.map((m) => (
+              <MessageItem key={m.id} msg={m} />
+            ))}
+            {busy ? <StreamingMessage blocks={streamBlocks ?? []} /> : null}
+          </>
+        )}
+      </div>
+
+      {pendingAsk ? <AgentAskUserBar pending={pendingAsk} /> : null}
+
+      {!parentReturnId ? <AgentComposer /> : null}
+    </aside>
+  );
+}

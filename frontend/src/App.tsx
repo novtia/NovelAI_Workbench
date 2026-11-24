@@ -9,6 +9,7 @@ import "./styles/contextMenu.css";
 import "./styles/studio.css";
 import "./styles/extra.css";
 import "./styles/theme.css";
+import "./styles/agent.css";
 import "./settings/settings.css";
 
 const client = new QueryClient({

@@ -1,0 +1,218 @@
+import { useEffect } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { useQueryClient } from "@tanstack/react-query";
+import { agentApi } from "@/api/agent";
+import { generationApi } from "@/api";
+import {
+  applySizeToForm,
+  defaultChar,
+  formToPayload,
+  persistDraft,
+  queryKeys,
+} from "@/data";
+import type { Character, GenderId, StudioForm } from "@/data/types";
+import { useAgentStore } from "./agentStore";
+import { getSettings } from "./settingsStore";
+import { useStudioStore } from "./studioStore";
+import { useTabs } from "./tabs";
+import { runInTab } from "./scoped";
+import { setJobTab } from "./jobTabs";
+import { pushToast } from "./toast";
+
+type StudioRpcPayload = {
+  requestId: string;
+  action: "get" | "update" | "generate";
+  open_studio?: boolean;
+  prompt?: string;
+  uc?: string;
+  characters?: Array<{
+    prompt: string;
+    uc?: string;
+    x?: number;
+    y?: number;
+    gender?: GenderId;
+    enabled?: boolean;
+  }>;
+  model?: string;
+  effort?: "high" | "medium";
+  v5Mode?: "anime" | "furry";
+  quality?: "off" | "official" | "gallery";
+  aspect?: "port" | "land" | "square";
+  preset?: "Small" | "Normal" | "Large";
+  width?: number;
+  height?: number;
+  sampler?: string;
+  steps?: number;
+  scale?: number;
+  cfgRescale?: number;
+  seed?: number;
+  nSamples?: number;
+  useCoords?: boolean;
+};
+
+function resolveStudioTabId(openIfMissing: boolean, focusTab: boolean): string | null {
+  const { tabs, activeId, activateTab, openTab } = useTabs.getState();
+  const active = tabs.find((t) => t.id === activeId);
+  if (active?.view === "studio") return active.id;
+  const existing = tabs.find((t) => t.view === "studio");
+  if (existing) {
+    if (focusTab) activateTab(existing.id);
+    return existing.id;
+  }
+  if (!openIfMissing) return null;
+  return openTab("studio");
+}
+
+export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record<string, unknown>> {
+  const openStudio = payload.open_studio !== false;
+  if (payload.action === "get") {
+    const tabId = resolveStudioTabId(false, false);
+    if (!tabId) {
+      return {
+        hasOpenStudioTab: false,
+        note: "当前没有打开「生图室」标签页；调用 update 时可自动新建并填入。",
+      };
+    }
+    const form = useStudioStore.forTab(tabId).getState().form;
+    return { hasOpenStudioTab: true, tabId, form };
+  }
+
+  const tabId = resolveStudioTabId(true, openStudio);
+  if (!tabId) throw new Error("无法定位或创建生图室标签页");
+
+  if (payload.action === "update") {
+    const updatedForm = runInTab(tabId, () => {
+      const store = useStudioStore.getState();
+      let next: StudioForm = { ...store.form };
+      if (typeof payload.prompt === "string") next.prompt = payload.prompt;
+      if (typeof payload.uc === "string") next.uc = payload.uc;
+      if (Array.isArray(payload.characters)) {
+        next.characters = payload.characters.map((c): Character => ({
+          ...defaultChar({ gender: c.gender || "f" }),
+          prompt: c.prompt || "",
+          uc: c.uc || "",
+          x: typeof c.x === "number" ? Math.max(0, Math.min(1, c.x)) : 0.5,
+          y: typeof c.y === "number" ? Math.max(0, Math.min(1, c.y)) : 0.5,
+          gender: c.gender || "f",
+          enabled: c.enabled !== false,
+        }));
+      }
+      if (typeof payload.model === "string" && payload.model) next.model = payload.model;
+      if (payload.effort === "high" || payload.effort === "medium") next.effort = payload.effort;
+      if (payload.v5Mode === "anime" || payload.v5Mode === "furry") next.v5Mode = payload.v5Mode;
+      if (payload.quality === "off" || payload.quality === "official" || payload.quality === "gallery") {
+        next.quality = payload.quality;
+      }
+      if (payload.preset || payload.aspect) {
+        next = applySizeToForm(next, payload.preset ?? next.preset, payload.aspect ?? next.aspect);
+      }
+      if (typeof payload.width === "number" && payload.width >= 64) next.width = Math.round(payload.width / 64) * 64;
+      if (typeof payload.height === "number" && payload.height >= 64) next.height = Math.round(payload.height / 64) * 64;
+      if (typeof payload.sampler === "string" && payload.sampler) next.sampler = payload.sampler;
+      if (typeof payload.steps === "number") next.steps = Math.max(1, Math.min(50, Math.round(payload.steps)));
+      if (typeof payload.scale === "number") next.scale = Math.max(0, Math.min(30, payload.scale));
+      if (typeof payload.cfgRescale === "number") next.cfgRescale = Math.max(0, Math.min(1, payload.cfgRescale));
+      if (typeof payload.seed === "number") next.seed = Math.round(payload.seed);
+      if (typeof payload.nSamples === "number") next.nSamples = Math.max(1, Math.min(4, Math.round(payload.nSamples)));
+      if (typeof payload.useCoords === "boolean") next.useCoords = payload.useCoords;
+      store.setForm(next);
+      if (getSettings().generation.draftSave) persistDraft(next, tabId);
+      return next;
+    });
+    pushToast("智能体已更新生图室参数");
+    return { tabId, updated: true, form: updatedForm };
+  }
+
+  if (payload.action === "generate") {
+    const form = useStudioStore.forTab(tabId).getState().form;
+    const req = formToPayload(form);
+    const job = await generationApi.submitJob(req);
+    if (job?.id) setJobTab(job.id, tabId);
+    pushToast("智能体已提交生图室任务");
+    return { tabId, submitted: true, jobId: job?.id || "" };
+  }
+
+  throw new Error(`未知生图室操作: ${payload.action}`);
+}
+
+/** 挂载在 WorkbenchProvider 中，负责监听 Agent 流式事件、生图室 RPC 与工作台数据同步。 */
+export function useAgentBridge() {
+  const qc = useQueryClient();
+
+  useEffect(() => {
+    const store = useAgentStore.getState();
+    if (store.panelOpen && !store.ready) {
+      void store.hydrate();
+    }
+
+    const unsubs: Array<() => void> = [];
+    let cancelled = false;
+
+    const bind = async () => {
+      const u1 = await listen<{
+        sessionId: string;
+        textDelta?: string | null;
+        thinkingDelta?: string | null;
+      }>("agent://stream", (e) => {
+        useAgentStore.getState().onStreamEvent(e.payload);
+      });
+      const u2 = await listen<{
+        sessionId: string;
+        kind: "use" | "result" | "progress";
+        id: string;
+        tool: string;
+        input?: Record<string, unknown>;
+        output?: unknown;
+        isError?: boolean;
+      }>("agent://tool", (e) => {
+        useAgentStore.getState().onToolEvent(e.payload);
+      });
+      const u3 = await listen<{
+        sessionId: string;
+        phase: string;
+        attempt?: number;
+        max?: number;
+      }>("agent://status", (e) => {
+        useAgentStore.getState().onStatusEvent(e.payload);
+      });
+      const u4 = await listen<StudioRpcPayload>("agent://studio-rpc", async (e) => {
+        const reqId = e.payload?.requestId;
+        if (!reqId) return;
+        try {
+          const data = await handleStudioRpc(e.payload);
+          await agentApi.replyStudioRpc({ requestId: reqId, ok: true, data });
+        } catch (err) {
+          await agentApi.replyStudioRpc({
+            requestId: reqId,
+            ok: false,
+            error: (err as Error).message || "生图室操作失败",
+          });
+        }
+      });
+      const u5 = await listen<{ scope?: string }>("agent://workbench-sync", (e) => {
+        const scope = e.payload?.scope;
+        if (scope === "basket") {
+          void qc.invalidateQueries({ queryKey: queryKeys.artistBasket });
+        } else if (scope === "gallery") {
+          void qc.invalidateQueries({ queryKey: queryKeys.albums });
+        }
+      });
+
+      if (cancelled) {
+        u1();
+        u2();
+        u3();
+        u4();
+        u5();
+      } else {
+        unsubs.push(u1, u2, u3, u4, u5);
+      }
+    };
+
+    void bind();
+    return () => {
+      cancelled = true;
+      for (const fn of unsubs) fn();
+    };
+  }, [qc]);
+}

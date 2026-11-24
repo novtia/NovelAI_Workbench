@@ -1,7 +1,8 @@
 import { Fragment, lazy, Suspense, useEffect, useRef, useSyncExternalStore, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
 import { JobsDock, QuotaBattery } from "../generation";
-import { getToasts, subscribeToasts, useBasketQuery, useJobsQuery, useSession, useSettings, useSettingsStore, useTabs } from "@/state";
+import { AgentPanel, AgentSplitHandle } from "../agent";
+import { getToasts, subscribeToasts, useAgentStore, useBasketQuery, useJobsQuery, useSession, useSettings, useSettingsStore, useTabs } from "@/state";
 import { jobIsActive } from "@/data";
 import { WorkbenchHosts } from "./hosts";
 import { TabBar } from "./TabBar";
@@ -33,6 +34,9 @@ export function Workbench() {
   const setView = useSession((s) => s.setView);
   const basketOpen = useSession((s) => s.basketOpen);
   const toggleBasket = useSession((s) => s.toggleBasket);
+  const agentOpen = useAgentStore((s) => s.panelOpen);
+  const toggleAgent = useAgentStore((s) => s.togglePanel);
+  const agentBusy = useAgentStore((s) => Object.values(s.busyBySession).some(Boolean));
   const basketCount = useBasketQuery((l) => l.length).data ?? 0;
   const toasts = useSyncExternalStore(subscribeToasts, getToasts, getToasts);
   const jobsQ = useJobsQuery();
@@ -131,6 +135,18 @@ export function Workbench() {
             </button>
             <div className="act-foot">
               <button
+                className={`act-btn${agentOpen ? " active" : ""}${agentBusy ? " has-job" : ""}`}
+                type="button"
+                title="灵枢智能体面板 (Ctrl+J)"
+                aria-pressed={agentOpen}
+                onClick={toggleAgent}
+              >
+                <span className="glyph" aria-hidden="true">
+                  <NAV_ICONS.agent />
+                </span>
+                <span className="lab">灵枢</span>
+              </button>
+              <button
                 className={`act-btn${basketOpen ? " active" : ""}`}
                 type="button"
                 title="画师串（收集画师，一键复制）"
@@ -188,6 +204,8 @@ export function Workbench() {
               </Suspense>
             </Fragment>
           </main>
+          <AgentSplitHandle />
+          <AgentPanel />
         </div>
         <WorkbenchHosts />
         <div className="toasts">

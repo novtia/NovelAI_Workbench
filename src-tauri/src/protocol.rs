@@ -87,6 +87,15 @@ fn decode(seg: &str) -> String {
         .to_string()
 }
 
+fn is_safe_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+}
+
 pub fn handle(svc: &Arc<Services>, req: &Request<Vec<u8>>) -> Response<Body> {
     let path = req.uri().path().to_string();
     let parts: Vec<String> = path
@@ -219,6 +228,18 @@ pub fn handle(svc: &Arc<Services>, req: &Request<Vec<u8>>) -> Response<Body> {
                     .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..]))),
                 Err(e) => json_error(e.status, &e.message),
             }
+        }
+        ["agent-media", session_id, file_name] => {
+            if !is_safe_segment(session_id) || !is_safe_segment(file_name) {
+                return json_error(400, "无效的媒体路径");
+            }
+            let p = svc
+                .data_dir
+                .join("agent_media")
+                .join(session_id)
+                .join(file_name);
+            let tag = format!("{session_id}-{file_name}");
+            file_response(req, &p, None, &tag)
         }
         _ => json_error(404, "未找到"),
     }

@@ -27,7 +27,7 @@ export type SettingItem = {
   note?: string;
 };
 
-export type SettingsPageId = SectionId | "data";
+export type SettingsPageId = SectionId | "agent" | "data";
 
 export type SettingGroup = { title: string; items: SettingItem[]; custom?: "accounts" | "lotteryApply" };
 
@@ -36,6 +36,12 @@ export type SectionMeta = {
   title: string;
   desc: string;
   groups: SettingGroup[];
+};
+
+export const AGENT_PAGE = {
+  id: "agent" as const,
+  title: "智能体与模型",
+  desc: "配置多供应商大语言模型（OpenAI / Claude / Gemini / DeepSeek / OpenRouter）、工具开关与自定义子代理。",
 };
 
 export const DATA_PAGE = {

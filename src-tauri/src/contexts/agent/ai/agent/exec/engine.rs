@@ -1,0 +1,987 @@
+//! Agent execution engine.
+//!
+//! Three pieces:
+//!
+//! - [`ProviderEngine`]: thin wrapper around
+//!   [`crate::contexts::agent::ai::providers::ProviderFactory`] for a single provider call.
+//! - [`run_chat_request`]: agent-layer chat entry point used by the
+//!   single-turn image-generation flow. Registers a [`Task`] in the
+//!   [`TaskStore`] and reports completion / failure.
+//! - [`ProviderQueryEngine`]: concrete implementation of
+//!   [`QueryEngine`]. Runs the structurally-correct tool loop (drains
+//!   attachments at turn boundaries, executes `tool_use` blocks through
+//!   the [`ToolPool`], honors abort signals).
+//!
+//! Today none of the providers surface `tool_use` blocks via
+//! [`GenerateResponse`], so the loop terminates after the first turn.
+//! When provider-level tool support lands, the
+//! [`ProviderEngine::run_turn`] return type is the single seam that
+//! needs to forward `tool_use` requests upward.
+
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use crate::contexts::agent::ai::agent::core::attachment::{Attachment, AttachmentKind};
+use crate::contexts::agent::ai::agent::core::context::ToolUseContext;
+use crate::contexts::agent::ai::agent::core::permission::{AllowAllResolver, PermissionRequest, PermissionResolver};
+use crate::contexts::agent::ai::agent::core::task::{Task, TaskId, TaskState, TaskStore};
+use crate::contexts::agent::ai::agent::exec::query::{
+    QueryEngine, QueryFuture, QueryRequest, QueryResult, ToolEventCallback,
+};
+use crate::contexts::agent::ai::agent::tools::{ToolInvocation, ToolPool, ToolResult};
+use crate::contexts::agent::ai::agent::types::{AgentId, MessageEvent, MessageId};
+use crate::contexts::agent::ai::chat::{
+    emit_text_deltas, emit_thinking_deltas, ChatRequest, GenerateResponse, TextDeltaCallback,
+};
+use crate::contexts::agent::ai::providers::ProviderFactory;
+use crate::contexts::agent::ai::token_log::{ApiCallLog, LogContext, ToolCallLog};
+use crate::contexts::agent::error::{AppError, AppResult};
+
+/// One model turn as observed by the engine.
+///
+/// `tool_uses` is the forward-compatible extension point: when providers
+/// learn to surface tool_use blocks, this is the field they populate.
+#[derive(Debug, Default, Clone)]
+pub struct EngineTurn {
+    pub response: GenerateResponse,
+    pub tool_uses: Vec<ToolUseRequest>,
+}
+
+/// Provider-emitted request to invoke a tool.
+#[derive(Debug, Clone)]
+pub struct ToolUseRequest {
+    pub id: MessageId,
+    pub tool_name: String,
+    pub input: serde_json::Value,
+    pub thought_signature: Option<String>,
+}
+
+/// Single-turn provider engine. Cheap to clone (shared `Arc<ProviderFactory>`).
+#[derive(Clone)]
+pub struct ProviderEngine {
+    factory: Arc<ProviderFactory>,
+}
+
+impl Default for ProviderEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProviderEngine {
+    pub fn new() -> Self {
+        Self {
+            factory: Arc::new(ProviderFactory::default()),
+        }
+    }
+
+    pub fn with_factory(factory: Arc<ProviderFactory>) -> Self {
+        Self { factory }
+    }
+
+    /// Backwards-compatible single-call helper. Most existing call sites
+    /// (image generation) use this.
+    pub async fn run(
+        &self,
+        request: ChatRequest,
+        on_text_delta: Option<TextDeltaCallback>,
+    ) -> AppResult<GenerateResponse> {
+        if let Some(cb) = on_text_delta {
+            self.factory.chat_stream(request, cb).await
+        } else {
+            self.factory.chat(request).await
+        }
+    }
+
+    /// Tool-loop-friendly variant: returns the response paired with any
+    /// `tool_use` blocks the provider surfaced. Image-generation
+    /// providers leave this empty; text providers that decode
+    /// `tool_calls` populate [`GenerateResponse::tool_calls`] which we
+    /// normalise here into [`ToolUseRequest`]s.
+    pub async fn run_turn(
+        &self,
+        request: ChatRequest,
+        on_text_delta: Option<TextDeltaCallback>,
+    ) -> AppResult<EngineTurn> {
+        let response = self.run(request, on_text_delta).await?;
+        let tool_uses = response
+            .tool_calls
+            .iter()
+            .map(|tc| ToolUseRequest {
+                id: MessageId(tc.id.clone()),
+                tool_name: tc.name.clone(),
+                input: tc.arguments.clone(),
+                thought_signature: tc.thought_signature.clone(),
+            })
+            .collect();
+        Ok(EngineTurn {
+            response,
+            tool_uses,
+        })
+    }
+}
+
+/// Tool-call rounds allowed per user turn when the agent definition does not
+/// set `maxTurns`.
+///
+/// Generous enough for genuinely long multi-file work, but bounded: the loop
+/// has no other exit while the model keeps emitting tool calls, and every round
+/// re-sends the entire prompt.
+const DEFAULT_MAX_TURNS: u32 = 60;
+
+/// Live global retry limit for HTTP 429 / rate-limit errors inside the agent
+/// loop. Kept in sync with `Settings::agent_loop_max_retries`.
+static AGENT_LOOP_MAX_RETRIES: AtomicU32 =
+    AtomicU32::new(crate::contexts::agent::types::DEFAULT_AGENT_LOOP_MAX_RETRIES as u32);
+
+/// Update the live agent-loop 429 retry limit from Settings.
+pub fn set_agent_loop_max_retries(retries: u32) {
+    let clamped = retries.min(crate::contexts::agent::types::MAX_AGENT_LOOP_MAX_RETRIES as u32);
+    AGENT_LOOP_MAX_RETRIES.store(clamped, Ordering::Relaxed);
+}
+
+/// Current live agent-loop 429 retry limit.
+pub fn agent_loop_max_retries() -> u32 {
+    AGENT_LOOP_MAX_RETRIES.load(Ordering::Relaxed)
+}
+
+/// Exponential backoff for 429 / rate-limit retries inside the agent loop:
+/// 2s, 4s, 8s, 16s, 30s, 30s, …
+fn rate_limit_retry_delay(retry_attempt: u32) -> std::time::Duration {
+    let exp = retry_attempt.saturating_sub(1).min(4);
+    let ms = (2_000u64.saturating_mul(1u64 << exp)).min(30_000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// Concrete [`QueryEngine`] backed by [`ProviderEngine`].
+#[derive(Clone)]
+pub struct ProviderQueryEngine {
+    provider: Arc<ProviderEngine>,
+    resolver: Arc<dyn PermissionResolver>,
+}
+
+impl Default for ProviderQueryEngine {
+    fn default() -> Self {
+        Self {
+            provider: Arc::new(ProviderEngine::new()),
+            resolver: Arc::new(AllowAllResolver),
+        }
+    }
+}
+
+impl ProviderQueryEngine {
+    pub fn new(provider: Arc<ProviderEngine>, resolver: Arc<dyn PermissionResolver>) -> Self {
+        Self { provider, resolver }
+    }
+}
+
+/// Clears this run's TodoList when the query future completes (ok, err, or cancel).
+struct ClearTodoOnDrop {
+    tools: Arc<ToolPool>,
+    context: Arc<ToolUseContext>,
+}
+
+impl Drop for ClearTodoOnDrop {
+    fn drop(&mut self) {
+        self.tools.clear_todo_scope(self.context.as_ref());
+    }
+}
+
+impl QueryEngine for ProviderQueryEngine {
+    fn query<'a>(
+        &'a self,
+        request: QueryRequest,
+        context: Arc<ToolUseContext>,
+        tools: Arc<ToolPool>,
+    ) -> QueryFuture<'a> {
+        Box::pin(async move {
+            let QueryRequest {
+                mut chat,
+                source: _,
+                max_turns,
+                max_retries,
+                initial_attachments,
+                tool_anchor,
+                on_text_delta,
+                on_tool_event,
+            } = request;
+
+            // Push initial attachments (e.g. drained task-notifications)
+            // into the chat history as hidden user-meta turns.
+            inject_attachments_into_history(&mut chat, &initial_attachments);
+
+            // Populate the tool schema. The engine is the source of truth
+            // for which tools the model may call — host code only needs to
+            // register tools into the `ToolPool`. Anchored agents get a
+            // deliberately short catalog for the first request only; see
+            // [`ToolAnchor`].
+            let mut anchor: Option<ToolAnchor> = None;
+            if chat.tools.is_empty() && !tools_is_empty(&tools) {
+                // A request that continues a provider-side cache chain sends
+                // no tool list at all — the chain head's list still governs —
+                // so there is nothing to stage here, and releasing later would
+                // break the chain for no change in what the model sees. Later
+                // turns of a cached session are already inside the trajectory
+                // the first one established, which is what anchoring buys.
+                let resuming = continues_cache_chain(chat.previous_response_id.as_deref());
+                let staging: &[String] = if resuming { &[] } else { &tool_anchor };
+                let staged = ToolAnchor::new(collect_tool_definitions(&tools), staging);
+                chat.tools = staged.initial();
+                anchor = staged.is_staged().then_some(staged);
+            }
+            chat.forced_tools = crate::contexts::agent::ai::agent::tools::forced_tool_names();
+
+            let _todo_guard = ClearTodoOnDrop {
+                tools: tools.clone(),
+                context: context.clone(),
+            };
+
+            let mut events: Vec<MessageEvent> = Vec::new();
+            let mut usage = crate::contexts::agent::ai::tokens::TokenUsage::default();
+            let mut tool_call_count: u32 = 0;
+            let mut final_text: Option<String> = None;
+            let mut final_thinking: Option<String> = None;
+            let mut final_images = Vec::new();
+            let mut final_videos = Vec::new();
+
+            // When the model tries to stop with unfinished TodoList items,
+            // keep looping and re-inject the live ✔/☐ snapshot at the END
+            // of the next request. History nudges get buried once the
+            // transcript is long — that's why the model used to forget
+            // remaining items.
+            const MAX_TODO_NUDGES: u32 = 32;
+            let turn_limit = max_turns.unwrap_or(DEFAULT_MAX_TURNS).max(1);
+            let mut turn_count: u32 = 0;
+            let mut todo_nudges: u32 = 0;
+            let mut premature_todo_stop = false;
+            // Host-facing slot for a window read out of an upstream rejection.
+            // Success paths never populate it after compaction was removed;
+            // generation still recovers the value from the error report.
+            let observed_context_window: Option<i64> = None;
+
+            loop {
+                if context.abort.aborted() {
+                    return Err(AppError::Canceled);
+                }
+
+                chat.todo_snapshot =
+                    tools.todo_prompt_snapshot(context.as_ref(), premature_todo_stop);
+                premature_todo_stop = false;
+
+                turn_count += 1;
+                if turn_count > turn_limit {
+                    return Ok(QueryResult {
+                        final_text: Some(turn_limit_notice(turn_limit, final_text.as_deref())),
+                        thinking_content: final_thinking,
+                        events,
+                        usage,
+                        tool_call_count,
+                        images: final_images,
+                        videos: final_videos,
+                        response_id: chat.previous_response_id.clone(),
+                        observed_context_window,
+                    });
+                }
+
+                // Stream every turn — including tool-call turns and the
+                // final-answer turn. Provider streaming paths now
+                // correctly accumulate `tool_calls` deltas, so there is
+                // no longer any reason to fall back to a non-streaming
+                // call once `tool_results` are pending. Live blocks the
+                // host renders therefore reflect every thinking / text
+                // delta in real time across the whole agent loop.
+                //
+                // The callback is wrapped in a tracker so we can detect
+                // providers whose `chat_stream` impl is actually a
+                // synchronous `chat()` fallback (the default trait impl
+                // used by Claude / Gemini / Grok / Ark image SDK). In
+                // that case the wrapped callback is never invoked
+                // during the turn — we replay the response's
+                // text/thinking once afterwards so the host's block
+                // buffer still matches what the model produced.
+                let retry_limit = max_retries.unwrap_or_else(agent_loop_max_retries);
+                let mut retry_attempt: u32 = 0;
+                let (turn, tracker, llm_started_at, llm_timer) = loop {
+                    let llm_started_at = now_epoch_ms();
+                    let llm_timer = std::time::Instant::now();
+                    let (turn_delta, tracker) = match on_text_delta.as_ref() {
+                        Some(cb) => {
+                            let (wrapped, t) = wrap_tracking_callback(cb.clone());
+                            (Some(wrapped), Some(t))
+                        }
+                        None => (None, None),
+                    };
+
+                    let turn_result = tokio::select! {
+                        t = self.provider.run_turn(chat.clone(), turn_delta) => t,
+                        _ = context.abort.wait_aborted() => {
+                            return Err(AppError::Canceled);
+                        }
+                    };
+                    match turn_result {
+                        Ok(t) => break (t, tracker, llm_started_at, llm_timer),
+                        Err(e) => {
+                            let streamed_any = tracker.as_ref().is_some_and(|t| {
+                                t.text_chars.load(Ordering::Relaxed) > 0
+                                    || t.thinking_chars.load(Ordering::Relaxed) > 0
+                            });
+                            if !streamed_any
+                                && retry_attempt < retry_limit
+                                && crate::contexts::agent::error::error_is_rate_limited(&e)
+                            {
+                                retry_attempt += 1;
+                                let delay = rate_limit_retry_delay(retry_attempt);
+                                eprintln!(
+                                    "[agent-loop] turn {turn_count} hit 429/rate-limit, retrying {retry_attempt}/{retry_limit} in {}ms: {e}",
+                                    delay.as_millis()
+                                );
+                                let retry_event = MessageEvent::Retry {
+                                    id: MessageId::new(),
+                                    attempt: retry_attempt,
+                                    max_retries: retry_limit,
+                                    delay_ms: delay.as_millis() as u64,
+                                    reason: e.to_string(),
+                                };
+                                fire_tool_event(&on_tool_event, &retry_event);
+                                events.push(retry_event);
+                                tokio::select! {
+                                    _ = tokio::time::sleep(delay) => {}
+                                    _ = context.abort.wait_aborted() => {
+                                        return Err(AppError::Canceled);
+                                    }
+                                }
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    }
+                };
+                let EngineTurn {
+                    response,
+                    tool_uses,
+                } = turn;
+
+                // Volcengine Session cache: relay response.id into the next
+                // provider call as previous_response_id.
+                if let Some(id) = response
+                    .response_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    chat.previous_response_id = Some(id.to_string());
+                }
+
+                if let (Some(cb), Some(tracker)) = (on_text_delta.as_ref(), tracker.as_ref()) {
+                    if tracker.thinking_chars.load(Ordering::Relaxed) == 0 {
+                        if let Some(t) = response
+                            .thinking_content
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            emit_thinking_deltas(cb, t);
+                        }
+                    }
+                    if tracker.text_chars.load(Ordering::Relaxed) == 0 {
+                        if let Some(t) = response.text.as_deref().filter(|s| !s.is_empty()) {
+                            emit_text_deltas(cb, t);
+                        }
+                    }
+                }
+
+                if let Some(text) = response.text.as_ref() {
+                    events.push(MessageEvent::Assistant {
+                        id: MessageId::new(),
+                        text: text.clone(),
+                    });
+                    final_text = Some(text.clone());
+                }
+                // Capture thinking/reasoning from the final (non-tool) turn.
+                // Intermediate tool-call turns may also carry thinking content
+                // but only the last assistant-facing turn is surfaced to the user.
+                if let Some(ref t) = response.thinking_content {
+                    if !t.trim().is_empty() {
+                        final_thinking = Some(t.clone());
+                    }
+                }
+                // Accumulate billing tokens across all tool-call rounds.
+                accumulate_usage(&mut usage, &response.usage);
+                if context.token_stats.is_some() || context.session_logger.is_some() {
+                    let ctx = log_context(context.as_ref());
+                    if let Some(stats) = context.token_stats.as_ref() {
+                        stats.log_api_call(ApiCallLog {
+                            ctx: ctx.clone(),
+                            model: chat.model.clone(),
+                            provider: chat.provider.id.clone(),
+                            turn_index: turn_count,
+                            usage: response.usage.clone(),
+                        });
+                    }
+                    if let Some(logger) = context.session_logger.as_ref() {
+                        logger.log_assistant_turn(
+                            &ctx,
+                            turn_count,
+                            &chat.model,
+                            &chat.provider.id,
+                            &response,
+                            llm_started_at,
+                            llm_timer.elapsed().as_millis() as i64,
+                        );
+                    }
+                }
+                final_images = response.images.clone();
+                final_videos = response.videos.clone();
+
+                if tool_uses.is_empty() {
+                    if tools.incomplete_todo_nudge(context.as_ref()).is_some() {
+                        if todo_nudges < MAX_TODO_NUDGES {
+                            todo_nudges += 1;
+                            premature_todo_stop = true;
+                            // Discard the premature summary — work continues.
+                            // The next iteration's todo_snapshot carries the
+                            // "do not stop" rider at the end of the request.
+                            final_text = None;
+                            final_thinking = None;
+                            continue;
+                        }
+                    }
+                    // Model produced no tool_use blocks → loop terminates.
+                    return Ok(QueryResult {
+                        final_text,
+                        thinking_content: final_thinking,
+                        events,
+                        usage,
+                        tool_call_count,
+                        images: final_images,
+                        videos: final_videos,
+                        response_id: chat.previous_response_id.clone(),
+                        observed_context_window,
+                    });
+                }
+
+                // Execute each requested tool_use. Replies are stashed
+                // on `chat.tool_results` so the provider serialiser can
+                // emit them in its native shape (e.g. OpenAI
+                // `role: "tool"` messages) on the next turn.
+                //
+                // We also stash the assistant's *own* turn (the one
+                // that emitted these tool calls) so providers that
+                // require call/response symmetry (Anthropic, strict
+                // OpenAI) can thread it back into the message stream.
+                chat.tool_results.clear();
+                chat.pending_assistant_turn = Some(crate::contexts::agent::ai::chat::PendingAssistantTurn {
+                    text: response.text.clone(),
+                    thinking_content: response.thinking_content.clone(),
+                    tool_calls: response.tool_calls.clone(),
+                });
+                for req in &tool_uses {
+                    if context.abort.aborted() {
+                        return Err(AppError::Canceled);
+                    }
+                    let use_event = MessageEvent::ToolUse {
+                        id: req.id.clone(),
+                        tool: req.tool_name.clone(),
+                        input: req.input.clone(),
+                        thought_signature: req.thought_signature.clone(),
+                    };
+                    fire_tool_event(&on_tool_event, &use_event);
+                    events.push(use_event);
+
+                    let amendment =
+                        if req.tool_name == crate::contexts::agent::ai::agent::tools::fix_tool_call::TOOL_NAME {
+                            let prior = collect_prior_calls(&chat);
+                            Some(crate::contexts::agent::ai::agent::tools::fix_tool_call::resolve_amendment(
+                                &prior, &req.input,
+                            ))
+                        } else {
+                            None
+                        };
+                    let (exec_name, exec_input) = match &amendment {
+                        Some(Ok(resolved)) => (resolved.tool_name.as_str(), &resolved.input),
+                        _ => (req.tool_name.as_str(), &req.input),
+                    };
+                    let tool_started_at = now_epoch_ms();
+                    let tool_timer = std::time::Instant::now();
+                    let mut result = if let Some(Err(message)) = &amendment {
+                        ToolResult::error(message.clone())
+                    } else {
+                        execute_tool_call(
+                            tools.as_ref(),
+                            self.resolver.as_ref(),
+                            context.as_ref(),
+                            req.id.clone(),
+                            exec_name,
+                            exec_input,
+                        )
+                        .await
+                    };
+                    if result.content.get("error").and_then(|v| v.as_str())
+                        != Some("generation cancelled")
+                    {
+                        if let Some(Ok(resolved)) = &amendment {
+                            crate::contexts::agent::ai::agent::tools::fix_tool_call::stamp_amendment(
+                                &mut result.content,
+                                &resolved.tool_name,
+                                &resolved.call_id,
+                            );
+                            if result.is_error {
+                                if let Some(tool) = tools.get(&resolved.tool_name) {
+                                    crate::contexts::agent::ai::agent::tools::fix_tool_call::annotate_failure(
+                                        &mut result.content,
+                                        &resolved.tool_name,
+                                        &resolved.call_id,
+                                        &resolved.input,
+                                        Some(&tool.spec().schema),
+                                    );
+                                }
+                            }
+                        } else if amendment.is_none() && result.is_error {
+                            if let Some(tool) = tools.get(&req.tool_name) {
+                                crate::contexts::agent::ai::agent::tools::fix_tool_call::annotate_failure(
+                                    &mut result.content,
+                                    &req.tool_name,
+                                    &req.id.0,
+                                    &req.input,
+                                    Some(&tool.spec().schema),
+                                );
+                            }
+                        }
+                    }
+
+                    chat.tool_results.push(crate::contexts::agent::ai::chat::ToolResultMessage {
+                        tool_call_id: req.id.0.clone(),
+                        content: result.content.clone(),
+                        is_error: result.is_error,
+                    });
+
+                    if context.token_stats.is_some() || context.session_logger.is_some() {
+                        let ctx = log_context(context.as_ref());
+                        if let Some(stats) = context.token_stats.as_ref() {
+                            stats.log_tool_call(ToolCallLog {
+                                ctx: ctx.clone(),
+                                tool_name: req.tool_name.clone(),
+                                result: result.clone(),
+                                input: req.input.clone(),
+                            });
+                        }
+                        if let Some(logger) = context.session_logger.as_ref() {
+                            logger.log_tool_call(
+                                &ctx,
+                                &req.tool_name,
+                                &req.input,
+                                &result,
+                                tool_started_at,
+                                tool_timer.elapsed().as_millis() as i64,
+                            );
+                        }
+                    }
+
+                    let result_event = MessageEvent::ToolResult {
+                        id: req.id.clone(),
+                        tool: req.tool_name.clone(),
+                        output: result.content,
+                        is_error: result.is_error,
+                    };
+                    fire_tool_event(&on_tool_event, &result_event);
+                    events.push(result_event);
+                    tool_call_count += 1;
+                }
+
+                // Persist this round into tool_chain so the next loop
+                // iteration sends the full in-turn tool history.
+                commit_tool_round(&mut chat);
+
+                // The model committed to the anchored trajectory by calling a
+                // tool, so give it back the catalog it was actually filtered
+                // for. Volcengine's Session cache pins tools to the chain head
+                // and omits them from continuation requests, so the wider
+                // catalog would never reach the model over an existing chain —
+                // start a new one. That costs a single cache miss, once.
+                if let Some(full) = anchor.as_mut().and_then(|a| a.release()) {
+                    chat.tools = full;
+                    chat.previous_response_id = None;
+                }
+            }
+        })
+    }
+}
+
+/// Helper: forward a structural tool event to the host's callback when
+/// one is registered. Centralised so call sites stay symmetrical with
+/// `events.push(...)` and never accidentally fire out of order.
+fn fire_tool_event(cb: &Option<ToolEventCallback>, event: &MessageEvent) {
+    if let Some(cb) = cb.as_ref() {
+        cb(event);
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn log_context(context: &ToolUseContext) -> LogContext {
+    LogContext {
+        session_id: context.session_id.clone(),
+        correlation_id: context.correlation_id.clone(),
+        agent_id: Some(context.agent_id.as_str().to_string()),
+        agent_type: context.agent_type.clone(),
+    }
+}
+
+/// Counters tracking how much streamed content actually flowed through
+/// the wrapped callback during one turn. Used by the engine to decide
+/// whether a defensive post-turn replay is necessary (i.e. the provider
+/// silently fell back to a non-streaming call).
+struct DeltaTracker {
+    text_chars: AtomicUsize,
+    thinking_chars: AtomicUsize,
+}
+
+/// Wrap a [`TextDeltaCallback`] so we can observe whether the provider
+/// invoked it at all on a given turn. The returned `Arc<DeltaTracker>`
+/// is read once the turn completes.
+fn wrap_tracking_callback(inner: TextDeltaCallback) -> (TextDeltaCallback, Arc<DeltaTracker>) {
+    let tracker = Arc::new(DeltaTracker {
+        text_chars: AtomicUsize::new(0),
+        thinking_chars: AtomicUsize::new(0),
+    });
+    let t = tracker.clone();
+    let wrapped: TextDeltaCallback = Arc::new(move |delta| {
+        if let Some(s) = delta.text.as_deref() {
+            t.text_chars.fetch_add(s.chars().count(), Ordering::Relaxed);
+        }
+        if let Some(s) = delta.thinking.as_deref() {
+            t.thinking_chars
+                .fetch_add(s.chars().count(), Ordering::Relaxed);
+        }
+        inner(delta);
+    });
+    (wrapped, tracker)
+}
+
+/// Stop text for a run that used up its tool-call budget.
+///
+/// The loop only ends on its own when the model answers without calling a tool,
+/// so a model stuck re-reading the same files would otherwise bill the user for
+/// full-context requests until they notice and hit cancel. Whatever prose the
+/// last turn produced is kept — it is usually a partial answer worth reading.
+fn turn_limit_notice(limit: u32, partial: Option<&str>) -> String {
+    let notice = format!(
+        "[已达到本轮最大工具调用次数上限（{limit} 次），自动停止。\
+         如果任务确实需要更多步骤，请拆分任务，或在 agent 配置中调高 maxTurns。]"
+    );
+    match partial.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => format!("{text}\n\n{notice}"),
+        None => notice,
+    }
+}
+
+/// True iff the tool pool is empty. We can't check
+/// [`ToolPool::all`] directly because the iterator borrows `tools` —
+/// the loop body needs `tools` later, so we cache the answer here.
+fn tools_is_empty(tools: &ToolPool) -> bool {
+    tools.all().is_empty()
+}
+
+/// Map the active [`ToolPool`] into provider-agnostic
+/// [`crate::contexts::agent::ai::chat::ToolDefinition`] entries.
+fn collect_tool_definitions(tools: &ToolPool) -> Vec<crate::contexts::agent::ai::chat::ToolDefinition> {
+    tools
+        .all()
+        .into_iter()
+        .map(|t| {
+            let s = t.spec();
+            crate::contexts::agent::ai::chat::ToolDefinition {
+                name: s.name.clone(),
+                description: crate::contexts::agent::ai::agent::tools::resolved_tool_description(
+                    &s.name,
+                    &s.description,
+                ),
+                schema: crate::contexts::agent::ai::chat::with_declared_property_order(&s.schema),
+            }
+        })
+        .collect()
+}
+
+/// True when this request resumes a server-side conversation, in which case
+/// the provider serialiser omits the tool list entirely.
+fn continues_cache_chain(previous_response_id: Option<&str>) -> bool {
+    previous_response_id
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty())
+}
+
+/// Two-stage tool exposure for "anchored" agents.
+///
+/// A model's first request decides which behavioural policy it settles into
+/// for the rest of the run, and a large tool catalog pulls some models into a
+/// verbose, step-narrating style. Advertising a single tool up front keeps
+/// that first decision in the region a small-scaffold prompt was trained on;
+/// once the model has answered with a tool call the full catalog goes back on
+/// the wire, so nothing is actually taken away from it.
+///
+/// This is transport staging only. The [`ToolPool`] is never narrowed, so a
+/// model that calls a stage-2 tool during stage 1 is still served normally.
+struct ToolAnchor {
+    full: Vec<crate::contexts::agent::ai::chat::ToolDefinition>,
+    /// The stage-1 catalog, or `None` once the full catalog has been released
+    /// (and when the anchor was a no-op to begin with).
+    staged: Option<Vec<crate::contexts::agent::ai::chat::ToolDefinition>>,
+}
+
+impl ToolAnchor {
+    /// Names absent from `full` are ignored. An anchor that selects nothing,
+    /// or that already covers the whole catalog, degrades to no anchoring —
+    /// staging either would only cost a cache miss for no change in what the
+    /// model sees.
+    fn new(full: Vec<crate::contexts::agent::ai::chat::ToolDefinition>, anchor: &[String]) -> Self {
+        let wanted: std::collections::HashSet<&str> = anchor.iter().map(String::as_str).collect();
+        let staged: Vec<_> = full
+            .iter()
+            .filter(|d| wanted.contains(d.name.as_str()))
+            .cloned()
+            .collect();
+        let staged = (!staged.is_empty() && staged.len() < full.len()).then_some(staged);
+        Self { full, staged }
+    }
+
+    /// Catalog for the first request.
+    fn initial(&self) -> Vec<crate::contexts::agent::ai::chat::ToolDefinition> {
+        self.staged.clone().unwrap_or_else(|| self.full.clone())
+    }
+
+    /// Whether this anchor actually narrows anything.
+    fn is_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    /// Hand back the full catalog, exactly once.
+    fn release(&mut self) -> Option<Vec<crate::contexts::agent::ai::chat::ToolDefinition>> {
+        self.staged.take().map(|_| self.full.clone())
+    }
+}
+
+/// Accumulate token usage across multiple API turns (tool-call rounds).
+///
+/// Unlike `merge_usage` (which replaces), this ADDS prompt/completion tokens so
+/// the final `TokenUsage` reflects the true total cost of the entire agent loop.
+fn accumulate_usage(
+    target: &mut crate::contexts::agent::ai::tokens::TokenUsage,
+    next: &crate::contexts::agent::ai::tokens::TokenUsage,
+) {
+    if let Some(p) = next.prompt_tokens {
+        *target.prompt_tokens.get_or_insert(0) += p;
+        // Track (not sum) the latest round's prompt size. The last API call of a
+        // turn already carries the full history, so this is the real
+        // context-window occupancy — used by the composer context ring.
+        target.last_prompt_tokens = Some(p);
+    }
+    if let Some(c) = next.completion_tokens {
+        *target.completion_tokens.get_or_insert(0) += c;
+    }
+    if let Some(r) = next.cache_read_tokens {
+        *target.cache_read_tokens.get_or_insert(0) += r;
+    }
+    if let Some(w) = next.cache_write_tokens {
+        *target.cache_write_tokens.get_or_insert(0) += w;
+    }
+    // Prefer summing provider totals (already consistent per-provider). Fallback
+    // to prompt+completion when a round omits total.
+    if let Some(t) = next.total_tokens {
+        *target.total_tokens.get_or_insert(0) += t;
+    } else {
+        target.total_tokens = match (target.prompt_tokens, target.completion_tokens) {
+            (Some(p), Some(c)) => Some(p + c),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => target.total_tokens,
+        };
+    }
+}
+
+/// Finished tool calls the model can amend, oldest first.
+///
+/// History from earlier user turns comes first, then this turn's committed
+/// rounds, then calls already executed in the current round.
+fn collect_prior_calls(
+    chat: &ChatRequest,
+) -> Vec<crate::contexts::agent::ai::agent::tools::fix_tool_call::PriorToolCall> {
+    use crate::contexts::agent::ai::agent::tools::fix_tool_call::PriorToolCall;
+    use crate::contexts::agent::ai::chat::TimelineSegment;
+
+    let mut out = Vec::new();
+    for turn in &chat.history {
+        for segment in &turn.timeline {
+            let TimelineSegment::ToolRound { calls, results, .. } = segment else {
+                continue;
+            };
+            for call in calls {
+                let Some(result) = results.iter().find(|item| item.tool_call_id == call.id) else {
+                    continue;
+                };
+                out.push(PriorToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    is_error: result.is_error,
+                    result: result.content.clone(),
+                });
+            }
+        }
+    }
+    for round in &chat.tool_chain {
+        push_provider_calls(&mut out, &round.assistant.tool_calls, &round.results);
+    }
+    if let Some(pending) = &chat.pending_assistant_turn {
+        push_provider_calls(&mut out, &pending.tool_calls, &chat.tool_results);
+    }
+    out
+}
+
+fn push_provider_calls(
+    out: &mut Vec<crate::contexts::agent::ai::agent::tools::fix_tool_call::PriorToolCall>,
+    calls: &[crate::contexts::agent::ai::chat::ProviderToolCall],
+    results: &[crate::contexts::agent::ai::chat::ToolResultMessage],
+) {
+    use crate::contexts::agent::ai::agent::tools::fix_tool_call::PriorToolCall;
+
+    for call in calls {
+        let Some(result) = results.iter().find(|item| item.tool_call_id == call.id) else {
+            continue;
+        };
+        out.push(PriorToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            is_error: result.is_error,
+            result: result.content.clone(),
+        });
+    }
+}
+
+async fn execute_tool_call(
+    tools: &ToolPool,
+    resolver: &dyn PermissionResolver,
+    context: &ToolUseContext,
+    id: MessageId,
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> ToolResult {
+    let invocation = ToolInvocation {
+        id,
+        input: input.clone(),
+        context,
+    };
+    let perm = PermissionRequest {
+        agent_id: &context.agent_id,
+        tool_name,
+        input,
+        mode: context.permission_mode,
+        is_async: matches!(
+            context.query_source,
+            crate::contexts::agent::ai::agent::types::QuerySource::Forked
+        ),
+        is_coordinator_worker: false,
+    };
+    tokio::select! {
+        r = tools.execute(tool_name, invocation, perm, resolver) => {
+            r.unwrap_or_else(|e| ToolResult::error(e.to_string()))
+        }
+        _ = context.abort.wait_aborted() => ToolResult::error("generation cancelled"),
+    }
+}
+
+/// Move the in-flight assistant/tool-result pair into `tool_chain`.
+fn commit_tool_round(chat: &mut ChatRequest) {
+    let Some(pending) = chat.pending_assistant_turn.take() else {
+        return;
+    };
+    if pending.tool_calls.is_empty() && chat.tool_results.is_empty() {
+        return;
+    }
+    chat.tool_chain.push(crate::contexts::agent::ai::chat::ToolChainRound {
+        assistant: pending,
+        results: std::mem::take(&mut chat.tool_results),
+    });
+}
+
+/// Append attachments as hidden user-meta history turns so the model
+/// sees them on the very next request.
+pub fn inject_attachments_into_history(chat: &mut ChatRequest, attachments: &[Attachment]) {
+    if attachments.is_empty() {
+        return;
+    }
+    let mut injected: Vec<crate::contexts::agent::ai::chat::HistoryTurn> = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let body = crate::contexts::agent::ai::agent::core::attachment::render(att);
+        injected.push(crate::contexts::agent::ai::chat::HistoryTurn {
+            role: "user".into(),
+            text: Some(body),
+            images: Vec::new(),
+            thinking_content: None,
+            timeline: Vec::new(),
+        });
+        // Bookkeeping: mark notification-shaped attachments rendered so
+        // they don't get re-drained next time.
+        if let AttachmentKind::TaskNotification(_) = &att.kind {
+            // No-op today; placeholder for richer dedupe.
+        }
+    }
+    // Place attachments at the *end* of history, immediately before the user
+    // prompt. These arrive mid-session (task notifications, skill cites,
+    // nested memory), so putting them up front would shift every prior turn
+    // and void the provider's context cache for the whole transcript. Sitting
+    // last also puts them closest to the prompt they relate to.
+    chat.history.append(&mut injected);
+}
+
+/// Resolve `@skill:{"id":…}` cites in the user prompt and inject skill bodies.
+pub fn inject_skill_cites_from_prompt(
+    _app: &tauri::AppHandle,
+    _chat: &mut ChatRequest,
+    _prompt: &str,
+    _enabled_skill_ids: &[String],
+) {
+}
+
+/// Outcome of [`run_chat_request`]: provider response + task tracking.
+pub struct AgentChatOutcome {
+    pub response: GenerateResponse,
+    pub agent_id: AgentId,
+    pub task_id: TaskId,
+}
+
+/// Agent-layer entry point for single-turn chat generation.
+pub async fn run_chat_request(
+    engine: &ProviderEngine,
+    store: &TaskStore,
+    agent_type: &str,
+    prompt: String,
+    request: ChatRequest,
+    on_text_delta: Option<TextDeltaCallback>,
+) -> AppResult<AgentChatOutcome> {
+    let agent_id = AgentId::new();
+    let task = Task::new_local(agent_id.clone(), agent_type, prompt);
+    let task_id = store.register(task);
+    store.set_state(&task_id, TaskState::Running);
+
+    match engine.run(request, on_text_delta).await {
+        Ok(response) => {
+            store.complete(&task_id, response.text.clone(), response.usage.clone());
+            Ok(AgentChatOutcome {
+                response,
+                agent_id,
+                task_id,
+            })
+        }
+        Err(e) => {
+            store.fail(&task_id, e.to_string());
+            Err(e)
+        }
+    }
+}
+
