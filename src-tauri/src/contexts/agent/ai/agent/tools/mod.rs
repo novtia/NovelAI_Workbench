@@ -25,6 +25,7 @@ pub mod gallery;
 pub mod media;
 pub mod novelai;
 pub mod prompt_registry;
+pub mod read_image;
 pub mod studio_bridge;
 pub mod todo;
 
@@ -72,6 +73,9 @@ pub struct ToolResult {
     pub is_error: bool,
     /// Side-channel metadata used by the UI and telemetry, not sent to the model.
     pub metadata: Option<serde_json::Value>,
+    /// Optional binary image payloads to deliver to multimodal LLMs on the next turn.
+    #[serde(skip)]
+    pub images: Vec<crate::contexts::agent::ai::chat::AttachmentBytes>,
 }
 
 impl ToolResult {
@@ -80,6 +84,19 @@ impl ToolResult {
             content,
             is_error: false,
             metadata: None,
+            images: Vec::new(),
+        }
+    }
+
+    pub fn ok_with_images(
+        content: serde_json::Value,
+        images: Vec<crate::contexts::agent::ai::chat::AttachmentBytes>,
+    ) -> Self {
+        Self {
+            content,
+            is_error: false,
+            metadata: None,
+            images,
         }
     }
 
@@ -88,6 +105,7 @@ impl ToolResult {
             content: serde_json::json!({ "error": message.into() }),
             is_error: true,
             metadata: None,
+            images: Vec::new(),
         }
     }
 }

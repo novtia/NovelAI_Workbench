@@ -36,6 +36,7 @@ fn chat() -> AgentDefinition {
         "AskUser".into(),
         "NovelAI".into(),
         "StudioWorkspace".into(),
+        "ReadImage".into(),
         "FixToolCall".into(),
     ];
     d

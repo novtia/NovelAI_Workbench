@@ -293,6 +293,9 @@ pub struct ToolResultMessage {
     /// Anthropic's `tool_result.is_error`). OpenAI ignores it — error
     /// state is implicit in the textual content.
     pub is_error: bool,
+    /// Optional images returned by multimodal read tools (e.g. `ReadImage`).
+    /// Not persisted into SQLite timeline JSON to keep history compact.
+    pub images: Vec<AttachmentBytes>,
 }
 
 /// One completed tool-call round within the current user prompt.
@@ -425,6 +428,7 @@ impl TimelineSegment {
                     tool_call_id: r.tool_call_id.clone(),
                     content: r.content.clone(),
                     is_error: r.is_error,
+                    images: Vec::new(),
                 })
                 .collect(),
         })

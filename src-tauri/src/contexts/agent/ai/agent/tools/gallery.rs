@@ -9,6 +9,7 @@ use crate::contexts::agent::ai::agent::tools::{
 };
 use crate::contexts::agent::error::{AppError, AppResult};
 use crate::contexts::gallery::application::GalleryService;
+use crate::contexts::settings::application::SettingsService;
 use crate::util::to_client;
 
 pub const TOOL_NAME: &str = "GallerySearch";
@@ -16,10 +17,11 @@ pub const TOOL_NAME: &str = "GallerySearch";
 pub struct GallerySearchTool {
     spec: ToolSpec,
     gallery: Arc<GalleryService>,
+    settings: Arc<SettingsService>,
 }
 
 impl GallerySearchTool {
-    pub fn new(gallery: Arc<GalleryService>) -> Self {
+    pub fn new(gallery: Arc<GalleryService>, settings: Arc<SettingsService>) -> Self {
         Self {
             spec: ToolSpec {
                 name: TOOL_NAME.into(),
@@ -57,6 +59,7 @@ impl GallerySearchTool {
                 concurrency_safe: true,
             },
             gallery,
+            settings,
         }
     }
 }
@@ -86,10 +89,27 @@ impl Tool for GallerySearchTool {
 
             match action {
                 "list_albums" => match self.gallery.list_albums(false) {
-                    Ok(albums) => Ok(ToolResult::ok(json!({
-                        "count": albums.len(),
-                        "albums": albums,
-                    }))),
+                    Ok(albums) => {
+                        let raw_ts = self
+                            .settings
+                            .value("gallery", "agentTestSetId")
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let agent_test_set_id = if !raw_ts.is_empty()
+                            && albums.iter().any(|a| a["id"].as_str() == Some(raw_ts.as_str()))
+                        {
+                            raw_ts
+                        } else {
+                            String::new()
+                        };
+                        Ok(ToolResult::ok(json!({
+                            "count": albums.len(),
+                            "agentTestSetId": agent_test_set_id,
+                            "albums": albums,
+                        })))
+                    }
                     Err(e) => Ok(ToolResult::error(e.to_string())),
                 },
                 "search_items" => {

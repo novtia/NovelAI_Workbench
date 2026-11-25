@@ -47,7 +47,11 @@ pub(crate) fn build_chat_body(request: &ChatRequest, allow_image_parts: bool) ->
                     crate::contexts::agent::ai::chat::TimelineSegment::ToolRound { .. } => {
                         if let Some(round) = seg.to_tool_round() {
                             append_openai_assistant_tool_turn(&mut messages, &round.assistant);
-                            append_openai_tool_results(&mut messages, &round.results);
+                            append_openai_tool_results(
+                                &mut messages,
+                                &round.results,
+                                allow_image_parts,
+                            );
                         }
                     }
                     crate::contexts::agent::ai::chat::TimelineSegment::AgentStage { .. } => {}
@@ -61,12 +65,12 @@ pub(crate) fn build_chat_body(request: &ChatRequest, allow_image_parts: bool) ->
 
     for round in &request.tool_chain {
         append_openai_assistant_tool_turn(&mut messages, &round.assistant);
-        append_openai_tool_results(&mut messages, &round.results);
+        append_openai_tool_results(&mut messages, &round.results, allow_image_parts);
     }
     if let Some(pending) = &request.pending_assistant_turn {
         append_openai_assistant_tool_turn(&mut messages, pending);
     }
-    append_openai_tool_results(&mut messages, &request.tool_results);
+    append_openai_tool_results(&mut messages, &request.tool_results, allow_image_parts);
     if let Some(snap) = request.todo_snapshot_text() {
         messages.push(json!({ "role": "user", "content": snap }));
     }
@@ -84,7 +88,7 @@ pub(crate) fn build_chat_body(request: &ChatRequest, allow_image_parts: bool) ->
     request.parameters.apply_model_params(map);
     request
         .parameters
-        .apply_thinking_params(map, &request.provider.endpoint);
+        .apply_thinking_params(map, &request.provider.endpoint, &request.model);
     if echo {
         // Echo requires `persona` on every request; an explicit custom
         // parameter of the same name still takes precedence.
@@ -254,7 +258,9 @@ pub(crate) fn append_openai_assistant_tool_turn(
 pub(crate) fn append_openai_tool_results(
     messages: &mut Vec<Value>,
     tool_results: &[ToolResultMessage],
+    allow_image_parts: bool,
 ) {
+    let mut attached_images: Vec<AttachmentBytes> = Vec::new();
     for tr in tool_results {
         let content = match &tr.content {
             Value::String(s) => Value::String(s.clone()),
@@ -263,6 +269,21 @@ pub(crate) fn append_openai_tool_results(
         messages.push(json!({
             "role": "tool",
             "tool_call_id": tr.tool_call_id,
+            "content": content,
+        }));
+        if allow_image_parts && !tr.images.is_empty() {
+            attached_images.extend(tr.images.iter().cloned());
+        }
+    }
+    if !attached_images.is_empty() {
+        let content = chat_content(
+            "[工具返回的图片内容如下，请结合工具 JSON 元信息查看]",
+            &attached_images,
+            allow_image_parts,
+            true,
+        );
+        messages.push(json!({
+            "role": "user",
             "content": content,
         }));
     }

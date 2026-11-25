@@ -208,7 +208,7 @@ export function AgentSettingsPanel() {
         ...(clearSavedKey ? { clearApiKey: true } : {}),
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         enabled,
-        safetyThreshold: vertexMode ? safetyThreshold : "",
+        safetyThreshold: vertexMode || sdk === "gemini" ? safetyThreshold : "",
         paygo: vertexMode ? paygo : "",
         models,
       });
@@ -681,6 +681,24 @@ export function AgentSettingsPanel() {
                       </button>
                     </div>
                   </div>
+                  {sdk === "gemini" ? (
+                    <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
+                      <label>内容审核（Safety Settings）</label>
+                      <select
+                        value={safetyThreshold}
+                        onChange={(e) => setSafetyThreshold(e.target.value)}
+                      >
+                        {VERTEX_SAFETY_LEVELS.map((opt) => (
+                          <option key={opt.value || "default"} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="ag-field-hint">
+                        写入 Gemini generateContent 的 safetySettings（如遇安全过滤可设为 BLOCK_NONE 或 OFF）。
+                      </span>
+                    </div>
+                  ) : null}
                 </>
               )}
             </div>
@@ -775,6 +793,24 @@ export function AgentSettingsPanel() {
               />
             </div>
             <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.defaultParams?.thinkingEnabled)}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      defaultParams: {
+                        ...(settings.defaultParams ?? {}),
+                        thinkingEnabled: e.target.checked,
+                      },
+                    })
+                  }
+                />
+                新建会话默认开启深度思考（具体强度按所选供应商 SDK 在输入框下栏切换）
+              </label>
+            </div>
+            <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
               <label>附加全局系统提示词（会追加到内置工作台提示词之后）</label>
               <textarea
                 rows={3}
@@ -793,6 +829,7 @@ export function AgentSettingsPanel() {
                   historyTurns: settings.historyTurns,
                   maxRetries: settings.maxRetries,
                   systemPrompt: settings.systemPrompt,
+                  defaultParams: settings.defaultParams,
                 })
               }
             >

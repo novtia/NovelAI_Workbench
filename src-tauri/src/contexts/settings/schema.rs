@@ -177,6 +177,7 @@ pub static SCHEMA: Lazy<Vec<(&'static str, Section)>> = Lazy::new(|| {
                 ("confirmDelete", bool_(true)),
                 ("thumbSize", int(420, 200, 800)),
                 ("thumbQuality", int(82, 40, 95)),
+                ("agentTestSetId", str_("", 64)),
             ],
         ),
         (

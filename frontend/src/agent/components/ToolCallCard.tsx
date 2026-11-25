@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
+  Eye,
   HelpCircle,
   Images,
   ListTodo,
@@ -26,6 +27,7 @@ const TOOL_LABELS: Record<string, string> = {
   ArtistBasket: "画师串篮子",
   GallerySearch: "本地图库检索",
   MediaDanbooru: "Danbooru / 媒体",
+  ReadImage: "读取图片",
   AskUser: "向你确认",
   TodoList: "任务清单",
   Agent: "子代理任务",
@@ -44,6 +46,8 @@ function toolIcon(tool: string) {
       return <Images />;
     case "MediaDanbooru":
       return <Compass />;
+    case "ReadImage":
+      return <Eye />;
     case "AskUser":
       return <HelpCircle />;
     case "TodoList":
@@ -76,6 +80,12 @@ function summarize(block: ToolBlock): string {
       return String(inp.query || inp.action || "查询图库");
     case "MediaDanbooru":
       return `${String(inp.action || "")} · ${String(inp.query || "")}`.trim();
+    case "ReadImage": {
+      const src = String(inp.source || "auto");
+      const detail =
+        String(inp.artwork_id || inp.artist || inp.path || inp.url || inp.blob_hash || "").slice(0, 40);
+      return detail ? `${src} · ${detail}` : src;
+    }
     case "Agent":
       return String(inp.description || inp.subagent_type || "执行子任务");
     case "TodoList":
@@ -87,7 +97,10 @@ function summarize(block: ToolBlock): string {
 
 export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolBlock }) {
   const [open, setOpen] = useState(
-    block.tool === "NovelAI" || block.tool === "TodoList" || block.status === "error",
+    block.tool === "NovelAI" ||
+    block.tool === "ReadImage" ||
+    block.tool === "TodoList" ||
+    block.status === "error",
   );
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const selectSession = useAgentStore((s) => s.selectSession);
@@ -107,7 +120,7 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
       : null;
 
   const novelAiImages =
-    block.tool === "NovelAI" && Array.isArray(outObj?.images)
+    (block.tool === "NovelAI" || block.tool === "ReadImage") && Array.isArray(outObj?.images)
       ? (outObj!.images as Array<{ url?: string; width?: number; height?: number }>).filter((i) => i.url)
       : [];
 

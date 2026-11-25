@@ -553,6 +553,7 @@ impl QueryEngine for ProviderQueryEngine {
                         tool_call_id: req.id.0.clone(),
                         content: result.content.clone(),
                         is_error: result.is_error,
+                        images: result.images.clone(),
                     });
 
                     if context.token_stats.is_some() || context.session_logger.is_some() {

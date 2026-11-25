@@ -35,16 +35,32 @@ impl ModelParamSettings {
             .map(str::to_string)
     }
 
-    pub fn resolved_thinking_effort(&self) -> Option<String> {
-        if !self.thinking_enabled.unwrap_or(false) {
+    pub fn is_thinking_enabled(&self) -> bool {
+        self.thinking_enabled.unwrap_or(false)
+    }
+
+    /// Explicit thinking effort chosen by the user, or `None` when thinking is
+    /// disabled or set to `"default"` / empty (meaning: let upstream use its
+    /// own native default effort).
+    pub fn explicit_thinking_effort(&self) -> Option<String> {
+        if !self.is_thinking_enabled() {
             return None;
         }
-        let effort = self
-            .thinking_effort
-            .as_ref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        Some(effort.unwrap_or_else(|| "high".into()))
+        self.thinking_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .map(|s| s.to_ascii_lowercase())
+    }
+
+    pub fn resolved_thinking_effort(&self) -> Option<String> {
+        if !self.is_thinking_enabled() {
+            return None;
+        }
+        Some(
+            self.explicit_thinking_effort()
+                .unwrap_or_else(|| "high".into()),
+        )
     }
 }
 

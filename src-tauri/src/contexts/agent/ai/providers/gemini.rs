@@ -253,11 +253,20 @@ pub(crate) fn build_body(request: &ChatRequest, stream_function_args: bool) -> V
             contents.push(content);
         }
     }
-    contents.push(content_from_parts(
+    let mut user_turn = content_from_parts(
         "user",
         Some(&request.prompt),
         &request.attachments,
-    ));
+    );
+    if user_turn
+        .get("parts")
+        .and_then(Value::as_array)
+        .map(|p| p.is_empty())
+        .unwrap_or(true)
+    {
+        user_turn["parts"] = json!([{ "text": " " }]);
+    }
+    contents.push(user_turn);
 
     for round in &request.tool_chain {
         append_gemini_assistant_tool_turn(&mut contents, &round.assistant);
@@ -268,7 +277,7 @@ pub(crate) fn build_body(request: &ChatRequest, stream_function_args: bool) -> V
         append_gemini_tool_results(&mut contents, pending, &request.tool_results);
     }
     append_gemini_todo_snapshot(&mut contents, request);
-    append_vertex_continue_turns(&mut contents, request);
+    normalize_gemini_contents(&mut contents);
 
     let mut body = json!({ "contents": contents });
     let map = body.as_object_mut().unwrap();
@@ -306,13 +315,13 @@ pub(crate) fn build_body(request: &ChatRequest, stream_function_args: bool) -> V
     if !generation_config.is_empty() {
         map.insert("generationConfig".into(), Value::Object(generation_config));
     }
-    if let Some(safety) = vertex_safety_settings(request) {
+    if let Some(safety) = google_safety_settings(request) {
         map.insert("safetySettings".into(), safety);
     }
     body
 }
 
-const VERTEX_HARM_CATEGORIES: &[&str] = &[
+const GOOGLE_HARM_CATEGORIES: &[&str] = &[
     "HARM_CATEGORY_HATE_SPEECH",
     "HARM_CATEGORY_DANGEROUS_CONTENT",
     "HARM_CATEGORY_HARASSMENT",
@@ -330,12 +339,13 @@ fn harm_block_threshold(level: &str) -> Option<&'static str> {
     }
 }
 
-fn vertex_safety_settings(request: &ChatRequest) -> Option<Value> {
-    if crate::contexts::agent::ai::providers::normalize_sdk(&request.provider.sdk) != VERTEX_SDK {
+fn google_safety_settings(request: &ChatRequest) -> Option<Value> {
+    let sdk = crate::contexts::agent::ai::providers::normalize_sdk(&request.provider.sdk);
+    if sdk != VERTEX_SDK && sdk != GEMINI_SDK {
         return None;
     }
     let threshold = harm_block_threshold(request.provider.safety_threshold.as_deref()?)?;
-    Some(json!(VERTEX_HARM_CATEGORIES
+    Some(json!(GOOGLE_HARM_CATEGORIES
         .iter()
         .map(|category| json!({ "category": category, "threshold": threshold }))
         .collect::<Vec<_>>()))
@@ -407,26 +417,50 @@ fn append_gemini_tool_results(
     tool_results: &[ToolResultMessage],
 ) {
     if tool_results.is_empty() {
+        if assistant.tool_calls.is_empty() {
+            return;
+        }
+        // Keep functionCall / functionResponse paired so Gemini never sees a
+        // trailing model turn with unanswered calls.
+        let parts: Vec<Value> = assistant
+            .tool_calls
+            .iter()
+            .map(|c| {
+                json!({
+                    "functionResponse": {
+                        "name": c.name,
+                        "response": { "error": "tool call aborted without result" }
+                    }
+                })
+            })
+            .collect();
+        contents.push(json!({ "role": "user", "parts": parts }));
         return;
     }
-    let parts: Vec<Value> = tool_results
-        .iter()
-        .map(|tr| {
-            let name = assistant
-                .tool_calls
-                .iter()
-                .find(|c| c.id == tr.tool_call_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| tr.tool_call_id.clone());
-            let response = match &tr.content {
-                Value::Object(_) | Value::Array(_) => tr.content.clone(),
-                other => json!({ "result": other }),
-            };
-            json!({
-                "functionResponse": { "name": name, "response": response }
-            })
-        })
-        .collect();
+    let mut parts: Vec<Value> = Vec::with_capacity(tool_results.len());
+    for tr in tool_results {
+        let name = assistant
+            .tool_calls
+            .iter()
+            .find(|c| c.id == tr.tool_call_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| tr.tool_call_id.clone());
+        let response = match &tr.content {
+            Value::Object(_) | Value::Array(_) => tr.content.clone(),
+            other => json!({ "result": other }),
+        };
+        parts.push(json!({
+            "functionResponse": { "name": name, "response": response }
+        }));
+        for img in &tr.images {
+            parts.push(json!({
+                "inline_data": {
+                    "mime_type": img.mime.as_str(),
+                    "data": B64.encode(&img.bytes),
+                }
+            }));
+        }
+    }
     contents.push(json!({ "role": "user", "parts": parts }));
 }
 
@@ -448,29 +482,28 @@ fn append_gemini_todo_snapshot(contents: &mut Vec<Value>, request: &ChatRequest)
     }));
 }
 
-/// Vertex rejects `parts: []` and treats empty text as missing, so use a space.
-fn vertex_empty_content(role: &str) -> Value {
-    json!({ "role": role, "parts": [{ "text": " " }] })
-}
-
-/// Vertex only: after the user turn, pair it with an empty model, then an
-/// empty user plus a prefilled model turn (`继续`), then a trailing empty
-/// user so the request does not end on a model turn.
-/// Tool follow-up rounds keep native functionCall / functionResponse order.
-fn append_vertex_continue_turns(contents: &mut Vec<Value>, request: &ChatRequest) {
-    if !is_vertex_sdk(request) {
-        return;
+/// Gemini rejects requests whose `contents` end with a `model` turn (HTTP 400:
+/// "Requests ending with a model turn are not supported") and treats turns with
+/// empty `parts: []` as absent. Strip empty turns and guarantee a trailing
+/// non-empty `user` turn.
+fn normalize_gemini_contents(contents: &mut Vec<Value>) {
+    contents.retain(|item| {
+        item.get("parts")
+            .and_then(Value::as_array)
+            .map(|p| !p.is_empty())
+            .unwrap_or(false)
+    });
+    let ends_with_user = contents
+        .last()
+        .and_then(|last| last.get("role"))
+        .and_then(Value::as_str)
+        == Some("user");
+    if !ends_with_user {
+        contents.push(json!({
+            "role": "user",
+            "parts": [{ "text": "继续" }]
+        }));
     }
-    if !request.tool_chain.is_empty() || request.pending_assistant_turn.is_some() {
-        return;
-    }
-    contents.push(vertex_empty_content("model"));
-    contents.push(vertex_empty_content("user"));
-    contents.push(json!({
-        "role": "model",
-        "parts": [{ "text": "继续" }]
-    }));
-    contents.push(vertex_empty_content("user"));
 }
 
 fn history_turn_to_content(turn: &HistoryTurn) -> Option<Value> {
@@ -533,13 +566,17 @@ fn generation_config(request: &ChatRequest) -> Map<String, Value> {
 /// `thinkingConfig.includeThoughts` is true. Without it the model still
 /// spends thinking tokens, but parts never carry `thought: true`.
 fn apply_gemini_thinking_config(out: &mut Map<String, Value>, request: &ChatRequest) {
-    let effort = request.parameters.model.resolved_thinking_effort();
-    if effort.is_none() && !gemini_model::supports_thought_summaries(&request.model) {
+    if gemini_model::is_media_model(&request.model) {
+        return;
+    }
+    let thinking_on = request.parameters.model.is_thinking_enabled();
+    let explicit_effort = request.parameters.model.explicit_thinking_effort();
+    if !thinking_on && !gemini_model::supports_thought_summaries(&request.model) {
         return;
     }
     let mut thinking = Map::new();
     thinking.insert("includeThoughts".into(), json!(true));
-    if let Some(effort) = effort {
+    if let Some(effort) = explicit_effort {
         if gemini_model::uses_thinking_level(&request.model) {
             thinking.insert(
                 "thinkingLevel".into(),
@@ -560,16 +597,19 @@ fn gemini_thinking_level(effort: &str) -> &'static str {
         "minimal" | "none" => "MINIMAL",
         "low" => "LOW",
         "medium" => "MEDIUM",
+        "xhigh" | "max" => "XHIGH",
         _ => "HIGH",
     }
 }
 
 fn gemini_thinking_budget(effort: &str) -> i64 {
     match effort.trim().to_ascii_lowercase().as_str() {
-        "minimal" | "none" => 0,
+        "off" | "minimal" | "none" => 0,
         "low" => 2048,
         "medium" => 8192,
         "high" => 24576,
+        "max" | "xhigh" => 32768,
+        "auto" => -1,
         _ => -1,
     }
 }
@@ -905,6 +945,17 @@ async fn consume_gemini_sse(
         && acc.images.is_empty()
         && tool_calls.is_empty()
     {
+        if let Some(reason) = acc.block_reason.as_deref() {
+            let hint = if reason == "PROHIBITED_CONTENT" {
+                "上游 Google/Vertex 触发内容安全硬拦截（PROHIBITED_CONTENT）。建议检查提示词或参考图中是否包含敏感词，或在「设置 → 智能体」将供应商安全过滤阈值设为 OFF / BLOCK_NONE（若已设为 OFF 仍触发，则需调整敏感内容或更换模型/供应商）。"
+            } else {
+                "上游 Google/Vertex 安全过滤拦截了本次请求。可在「设置 → 智能体」调整该供应商的「安全过滤阈值」，或精简敏感提示词/参考图后重试。"
+            };
+            return Err(AppError::Upstream(format!(
+                "{hint} ({})",
+                acc.empty_stream_details()
+            )));
+        }
         return Err(AppError::Upstream(format!(
             "upstream stream did not contain generated image, text, or tool_calls. {}",
             acc.empty_stream_details()
@@ -2315,7 +2366,7 @@ mod tests {
     }
 
     #[test]
-    fn vertex_default_and_studio_omit_safety_settings() {
+    fn vertex_default_omits_safety_settings_and_studio_applies_chosen_threshold() {
         let mut req = sample_request(false);
         req.provider.sdk = VERTEX_SDK.into();
         req.provider.safety_threshold = None;
@@ -2323,11 +2374,14 @@ mod tests {
 
         req.provider.sdk = GEMINI_SDK.into();
         req.provider.safety_threshold = Some("none".into());
-        assert!(build_body(&req, false).get("safetySettings").is_none());
+        let body = build_body(&req, false);
+        let arr = body["safetySettings"].as_array().expect("studio safetySettings");
+        assert_eq!(arr.len(), 4);
+        assert!(arr.iter().all(|p| p["threshold"] == "BLOCK_NONE"));
     }
 
     #[test]
-    fn vertex_user_turn_appends_empty_user_and_continue_model() {
+    fn vertex_user_turn_does_not_inject_synthetic_continue_turns() {
         let mut req = sample_request(false);
         req.provider.sdk = VERTEX_SDK.into();
         req.prompt = "你好".into();
@@ -2335,17 +2389,9 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(contents.len(), 5);
+        assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["role"], "user");
         assert_eq!(contents[0]["parts"][0]["text"], "你好");
-        assert_eq!(contents[1]["role"], "model");
-        assert_eq!(contents[1]["parts"][0]["text"], " ");
-        assert_eq!(contents[2]["role"], "user");
-        assert_eq!(contents[2]["parts"][0]["text"], " ");
-        assert_eq!(contents[3]["role"], "model");
-        assert_eq!(contents[3]["parts"][0]["text"], "继续");
-        assert_eq!(contents[4]["role"], "user");
-        assert_eq!(contents[4]["parts"][0]["text"], " ");
 
         let studio = sample_request(false);
         let studio_contents = build_body(&studio, false)["contents"]
@@ -2374,6 +2420,7 @@ mod tests {
                 tool_call_id: "gemini-1".into(),
                 content: json!({ "ok": true }),
                 is_error: false,
+                images: Vec::new(),
             }],
         });
         let contents = build_body(&req, false)["contents"]
@@ -2391,5 +2438,63 @@ mod tests {
         assert!(contents.last().unwrap()["parts"][0]
             .get("functionResponse")
             .is_some());
+    }
+
+    #[test]
+    fn empty_prompt_or_dangling_model_turn_never_ends_with_model() {
+        // 1) Empty prompt after a model history turn still ends with a non-empty user turn.
+        let mut req = sample_request(false);
+        req.history = vec![
+            HistoryTurn {
+                role: "user".into(),
+                text: Some("first".into()),
+                images: Vec::new(),
+                thinking_content: None,
+                timeline: Vec::new(),
+            },
+            HistoryTurn {
+                role: "assistant".into(),
+                text: Some("reply".into()),
+                images: Vec::new(),
+                thinking_content: None,
+                timeline: Vec::new(),
+            },
+        ];
+        req.prompt = "   ".into();
+        let contents = build_body(&req, false)["contents"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(contents.last().unwrap()["role"], "user");
+        assert!(!contents
+            .last()
+            .unwrap()
+            .get("parts")
+            .and_then(Value::as_array)
+            .unwrap()
+            .is_empty());
+
+        // 2) Pending assistant turn with tool_calls but empty tool_results gets
+        //    synthesized functionResponse parts so the request ends with user.
+        let mut req2 = sample_request(true);
+        req2.pending_assistant_turn = Some(PendingAssistantTurn {
+            text: None,
+            thinking_content: None,
+            tool_calls: vec![crate::contexts::agent::ai::chat::ProviderToolCall::new(
+                "call-1",
+                "ReadImage",
+                json!({ "artist": "foo" }),
+            )],
+        });
+        req2.tool_results.clear();
+        let contents2 = build_body(&req2, false)["contents"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(contents2.last().unwrap()["role"], "user");
+        assert_eq!(
+            contents2.last().unwrap()["parts"][0]["functionResponse"]["name"],
+            "ReadImage"
+        );
     }
 }

@@ -172,9 +172,26 @@ fn append_claude_tool_results(messages: &mut Vec<Value>, tool_results: &[ToolRes
     let blocks: Vec<Value> = tool_results
         .iter()
         .map(|tr| {
-            let content = match &tr.content {
-                Value::String(s) => Value::String(s.clone()),
-                other => Value::String(other.to_string()),
+            let text_content = match &tr.content {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let content = if tr.images.is_empty() {
+                Value::String(text_content)
+            } else {
+                let mut parts = Vec::with_capacity(tr.images.len() + 1);
+                parts.push(json!({ "type": "text", "text": text_content }));
+                for img in &tr.images {
+                    parts.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.mime.as_str(),
+                            "data": B64.encode(&img.bytes),
+                        }
+                    }));
+                }
+                Value::Array(parts)
             };
             let mut b = json!({
                 "type": "tool_result",
@@ -258,20 +275,97 @@ fn message_from_parts(role: &str, text: Option<&str>, attachments: &[AttachmentB
     json!({ "role": role, "content": content })
 }
 
+fn claude_uses_adaptive_thinking(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    // Claude 3.7 / 4.0 / 4.5 (and explicit 4-0 / 4-1 / 4-5) use manual `budget_tokens`.
+    // Claude 4.6 / 4.7 / 5+ use adaptive thinking (`type: "adaptive"`) + `output_config.effort`,
+    // and Claude 4.7+ rejects `budget_tokens` with HTTP 400.
+    if m.contains("3-7")
+        || m.contains("3.7")
+        || m.contains("4-0")
+        || m.contains("4.0")
+        || m.contains("4-1")
+        || m.contains("4.1")
+        || m.contains("4-5")
+        || m.contains("4.5")
+    {
+        return false;
+    }
+    if m.contains("4-6")
+        || m.contains("4.6")
+        || m.contains("4-7")
+        || m.contains("4.7")
+        || m.contains("4-8")
+        || m.contains("4.8")
+        || m.contains("-5-")
+        || m.contains("-5.")
+        || m.ends_with("-5")
+    {
+        return true;
+    }
+    // Unversioned `claude-sonnet-4` / `claude-opus-4` default to manual budget_tokens for broad compat.
+    false
+}
+
+fn claude_thinking_budget(effort: Option<&str>) -> i64 {
+    match effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => 2048,
+        Some("medium") => 8192,
+        Some("high") => 16384,
+        Some("xhigh") => 24576,
+        Some("max") => 32768,
+        _ => 10240,
+    }
+}
+
+fn claude_output_effort(effort: &str) -> &'static str {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "low" => "low",
+        "medium" => "medium",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "high",
+    }
+}
+
 fn apply_params(map: &mut Map<String, Value>, request: &ChatRequest) {
-    if let Some(v) = request.parameters.model.temperature {
-        map.insert("temperature".into(), json!(v));
+    let thinking_on = request.parameters.model.is_thinking_enabled();
+    if !thinking_on {
+        if let Some(v) = request.parameters.model.temperature {
+            map.insert("temperature".into(), json!(v));
+        }
+        if let Some(v) = request.parameters.model.top_p {
+            map.insert("top_p".into(), json!(v));
+        }
+        return;
     }
-    if let Some(v) = request.parameters.model.top_p {
-        map.insert("top_p".into(), json!(v));
-    }
-    if let Some(effort) = request.parameters.model.resolved_thinking_effort() {
+
+    let explicit_effort = request.parameters.model.explicit_thinking_effort();
+    if claude_uses_adaptive_thinking(&request.model) {
+        map.insert("thinking".into(), json!({ "type": "adaptive" }));
+        if let Some(effort) = explicit_effort.as_deref() {
+            map.insert(
+                "output_config".into(),
+                json!({ "effort": claude_output_effort(effort) }),
+            );
+        }
+        let cur_max = map.get("max_tokens").and_then(Value::as_i64).unwrap_or(DEFAULT_MAX_TOKENS);
+        if cur_max < 16384 {
+            map.insert("max_tokens".into(), json!(16384));
+        }
+    } else {
+        let budget = claude_thinking_budget(explicit_effort.as_deref());
         map.insert(
-            "output_config".into(),
+            "thinking".into(),
             json!({
-                "effort": effort,
+                "type": "enabled",
+                "budget_tokens": budget,
             }),
         );
+        let cur_max = map.get("max_tokens").and_then(Value::as_i64).unwrap_or(DEFAULT_MAX_TOKENS);
+        if cur_max <= budget {
+            map.insert("max_tokens".into(), json!(budget + 4096));
+        }
     }
 }
 

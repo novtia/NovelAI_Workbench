@@ -175,10 +175,26 @@ impl GenerationParameters {
     }
 
     /// OpenAI Chat Completions / compatible endpoints: `reasoning_effort`.
+    /// When set to `"default"` (or empty), omit `reasoning_effort` so the model
+    /// uses its native default.
     pub fn apply_openai_reasoning_effort(&self, body: &mut Map<String, Value>) {
-        if let Some(effort) = self.model.resolved_thinking_effort() {
+        if let Some(effort) = self.model.explicit_thinking_effort() {
             body.insert("reasoning_effort".into(), json!(effort));
         }
+    }
+
+    /// OpenAI Responses API (`sdk = "openai-responses"`, non-Volcengine):
+    /// `reasoning: { effort?, summary: "auto" }`.
+    pub fn apply_openai_responses_reasoning(&self, body: &mut Map<String, Value>) {
+        if !self.model.is_thinking_enabled() {
+            return;
+        }
+        let mut reasoning = Map::new();
+        if let Some(effort) = self.model.explicit_thinking_effort() {
+            reasoning.insert("effort".into(), json!(effort));
+        }
+        reasoning.insert("summary".into(), json!("auto"));
+        body.insert("reasoning".into(), Value::Object(reasoning));
     }
 
     /// OpenRouter normalizes reasoning via the top-level `reasoning` object.
@@ -189,25 +205,48 @@ impl GenerationParameters {
     /// ~150s idle timeout kills the socket — typical on the post-tool writing
     /// turn of a long generation.
     pub fn apply_openrouter_reasoning(&self, body: &mut Map<String, Value>) {
-        if let Some(effort) = self.model.resolved_thinking_effort() {
-            body.insert(
-                "reasoning".into(),
-                json!({
-                    "effort": effort,
-                    "enabled": true,
-                    "exclude": false,
-                }),
-            );
+        if self.model.is_thinking_enabled() {
+            let mut reasoning = Map::new();
+            if let Some(effort) = self.model.explicit_thinking_effort() {
+                reasoning.insert("effort".into(), json!(effort));
+            }
+            reasoning.insert("enabled".into(), json!(true));
+            reasoning.insert("exclude".into(), json!(false));
+            body.insert("reasoning".into(), Value::Object(reasoning));
+        } else if self.model.thinking_enabled == Some(false) {
+            body.insert("reasoning".into(), json!({ "enabled": false }));
         }
     }
 
-    /// DeepSeek / Volcengine Ark (Doubao) chat APIs require an explicit
+    /// DeepSeek Chat API: `thinking.type` + optional `reasoning_effort`
+    /// (`none` / `low` / `high` / `max`).
+    pub fn apply_deepseek_thinking(&self, body: &mut Map<String, Value>) {
+        if self.model.is_thinking_enabled() {
+            let effort = self.model.explicit_thinking_effort();
+            if effort.as_deref() == Some("none") {
+                body.insert("thinking".into(), json!({ "type": "disabled" }));
+                body.insert("reasoning_effort".into(), json!("none"));
+            } else {
+                body.insert("thinking".into(), json!({ "type": "enabled" }));
+                if let Some(e) = effort {
+                    body.insert("reasoning_effort".into(), json!(e));
+                }
+            }
+        } else {
+            body.insert("thinking".into(), json!({ "type": "disabled" }));
+        }
+    }
+
+    /// Volcengine Ark (Doubao) Chat Completions API requires an explicit
     /// `thinking.type`. If `reasoning_effort` is sent without
     /// `thinking.type: "enabled"`, Doubao defaults thinking to `disabled`
     /// and rejects the request.
-    pub fn apply_native_thinking_object(&self, body: &mut Map<String, Value>) {
-        if self.model.resolved_thinking_effort().is_some() {
+    pub fn apply_volcengine_chat_thinking(&self, body: &mut Map<String, Value>) {
+        if self.model.is_thinking_enabled() {
             body.insert("thinking".into(), json!({ "type": "enabled" }));
+            if let Some(effort) = self.model.explicit_thinking_effort() {
+                body.insert("reasoning_effort".into(), json!(effort));
+            }
         } else {
             body.insert("thinking".into(), json!({ "type": "disabled" }));
         }
@@ -225,19 +264,31 @@ impl GenerationParameters {
     /// Ark rejects OpenAI-style `reasoning.summary` (`unknown field "summary"`)
     /// and Chat Completions top-level `reasoning_effort`.
     pub fn apply_volcengine_responses_reasoning(&self, body: &mut Map<String, Value>) {
-        if let Some(effort) = self.model.resolved_thinking_effort() {
+        if self.model.is_thinking_enabled() {
             body.insert("thinking".into(), json!({ "type": "enabled" }));
-            body.insert("reasoning".into(), json!({ "effort": effort }));
+            if let Some(effort) = self.model.explicit_thinking_effort() {
+                body.insert("reasoning".into(), json!({ "effort": effort }));
+            }
         } else {
             body.insert("thinking".into(), json!({ "type": "disabled" }));
             body.insert("reasoning".into(), json!({ "effort": "minimal" }));
         }
     }
 
-    /// Moonshot / Kimi: enable thinking and preserved thinking (`keep: "all"`)
-    /// so historical `reasoning_content` is consumed across turns.
-    pub fn apply_moonshot_thinking_object(&self, body: &mut Map<String, Value>) {
-        if self.model.resolved_thinking_effort().is_some() {
+    /// Moonshot / Kimi:
+    /// - Kimi K3+ series (`kimi-k3*`): native thinking is always on and accepts
+    ///   only top-level `reasoning_effort` (`low` / `high` / `max`); sending a
+    ///   nested `thinking` object causes `invalid_request_error`.
+    /// - Older Kimi K2 models: use `thinking: { type: "enabled", keep: "all" }`
+    ///   / `{ type: "disabled" }`.
+    pub fn apply_moonshot_thinking(&self, body: &mut Map<String, Value>, model: &str) {
+        if is_kimi_k3_model(model) {
+            if let Some(effort) = self.model.explicit_thinking_effort() {
+                body.insert("reasoning_effort".into(), json!(effort));
+            }
+            return;
+        }
+        if self.model.is_thinking_enabled() {
             body.insert(
                 "thinking".into(),
                 json!({ "type": "enabled", "keep": "all" }),
@@ -248,23 +299,21 @@ impl GenerationParameters {
     }
 
     /// Route thinking/reasoning controls to the shape each upstream expects.
-    pub fn apply_thinking_params(&self, body: &mut Map<String, Value>, endpoint: &str) {
+    pub fn apply_thinking_params(&self, body: &mut Map<String, Value>, endpoint: &str, model: &str) {
         if is_openrouter_endpoint(endpoint) {
             self.apply_openrouter_reasoning(body);
             return;
         }
-        if uses_native_thinking_object(endpoint) {
-            if self.model.resolved_thinking_effort().is_some() {
-                self.apply_openai_reasoning_effort(body);
-            }
-            self.apply_native_thinking_object(body);
+        if is_deepseek_endpoint(endpoint) {
+            self.apply_deepseek_thinking(body);
+            return;
+        }
+        if is_volcengine_endpoint(endpoint) {
+            self.apply_volcengine_chat_thinking(body);
             return;
         }
         if is_moonshot_endpoint(endpoint) {
-            if self.model.resolved_thinking_effort().is_some() {
-                self.apply_openai_reasoning_effort(body);
-            }
-            self.apply_moonshot_thinking_object(body);
+            self.apply_moonshot_thinking(body, model);
             return;
         }
         self.apply_openai_reasoning_effort(body);
@@ -353,10 +402,6 @@ fn is_openrouter_endpoint(endpoint: &str) -> bool {
         .contains("openrouter.ai")
 }
 
-fn uses_native_thinking_object(endpoint: &str) -> bool {
-    is_deepseek_endpoint(endpoint) || is_volcengine_endpoint(endpoint)
-}
-
 fn is_deepseek_endpoint(endpoint: &str) -> bool {
     let e = endpoint.trim().to_ascii_lowercase();
     e.contains("deepseek.com") || e.contains("deepseek.ai")
@@ -374,12 +419,15 @@ pub fn is_volcengine_endpoint(endpoint: &str) -> bool {
 }
 
 /// Stable key for Volcengine Session-cache thinking consistency checks.
-/// Matches Responses `reasoning.effort` (or `minimal` when thinking is off).
+/// Matches Responses `reasoning.effort` (or `default` / `minimal`).
 pub fn thinking_cache_key(params: &GenerationParameters) -> String {
+    if !params.model.is_thinking_enabled() {
+        return "minimal".into();
+    }
     params
         .model
-        .resolved_thinking_effort()
-        .unwrap_or_else(|| "minimal".into())
+        .explicit_thinking_effort()
+        .unwrap_or_else(|| "default".into())
 }
 
 fn is_moonshot_endpoint(endpoint: &str) -> bool {
@@ -390,18 +438,27 @@ fn is_moonshot_endpoint(endpoint: &str) -> bool {
         || e.contains("kimi.ai")
 }
 
+fn is_kimi_k3_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.contains("kimi-k3") || m.contains("kimi-k4")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::contexts::agent::types::ModelParamSettings;
 
     fn params(thinking_enabled: bool) -> GenerationParameters {
+        params_with(thinking_enabled, Some("high"))
+    }
+
+    fn params_with(thinking_enabled: bool, effort: Option<&str>) -> GenerationParameters {
         factory().build(
             "auto".into(),
             "auto".into(),
             ModelParamSettings {
                 thinking_enabled: Some(thinking_enabled),
-                thinking_effort: Some("high".into()),
+                thinking_effort: effort.map(str::to_string),
                 ..Default::default()
             },
         )
@@ -414,6 +471,7 @@ mod tests {
         p.apply_thinking_params(
             &mut body,
             "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+            "doubao-seed-2.1-pro",
         );
         assert_eq!(
             body.get("reasoning_effort").and_then(Value::as_str),
@@ -421,6 +479,22 @@ mod tests {
         );
         assert_eq!(
             body.get("thinking")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str),
+            Some("enabled")
+        );
+
+        let p_def = params_with(true, Some("default"));
+        let mut body_def = Map::new();
+        p_def.apply_thinking_params(
+            &mut body_def,
+            "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+            "doubao-seed-2.1-pro",
+        );
+        assert!(!body_def.contains_key("reasoning_effort"));
+        assert_eq!(
+            body_def
+                .get("thinking")
                 .and_then(|v| v.get("type"))
                 .and_then(Value::as_str),
             Some("enabled")
@@ -438,6 +512,41 @@ mod tests {
         assert!(!is_volcengine_endpoint(
             "https://api.openai.com/v1/responses"
         ));
+    }
+
+    #[test]
+    fn openai_responses_uses_reasoning_object_with_summary() {
+        let p = params_with(true, Some("xhigh"));
+        let mut body = Map::new();
+        p.apply_openai_responses_reasoning(&mut body);
+        assert_eq!(
+            body.get("reasoning")
+                .and_then(|v| v.get("effort"))
+                .and_then(Value::as_str),
+            Some("xhigh")
+        );
+        assert_eq!(
+            body.get("reasoning")
+                .and_then(|v| v.get("summary"))
+                .and_then(Value::as_str),
+            Some("auto")
+        );
+        assert!(!body.contains_key("reasoning_effort"));
+
+        let p_def = params_with(true, Some("default"));
+        let mut body_def = Map::new();
+        p_def.apply_openai_responses_reasoning(&mut body_def);
+        assert!(body_def
+            .get("reasoning")
+            .and_then(|v| v.get("effort"))
+            .is_none());
+        assert_eq!(
+            body_def
+                .get("reasoning")
+                .and_then(|v| v.get("summary"))
+                .and_then(Value::as_str),
+            Some("auto")
+        );
     }
 
     #[test]
@@ -489,6 +598,7 @@ mod tests {
         p.apply_thinking_params(
             &mut body,
             "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+            "doubao-seed-2.1-pro",
         );
         assert!(!body.contains_key("reasoning_effort"));
         assert_eq!(
@@ -500,33 +610,54 @@ mod tests {
     }
 
     #[test]
-    fn moonshot_thinking_enabled_sends_keep_all() {
+    fn moonshot_k2_vs_k3_thinking() {
+        // K2 uses thinking object only
         let p = params(true);
-        let mut body = Map::new();
-        p.apply_thinking_params(&mut body, "https://api.moonshot.cn/v1/chat/completions");
-        assert_eq!(
-            body.get("reasoning_effort").and_then(Value::as_str),
-            Some("high")
+        let mut body_k2 = Map::new();
+        p.apply_thinking_params(
+            &mut body_k2,
+            "https://api.moonshot.cn/v1/chat/completions",
+            "kimi-k2.5",
         );
+        assert!(!body_k2.contains_key("reasoning_effort"));
         assert_eq!(
-            body.get("thinking")
+            body_k2
+                .get("thinking")
                 .and_then(|v| v.get("type"))
                 .and_then(Value::as_str),
             Some("enabled")
         );
         assert_eq!(
-            body.get("thinking")
+            body_k2
+                .get("thinking")
                 .and_then(|v| v.get("keep"))
                 .and_then(Value::as_str),
             Some("all")
         );
+
+        // K3 uses top-level reasoning_effort and omits thinking object
+        let mut body_k3 = Map::new();
+        p.apply_thinking_params(
+            &mut body_k3,
+            "https://api.moonshot.cn/v1/chat/completions",
+            "kimi-k3.1-pro",
+        );
+        assert_eq!(
+            body_k3.get("reasoning_effort").and_then(Value::as_str),
+            Some("high")
+        );
+        assert!(!body_k3.contains_key("thinking"));
     }
 
     #[test]
-    fn moonshot_thinking_disabled_omits_keep() {
+    fn moonshot_k2_thinking_disabled_omits_keep() {
         let p = params(false);
         let mut body = Map::new();
-        p.apply_thinking_params(&mut body, "https://api.moonshot.cn/v1/chat/completions");
+        p.apply_thinking_params(
+            &mut body,
+            "https://api.moonshot.cn/v1/chat/completions",
+            "kimi-k2.5",
+        );
         assert!(!body.contains_key("reasoning_effort"));
         assert_eq!(
             body.get("thinking")
@@ -538,10 +669,54 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_thinking_and_effort() {
+        let p = params_with(true, Some("max"));
+        let mut body = Map::new();
+        p.apply_thinking_params(
+            &mut body,
+            "https://api.deepseek.com/v1/chat/completions",
+            "deepseek-v4-pro",
+        );
+        assert_eq!(
+            body.get("thinking")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str),
+            Some("enabled")
+        );
+        assert_eq!(
+            body.get("reasoning_effort").and_then(Value::as_str),
+            Some("max")
+        );
+
+        let p_none = params_with(true, Some("none"));
+        let mut body_none = Map::new();
+        p_none.apply_thinking_params(
+            &mut body_none,
+            "https://api.deepseek.com/v1/chat/completions",
+            "deepseek-v4-pro",
+        );
+        assert_eq!(
+            body_none
+                .get("thinking")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str),
+            Some("disabled")
+        );
+        assert_eq!(
+            body_none.get("reasoning_effort").and_then(Value::as_str),
+            Some("none")
+        );
+    }
+
+    #[test]
     fn openrouter_thinking_streams_reasoning_tokens() {
         let p = params(true);
         let mut body = Map::new();
-        p.apply_thinking_params(&mut body, "https://openrouter.ai/api/v1/chat/completions");
+        p.apply_thinking_params(
+            &mut body,
+            "https://openrouter.ai/api/v1/chat/completions",
+            "anthropic/claude-sonnet-4",
+        );
         assert_eq!(
             body.get("reasoning")
                 .and_then(|v| v.get("effort"))
@@ -555,5 +730,20 @@ mod tests {
             Some(false)
         );
         assert!(body.get("reasoning_effort").is_none());
+
+        let p_off = params(false);
+        let mut body_off = Map::new();
+        p_off.apply_thinking_params(
+            &mut body_off,
+            "https://openrouter.ai/api/v1/chat/completions",
+            "anthropic/claude-sonnet-4",
+        );
+        assert_eq!(
+            body_off
+                .get("reasoning")
+                .and_then(|v| v.get("enabled"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
     }
 }

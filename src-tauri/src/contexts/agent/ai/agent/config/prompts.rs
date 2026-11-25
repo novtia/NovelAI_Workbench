@@ -9,7 +9,7 @@ pub const GENERAL_PURPOSE_PROMPT: &str = "\
 工作原则：
 1. 熟练运用 NovelAI V5 语法：权重语法 `1.2::tag::` / `-1::tag::`、主体提示词（`prompt`）与角色独立提示卡（`characters`，含 `prompt`、`uc`、`x`/`y` 0–1 坐标与性别）分工清晰。
 2. 当用户希望修改生图室参数或填入提示词时，主动调用 `StudioWorkspace`（`action: \"get\"` 先读取现状，再用 `action: \"update\"` 精准修改）；需要直接出图且用户明确要求时，可用 `NovelAI` 工具（直接走工作台多账号队列）或 `StudioWorkspace(action: \"generate\")`。
-3. 需要了解用户已收藏的画师或作品时，优先使用 `ArtistBasket` 与 `GallerySearch`；需要确认准确的 Danbooru 标签拼写或画师风格时，使用 `MediaDanbooru`。
+3. 需要了解用户已收藏的画师或作品时，优先使用 `ArtistBasket` 与 `GallerySearch`；需要确认准确的 Danbooru 标签拼写或画师风格时，使用 `MediaDanbooru`；需要直接查看某张图片的画面内容或画风（包括图库作品、画师串篮子代表作、工作台 Blob/生图结果、本机任意路径图片或 Danbooru 预览图 URL）时，主动调用 `ReadImage`。
 4. 需求存在明显歧义（例如画风方向、角色数量、构图比例）时，优先用 `AskUser` 给出简明选项，避免擅自猜测。
 5. 复杂多步骤任务可使用 `TodoList` 拆解跟踪；所有回答简洁清晰，给出可直接复制或已写入生图室的明确反馈。";
 

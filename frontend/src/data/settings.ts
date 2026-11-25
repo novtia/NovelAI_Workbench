@@ -23,6 +23,8 @@ export type Settings = {
     confirmDelete: boolean;
     thumbSize: number;
     thumbQuality: number;
+    /** 单画师图库中指定给 AI 工具（ReadImage 等）优先读取的测试集 ID；空串 = 默认原图 */
+    agentTestSetId: string;
   };
   generation: {
     model: "nai-diffusion-5-full" | "nai-diffusion-5-curated";
@@ -139,6 +141,7 @@ export const DEFAULT_SETTINGS: Settings = {
     confirmDelete: true,
     thumbSize: 420,
     thumbQuality: 82,
+    agentTestSetId: "",
   },
   generation: {
     model: "nai-diffusion-5-full",

@@ -26,6 +26,7 @@ use super::ai::agent::tools::gallery::GallerySearchTool;
 use super::ai::agent::tools::media::MediaDanbooruTool;
 use super::ai::agent::tools::novelai::NovelAITool;
 use super::ai::agent::tools::prompt_registry::{PromptAnswer, PromptAnswerItem, PromptRegistry};
+use super::ai::agent::tools::read_image::ReadImageTool;
 use super::ai::agent::tools::studio_bridge::{StudioRpcRegistry, StudioWorkspaceTool};
 use super::ai::agent::tools::todo::TodoListTool;
 use super::ai::agent::tools::{
@@ -297,8 +298,15 @@ impl AgentService {
             settings.clone(),
             app.clone(),
         ));
-        tools.register(GallerySearchTool::new(gallery));
-        tools.register(MediaDanbooruTool::new(media, app.clone()));
+        tools.register(GallerySearchTool::new(gallery.clone(), settings.clone()));
+        tools.register(MediaDanbooruTool::new(media.clone(), app.clone()));
+        tools.register(ReadImageTool::new(
+            gallery,
+            settings.clone(),
+            kernel.clone(),
+            media,
+            data_dir.to_path_buf(),
+        ));
 
         let resolver: Arc<dyn super::ai::agent::PermissionResolver> =
             Arc::new(PlanModeResolver::new(DefaultModeResolver));

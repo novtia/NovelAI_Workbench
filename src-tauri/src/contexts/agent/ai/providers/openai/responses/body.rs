@@ -202,6 +202,7 @@ pub(crate) fn append_responses_tool_results(
     input: &mut Vec<Value>,
     tool_results: &[crate::contexts::agent::ai::chat::ToolResultMessage],
 ) {
+    let mut attached_images: Vec<AttachmentBytes> = Vec::new();
     for tr in tool_results {
         let output = match &tr.content {
             Value::String(s) => s.clone(),
@@ -212,6 +213,16 @@ pub(crate) fn append_responses_tool_results(
             "call_id": tr.tool_call_id,
             "output": output,
         }));
+        if !tr.images.is_empty() {
+            attached_images.extend(tr.images.iter().cloned());
+        }
+    }
+    if !attached_images.is_empty() {
+        input.push(responses_message(
+            "user",
+            Some("[工具返回的图片内容如下，请结合工具 JSON 元信息查看]"),
+            &attached_images,
+        ));
     }
 }
 
@@ -270,12 +281,12 @@ pub(crate) fn apply_responses_params(body: &mut Map<String, Value>, request: &Ch
     if let Some(v) = params.model.max_tokens {
         body.insert("max_output_tokens".into(), json!(v));
     }
-    // Volcengine / BytePlus Ark Responses uses `reasoning.effort` (minimal/low/medium/
-    // high/max). Chat Completions fields `thinking` / `reasoning_effort`
-    // are rejected on this path.
+    // Volcengine / BytePlus Ark Responses uses `thinking.type` + `reasoning.effort`
+    // (rejects `reasoning.summary`). Standard OpenAI Responses uses
+    // `reasoning: { effort?, summary: "auto" }`.
     if crate::contexts::agent::ai::parameters::is_volcengine_endpoint(&request.provider.endpoint) {
         params.apply_volcengine_responses_reasoning(body);
     } else {
-        params.apply_thinking_params(body, &request.provider.endpoint);
+        params.apply_openai_responses_reasoning(body);
     }
 }
