@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronDown, PanelRightClose, Plus, Settings, Trash2 } from "lucide-react";
 import { useAgentStore } from "@/state/agentStore";
 import { useSession } from "@/state/session";
 import { AgentAskUserBar } from "./AgentAskUserBar";
 import { AgentComposer } from "./AgentComposer";
-import { MessageItem, StreamingMessage } from "./components/MessageItem";
+import { ActiveStreamMessage, MessageItem } from "./components/MessageItem";
 
 const QUICK_PROMPTS = [
   "先查看当前生图室表单和画师串篮子，帮我优化主体提示词并设计双角色提示卡填入生图室。",
@@ -22,9 +22,6 @@ export function AgentPanel() {
   const messages = useAgentStore((s) => s.messages);
   const parentReturnId = useAgentStore((s) => s.parentReturnId);
   const busy = useAgentStore((s) => (s.activeId ? Boolean(s.busyBySession[s.activeId]) : false));
-  const streamBlocks = useAgentStore((s) =>
-    s.activeId ? s.streamingBySession[s.activeId] ?? null : null,
-  );
   const pendingAsk = useAgentStore((s) =>
     s.activeId ? s.pendingAskBySession[s.activeId] ?? null : null,
   );
@@ -40,6 +37,25 @@ export function AgentPanel() {
   const [sessOpen, setSessOpen] = useState(false);
   const popRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickBottomRef = useRef(true);
+  const scrollRafRef = useRef<number | null>(null);
+
+  const scheduleStickBottom = useCallback(() => {
+    if (!stickBottomRef.current || scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollRef.current;
+      if (el && stickBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const app = document.getElementById("app");
@@ -57,15 +73,10 @@ export function AgentPanel() {
     return () => window.removeEventListener("mousedown", onDoc);
   }, [sessOpen]);
 
-  // 自动贴底滚动
+  // 切换会话或新消息落袋时贴底（使用 rAF 避免同步触发布局重排）
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-    if (nearBottom || busy) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [messages.length, streamBlocks, busy]);
+    scheduleStickBottom();
+  }, [messages.length, busy, activeId, scheduleStickBottom]);
 
   if (!open) return null;
 
@@ -167,7 +178,14 @@ export function AgentPanel() {
         </div>
       ) : null}
 
-      <div className="ag-body" ref={scrollRef}>
+      <div
+        className="ag-body"
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+        }}
+      >
         {messages.length === 0 && !busy ? (
           <div className="ag-empty">
             <div className="ag-empty-seal">靈</div>
@@ -208,7 +226,9 @@ export function AgentPanel() {
             {messages.map((m) => (
               <MessageItem key={m.id} msg={m} />
             ))}
-            {busy ? <StreamingMessage blocks={streamBlocks ?? []} /> : null}
+            {busy && activeId ? (
+              <ActiveStreamMessage sessionId={activeId} onTick={scheduleStickBottom} />
+            ) : null}
           </>
         )}
       </div>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, RefreshCw, Trash2, Upload } from "lucide-react";
 import {
   agentApi,
@@ -7,10 +7,12 @@ import {
   type CustomAgent,
   type ModelServiceModel,
   type PublicModelProvider,
+  type RemoteModelInfo,
 } from "@/api/agent";
 import { useAgentStore } from "@/state/agentStore";
 import { pushToast } from "@/state/toast";
 import { Card } from "./controls";
+import { RemoteModelsModal } from "./RemoteModelsModal";
 import {
   composeVertexEndpoint,
   endpointWithVertexServiceAccountProject,
@@ -58,7 +60,12 @@ export function AgentSettingsPanel() {
   const [models, setModels] = useState<ModelServiceModel[]>([]);
   const [newModelId, setNewModelId] = useState("");
   const [fetching, setFetching] = useState(false);
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>([]);
+  const [remoteError, setRemoteError] = useState("");
   const saFileRef = useRef<HTMLInputElement>(null);
+
+  const existingModelIds = useMemo(() => new Set(models.map((m) => m.id)), [models]);
 
   const [newAgentName, setNewAgentName] = useState("");
   const [newAgentDesc, setNewAgentDesc] = useState("");
@@ -255,6 +262,8 @@ export function AgentSettingsPanel() {
       pushToast("请先填写 Vertex 的 GCP 项目 ID 和区域", "error");
       return;
     }
+    setRemoteModalOpen(true);
+    setRemoteError("");
     setFetching(true);
     try {
       const remote = await agentApi.fetchModels({
@@ -263,26 +272,34 @@ export function AgentSettingsPanel() {
         endpoint: ep,
         apiKey: apiKey.trim() || null,
       });
-      const existing = new Set(models.map((m) => m.id));
-      const added: ModelServiceModel[] = remote
-        .filter((r) => !existing.has(r.id))
-        .slice(0, 60)
-        .map((r) => ({
-          id: r.id,
-          name: r.name || r.id,
-          group: name || sdk,
-          capabilities: r.capabilities || ["tools"],
-          contextWindow: r.context_window ?? null,
-          maxOutputTokens: r.max_output_tokens ?? null,
-          inputModalities: r.input_modalities ?? null,
-          outputModalities: r.output_modalities ?? null,
-        }));
-      setModels([...models, ...added]);
-      pushToast(`已拉取 ${added.length} 个模型（点击保存生效）`);
+      setRemoteModels(remote);
     } catch (e) {
-      pushToast(`拉取模型列表失败：${(e as Error).message}`, "error");
+      const msg = (e as Error).message || "拉取失败";
+      setRemoteModels([]);
+      setRemoteError(`拉取模型列表失败：${msg}`);
+      pushToast(`拉取模型列表失败：${msg}`, "error");
     } finally {
       setFetching(false);
+    }
+  };
+
+  const addSelectedRemoteModels = (picked: RemoteModelInfo[]) => {
+    const existing = new Set(models.map((m) => m.id));
+    const added: ModelServiceModel[] = picked
+      .filter((r) => !existing.has(r.id))
+      .map((r) => ({
+        id: r.id,
+        name: r.name || r.id,
+        group: name || sdk,
+        capabilities: r.capabilities && r.capabilities.length > 0 ? r.capabilities : ["tools"],
+        contextWindow: r.context_window ?? null,
+        maxOutputTokens: r.max_output_tokens ?? null,
+        inputModalities: r.input_modalities ?? null,
+        outputModalities: r.output_modalities ?? null,
+      }));
+    if (added.length > 0) {
+      setModels([...models, ...added]);
+      pushToast(`已添加 ${added.length} 个模型（点击保存供应商生效）`);
     }
   };
 
@@ -854,6 +871,17 @@ export function AgentSettingsPanel() {
           </div>
         ) : null}
       </Card>
+      <RemoteModelsModal
+        open={remoteModalOpen}
+        providerName={name || selectedProvider?.name || sdk}
+        existingIds={existingModelIds}
+        loading={fetching}
+        error={remoteError}
+        remoteModels={remoteModels}
+        onRefresh={() => void fetchRemoteModels()}
+        onClose={() => setRemoteModalOpen(false)}
+        onConfirm={addSelectedRemoteModels}
+      />
     </>
   );
 }

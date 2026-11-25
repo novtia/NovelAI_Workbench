@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   Bot,
   Brush,
@@ -16,6 +16,7 @@ import {
 import type { AssistantBlock } from "@/api/agent";
 import { useAgentStore } from "@/state/agentStore";
 import { useTabs } from "@/state/tabs";
+import { ImageLightbox } from "./ImageLightbox";
 
 type ToolBlock = Extract<AssistantBlock, { type: "tool_use" }>;
 
@@ -84,10 +85,11 @@ function summarize(block: ToolBlock): string {
   }
 }
 
-export function ToolCallCard({ block }: { block: ToolBlock }) {
+export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolBlock }) {
   const [open, setOpen] = useState(
     block.tool === "NovelAI" || block.tool === "TodoList" || block.status === "error",
   );
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const selectSession = useAgentStore((s) => s.selectSession);
   const activeId = useAgentStore((s) => s.activeId);
 
@@ -137,19 +139,19 @@ export function ToolCallCard({ block }: { block: ToolBlock }) {
           {novelAiImages.length > 0 ? (
             <div className="ag-tool-imgs">
               {novelAiImages.map((img, i) => (
-                <a
+                <button
                   key={i}
+                  type="button"
                   className="ag-tool-img"
-                  href={img.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  title="查看原图"
+                  title="点击查看大图"
+                  onClick={() => img.url && setPreviewUrl(img.url)}
                 >
                   <img src={img.url} alt="" loading="lazy" />
-                </a>
+                </button>
               ))}
             </div>
           ) : null}
+          {previewUrl ? <ImageLightbox src={previewUrl} onClose={() => setPreviewUrl(null)} /> : null}
 
           {todoItems.length > 0 ? (
             <div className="ag-todo-list">
@@ -200,4 +202,4 @@ export function ToolCallCard({ block }: { block: ToolBlock }) {
       ) : null}
     </div>
   );
-}
+});

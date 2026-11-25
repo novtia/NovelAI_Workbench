@@ -198,6 +198,15 @@ pub fn agent_edit_message(s: S<'_>, id: String, text: String) -> R {
 }
 
 #[tauri::command(async)]
+pub fn agent_withdraw_message(s: S<'_>, session_id: String, message_id: String) -> R {
+    let (text, attachments) = s
+        .agent
+        .withdraw_message(&session_id, &message_id)
+        .map_err(DomainError::from)?;
+    Ok(json!({ "text": text, "attachments": attachments }))
+}
+
+#[tauri::command(async)]
 pub fn agent_upload_attachment(
     s: S<'_>,
     session_id: String,
@@ -252,7 +261,7 @@ pub async fn agent_regenerate(s: S<'_>, session_id: String, user_message_id: Str
     }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn agent_cancel(s: S<'_>, session_id: String) -> R {
     s.agent.cancel(&session_id);
     Ok(json!({ "ok": true }))
@@ -265,7 +274,7 @@ pub struct AnswerAskUserItem {
     pub answer: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn agent_answer_ask_user(
     s: S<'_>,
     session_id: Option<String>,
@@ -284,7 +293,7 @@ pub fn agent_answer_ask_user(
     Ok(json!({ "ok": ok }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn agent_reply_studio_rpc(
     s: S<'_>,
     request_id: String,

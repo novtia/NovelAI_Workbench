@@ -1,7 +1,9 @@
+import { memo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { handleStudioRpc } from "@/state/agentBridge";
 import { pushToast } from "@/state/toast";
+import { ImageLightbox } from "./ImageLightbox";
 
 function CodeBlock({ className, children }: { className?: string; children?: React.ReactNode }) {
   const raw = String(children ?? "").replace(/\n$/, "");
@@ -45,17 +47,31 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
   );
 }
 
-export function ChatMarkdown({ text }: { text: string }) {
+export const ChatMarkdown = memo(function ChatMarkdown({ text }: { text: string }) {
+  const [preview, setPreview] = useState<{ src: string; alt?: string } | null>(null);
   return (
     <div className="ag-md">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
           code: ({ className, children }) => <CodeBlock className={className}>{children}</CodeBlock>,
+          img: ({ src, alt }) =>
+            src ? (
+              <img
+                src={src}
+                alt={alt || ""}
+                loading="lazy"
+                title="点击查看大图"
+                onClick={() => setPreview({ src, alt })}
+              />
+            ) : null,
         }}
       >
         {text}
       </ReactMarkdown>
+      {preview ? (
+        <ImageLightbox src={preview.src} alt={preview.alt} onClose={() => setPreview(null)} />
+      ) : null}
     </div>
   );
-}
+});

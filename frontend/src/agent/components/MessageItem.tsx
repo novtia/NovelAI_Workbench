@@ -1,10 +1,46 @@
-import { useState } from "react";
-import { Brain, ChevronDown, ChevronRight, Copy, RotateCcw, Trash2 } from "lucide-react";
-import type { AgentMessage, AssistantBlock } from "@/api/agent";
+import { memo, useEffect, useRef, useState } from "react";
+import { Brain, ChevronDown, ChevronRight, Copy, Pencil, RotateCcw, Trash2, Undo2 } from "lucide-react";
+import type { AgentMessage } from "@/api/agent";
 import { useAgentStore } from "@/state/agentStore";
 import { pushToast } from "@/state/toast";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { ImageLightbox } from "./ImageLightbox";
 import { ToolCallCard } from "./ToolCallCard";
+
+function useThrottledText(value: string, intervalMs = 90): string {
+  const [shown, setShown] = useState(value);
+  const lastRef = useRef(0);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const now = Date.now();
+    const wait = intervalMs - (now - lastRef.current);
+    if (wait <= 0) {
+      lastRef.current = now;
+      setShown(value);
+      return;
+    }
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      lastRef.current = Date.now();
+      timerRef.current = null;
+      setShown(value);
+    }, wait);
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [value, intervalMs]);
+
+  return shown;
+}
+
+const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { text: string }) {
+  const throttled = useThrottledText(text, 90);
+  return <ChatMarkdown text={throttled} />;
+});
 
 function ThinkingCard({ content, durationMs, streaming }: { content: string; durationMs?: number; streaming?: boolean }) {
   const [open, setOpen] = useState(Boolean(streaming));
@@ -22,41 +58,78 @@ function ThinkingCard({ content, durationMs, streaming }: { content: string; dur
   );
 }
 
-export function StreamingMessage({ blocks }: { blocks: AssistantBlock[] }) {
+/** 独立订阅当前会话的流式块，避免 token 流触发整个 AgentPanel 和历史消息列表重渲染。 */
+export const ActiveStreamMessage = memo(function ActiveStreamMessage({
+  sessionId,
+  onTick,
+}: {
+  sessionId: string;
+  onTick?: () => void;
+}) {
+  const blocks = useAgentStore((s) => s.streamingBySession[sessionId] ?? null);
+
+  useEffect(() => {
+    if (onTick && blocks) onTick();
+  }, [blocks, onTick]);
+
+  const list = blocks ?? [];
+  const lastIdx = list.length - 1;
+
   return (
     <div className="ag-msg assistant">
       <div className="ag-msg-head">
         <span className="ag-msg-role">灵枢</span>
         <span>生成中…</span>
       </div>
-      {blocks.length === 0 ? (
+      {list.length === 0 ? (
         <div className="ag-md" style={{ color: "var(--ink-4)" }}>
           正在连接模型…
         </div>
       ) : (
-        blocks.map((b, i) => {
+        list.map((b, i) => {
           if (b.type === "thinking") {
             return <ThinkingCard key={`th-${i}`} content={b.content} durationMs={b.duration_ms} streaming />;
           }
           if (b.type === "text") {
-            return <ChatMarkdown key={`tx-${i}`} text={b.content} />;
+            return i === lastIdx ? (
+              <StreamingMarkdown key={`tx-${i}`} text={b.content} />
+            ) : (
+              <ChatMarkdown key={`tx-${i}`} text={b.content} />
+            );
           }
           return <ToolCallCard key={b.id || `tl-${i}`} block={b} />;
         })
       )}
     </div>
   );
-}
+});
 
-export function MessageItem({ msg }: { msg: AgentMessage }) {
+export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessage }) {
   const regenerate = useAgentStore((s) => s.regenerate);
   const deleteMessage = useAgentStore((s) => s.deleteMessage);
+  const editMessage = useAgentStore((s) => s.editMessage);
+  const withdrawMessage = useAgentStore((s) => s.withdrawMessage);
   const busy = useAgentStore((s) => (s.activeId ? Boolean(s.busyBySession[s.activeId]) : false));
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
 
   const copyText = () => {
     const t = msg.text || "";
     if (!t) return;
     void navigator.clipboard.writeText(t).then(() => pushToast("已复制消息"));
+  };
+
+  const startEdit = () => {
+    setEditDraft(msg.text || "");
+    setEditing(true);
+  };
+
+  const commitEdit = async (resend: boolean) => {
+    const next = editDraft.trim();
+    if (!next) return;
+    setEditing(false);
+    await editMessage(msg.id, next, resend);
   };
 
   if (msg.role === "user") {
@@ -67,6 +140,21 @@ export function MessageItem({ msg }: { msg: AgentMessage }) {
           <div className="ag-msg-actions">
             <button type="button" title="复制" onClick={copyText}>
               <Copy />
+            </button>
+            <button
+              type="button"
+              title="撤回并放回输入框修改（会移除此条及后续回复）"
+              onClick={() => void withdrawMessage(msg.id)}
+            >
+              <Undo2 />
+            </button>
+            <button
+              type="button"
+              title="直接修改消息"
+              disabled={busy}
+              onClick={startEdit}
+            >
+              <Pencil />
             </button>
             <button
               type="button"
@@ -84,13 +172,62 @@ export function MessageItem({ msg }: { msg: AgentMessage }) {
         {msg.attachments.length > 0 ? (
           <div className="ag-att-row">
             {msg.attachments.map((att) => (
-              <div key={att.id} className="ag-att-thumb">
+              <button
+                key={att.id}
+                type="button"
+                className="ag-att-thumb"
+                title="点击查看大图"
+                onClick={() => setPreviewUrl(att.url)}
+              >
                 <img src={att.url} alt="" loading="lazy" />
-              </div>
+              </button>
             ))}
           </div>
         ) : null}
-        {msg.text ? <div className="ag-msg-card">{msg.text}</div> : null}
+        {previewUrl ? <ImageLightbox src={previewUrl} onClose={() => setPreviewUrl(null)} /> : null}
+        {editing ? (
+          <div className="ag-edit-box">
+            <textarea
+              className="ag-edit-textarea"
+              rows={3}
+              autoFocus
+              value={editDraft}
+              onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  void commitEdit(true);
+                }
+              }}
+            />
+            <div className="ag-edit-ops">
+              <button type="button" className="mini" onClick={() => setEditing(false)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="mini"
+                disabled={!editDraft.trim()}
+                onClick={() => void commitEdit(false)}
+              >
+                仅保存
+              </button>
+              <button
+                type="button"
+                className="mini ag-edit-primary"
+                disabled={!editDraft.trim() || busy}
+                onClick={() => void commitEdit(true)}
+              >
+                保存并重发
+              </button>
+            </div>
+          </div>
+        ) : msg.text ? (
+          <div className="ag-msg-card">{msg.text}</div>
+        ) : null}
       </div>
     );
   }
@@ -153,4 +290,4 @@ export function MessageItem({ msg }: { msg: AgentMessage }) {
       )}
     </div>
   );
-}
+});

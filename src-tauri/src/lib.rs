@@ -217,6 +217,7 @@ pub fn run() {
             agent_commands::agent_update_session_model,
             agent_commands::agent_delete_message,
             agent_commands::agent_edit_message,
+            agent_commands::agent_withdraw_message,
             agent_commands::agent_upload_attachment,
             agent_commands::agent_attach_blob,
             agent_commands::agent_send_message,

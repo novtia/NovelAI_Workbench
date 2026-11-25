@@ -459,17 +459,19 @@ impl AgentStore {
 
     pub fn delete_messages_after(&self, session_id: &str, message_id: &str) -> AppResult<()> {
         let conn = self.lock_conn();
-        let created_at: Option<i64> = conn
+        let row: Option<(i64, i64)> = conn
             .query_row(
-                "SELECT created_at FROM agent_messages WHERE id = ?1 AND session_id = ?2",
+                "SELECT created_at, rowid FROM agent_messages WHERE id = ?1 AND session_id = ?2",
                 params![message_id, session_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(ts) = created_at {
+        if let Some((ts, rowid)) = row {
             conn.execute(
-                "DELETE FROM agent_messages WHERE session_id = ?1 AND created_at > ?2",
-                params![session_id, ts],
+                "DELETE FROM agent_messages
+                 WHERE session_id = ?1
+                   AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))",
+                params![session_id, ts, rowid],
             )?;
         }
         Ok(())
@@ -482,6 +484,47 @@ impl AgentStore {
             params![text, id],
         )?;
         Ok(())
+    }
+
+    /// 撤回指定消息及其之后的所有消息，同时解绑该消息的图片附件（保留文件以便重新放回输入框编辑）。
+    pub fn withdraw_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> AppResult<(String, Vec<AgentAttachment>)> {
+        let conn = self.lock_conn();
+        let row: Option<(Option<String>, i64, i64)> = conn
+            .query_row(
+                "SELECT text, created_at, rowid FROM agent_messages WHERE id = ?1 AND session_id = ?2",
+                params![message_id, session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (text, created_at, rowid) = row
+            .ok_or_else(|| AppError::NotFound(format!("message not found: {message_id}")))?;
+
+        let mut attachments = Self::list_attachments_for_message_conn(&conn, message_id)?;
+        if !attachments.is_empty() {
+            conn.execute(
+                "UPDATE agent_attachments SET message_id = NULL WHERE message_id = ?1",
+                params![message_id],
+            )?;
+            for att in &mut attachments {
+                att.message_id = None;
+            }
+        }
+
+        conn.execute(
+            "DELETE FROM agent_messages
+             WHERE session_id = ?1
+               AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))",
+            params![session_id, created_at, rowid],
+        )?;
+        conn.execute(
+            "UPDATE agent_sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now_ms(), session_id],
+        )?;
+        Ok((text.unwrap_or_default(), attachments))
     }
 
     fn list_attachments_for_message_conn(

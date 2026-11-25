@@ -182,17 +182,18 @@ impl SubagentSessionHost for WorkbenchSubagentHost {
         if let Ok(mut g) = self.child_blocks.lock() {
             g.insert(child_session_id.to_string(), blocks.clone());
         }
-        let on_text_delta = make_stream_text_cb(
+        let emitter = Arc::new(StreamDeltaEmitter::new(
             self.app.clone(),
             child_session_id.to_string(),
             request_message_id.to_string(),
-            blocks.clone(),
-        );
+        ));
+        let on_text_delta = make_stream_text_cb(emitter.clone(), blocks.clone());
         let on_tool_event = make_tool_event_cb(
             self.app.clone(),
             child_session_id.to_string(),
             request_message_id.to_string(),
             blocks,
+            Some(emitter),
         );
         ChildStreamHooks {
             on_text_delta,
@@ -620,6 +621,15 @@ impl AgentService {
         self.store.update_message_text(id, text)
     }
 
+    pub fn withdraw_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> AppResult<(String, Vec<AgentAttachment>)> {
+        self.cancel(session_id);
+        self.store.withdraw_message(session_id, message_id)
+    }
+
     pub fn upload_attachment(
         &self,
         session_id: &str,
@@ -844,17 +854,18 @@ impl AgentService {
         worker_pool.share_todo_list_from(&self.tools);
 
         let blocks: StreamBlocks = Arc::new(Mutex::new(Vec::new()));
-        let on_text_delta = make_stream_text_cb(
+        let emitter = Arc::new(StreamDeltaEmitter::new(
             self.app.clone(),
             session_id.to_string(),
             user_message_id.to_string(),
-            blocks.clone(),
-        );
+        ));
+        let on_text_delta = make_stream_text_cb(emitter.clone(), blocks.clone());
         let on_tool_event = make_tool_event_cb(
             self.app.clone(),
             session_id.to_string(),
             user_message_id.to_string(),
             blocks.clone(),
+            Some(emitter.clone()),
         );
 
         self.emit(
@@ -908,6 +919,7 @@ impl AgentService {
         }
 
         let join_res = handle.await;
+        emitter.flush();
         if let Ok(mut g) = self.aborts.lock() {
             g.remove(session_id);
         }
@@ -1141,10 +1153,93 @@ fn append_thinking_delta(blocks: &mut Vec<Value>, delta: &str) {
     );
 }
 
-fn make_stream_text_cb(
+#[derive(Default)]
+struct PendingStreamDelta {
+    text: String,
+    thinking: String,
+    scheduled: bool,
+}
+
+/// 将高频逐 token 的流式增量按 ~55ms 合并后再通过 Tauri IPC 推送给 WebView，
+/// 避免高频 `app.emit` 抢占前端主线程；在工具调用或流结束前可调用 `flush()` 立即落袋保证顺序。
+struct StreamDeltaEmitter {
     app: Arc<RwLock<Option<AppHandle>>>,
     session_id: String,
     message_id: String,
+    pending: Mutex<PendingStreamDelta>,
+}
+
+impl StreamDeltaEmitter {
+    fn new(app: Arc<RwLock<Option<AppHandle>>>, session_id: String, message_id: String) -> Self {
+        Self {
+            app,
+            session_id,
+            message_id,
+            pending: Mutex::new(PendingStreamDelta::default()),
+        }
+    }
+
+    fn push(self: &Arc<Self>, text: Option<&str>, thinking: Option<&str>) {
+        let should_spawn = {
+            let Ok(mut g) = self.pending.lock() else {
+                return;
+            };
+            if let Some(t) = text {
+                g.text.push_str(t);
+            }
+            if let Some(th) = thinking {
+                g.thinking.push_str(th);
+            }
+            if g.text.is_empty() && g.thinking.is_empty() {
+                return;
+            }
+            if !g.scheduled {
+                g.scheduled = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(55)).await;
+                me.flush();
+            });
+        }
+    }
+
+    fn flush(&self) {
+        let (text, thinking) = {
+            let Ok(mut g) = self.pending.lock() else {
+                return;
+            };
+            g.scheduled = false;
+            if g.text.is_empty() && g.thinking.is_empty() {
+                return;
+            }
+            let t = (!g.text.is_empty()).then(|| std::mem::take(&mut g.text));
+            let th = (!g.thinking.is_empty()).then(|| std::mem::take(&mut g.thinking));
+            (t, th)
+        };
+        if let Ok(g) = self.app.read() {
+            if let Some(handle) = g.as_ref() {
+                let _ = handle.emit(
+                    "agent://stream",
+                    json!({
+                        "sessionId": self.session_id,
+                        "messageId": self.message_id,
+                        "textDelta": text,
+                        "thinkingDelta": thinking,
+                    }),
+                );
+            }
+        }
+    }
+}
+
+fn make_stream_text_cb(
+    emitter: Arc<StreamDeltaEmitter>,
     blocks: StreamBlocks,
 ) -> TextDeltaCallback {
     let splitter = Arc::new(Mutex::new(StreamContentSplitter::default()));
@@ -1163,19 +1258,7 @@ fn make_stream_text_cb(
                 append_text_delta(&mut g, tx);
             }
         }
-        if let Ok(g) = app.read() {
-            if let Some(handle) = g.as_ref() {
-                let _ = handle.emit(
-                    "agent://stream",
-                    json!({
-                        "sessionId": session_id,
-                        "messageId": message_id,
-                        "textDelta": cleaned,
-                        "thinkingDelta": delta.thinking,
-                    }),
-                );
-            }
-        }
+        emitter.push(cleaned.as_deref(), delta.thinking.as_deref());
     })
 }
 
@@ -1184,8 +1267,13 @@ fn make_tool_event_cb(
     session_id: String,
     message_id: String,
     blocks: StreamBlocks,
+    emitter: Option<Arc<StreamDeltaEmitter>>,
 ) -> ToolEventCallback {
-    Arc::new(move |evt| match evt {
+    Arc::new(move |evt| {
+        if let Some(em) = emitter.as_ref() {
+            em.flush();
+        }
+        match evt {
         MessageEvent::ToolUse {
             id,
             tool,
@@ -1282,6 +1370,7 @@ fn make_tool_event_cb(
             }
         }
         _ => {}
+        }
     })
 }
 

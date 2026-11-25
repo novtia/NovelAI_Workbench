@@ -255,6 +255,11 @@ export const agentApi = {
     }).then((r) => r.session),
   deleteMessage: (id: string) => call<{ ok: boolean }>("agent_delete_message", { id }),
   editMessage: (id: string, text: string) => call<{ ok: boolean }>("agent_edit_message", { id, text }),
+  withdrawMessage: (sessionId: string, messageId: string) =>
+    call<{ text: string; attachments: AgentAttachment[] }>("agent_withdraw_message", {
+      sessionId,
+      messageId,
+    }),
   uploadAttachment: (sessionId: string, mime: string, bytes: Uint8Array) =>
     call<{ attachment: AgentAttachment }>("agent_upload_attachment", {
       sessionId,

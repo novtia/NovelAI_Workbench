@@ -211,6 +211,8 @@ type AgentState = {
   regenerate: (userMessageId: string) => Promise<void>;
   cancel: () => Promise<void>;
   deleteMessage: (id: string) => Promise<void>;
+  editMessage: (id: string, text: string, resend?: boolean) => Promise<void>;
+  withdrawMessage: (id: string) => Promise<void>;
   answerAskUser: (answer: string, items?: Array<{ prompt: string; answer: string }>) => Promise<void>;
 
   onStreamEvent: (payload: {
@@ -236,6 +238,32 @@ type AgentState = {
 };
 
 const initialLayout = loadLayout();
+
+// 前端二次合帧缓冲：即便高频流式事件涌入，也最多每帧合并提交一次 Zustand 更新，避免阻塞 UI 主线程。
+type BufferedDelta = { text: string; thinking: string };
+const pendingDeltas = new Map<string, BufferedDelta>();
+let deltaFlushHandle: number | null = null;
+
+function flushPendingDeltas(set: (fn: (s: AgentState) => Partial<AgentState>) => void) {
+  if (deltaFlushHandle !== null) {
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(deltaFlushHandle);
+    else clearTimeout(deltaFlushHandle);
+    deltaFlushHandle = null;
+  }
+  if (pendingDeltas.size === 0) return;
+  const batch = Array.from(pendingDeltas.entries());
+  pendingDeltas.clear();
+  set((s) => {
+    let nextMap: Record<string, AssistantBlock[]> | null = null;
+    for (const [sid, d] of batch) {
+      if (!d.text && !d.thinking) continue;
+      if (!nextMap) nextMap = { ...s.streamingBySession };
+      const cur = nextMap[sid] ?? [];
+      nextMap[sid] = applyStreamDelta(cur, d.text || null, d.thinking || null);
+    }
+    return nextMap ? { streamingBySession: nextMap } : {};
+  });
+}
 
 export const useAgentStore = create<AgentState>((set, get) => ({
   panelOpen: initialLayout.open,
@@ -486,6 +514,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         pushToast(`智能体回复失败：${msg}`, "error");
       }
     } finally {
+      pendingDeltas.delete(sid!);
       set((s) => {
         const nextBusy = { ...s.busyBySession };
         delete nextBusy[sid!];
@@ -509,17 +538,24 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   regenerate: async (userMessageId) => {
     const sid = get().activeId;
     if (!sid || get().busyBySession[sid]) return;
-    set((s) => ({
-      busyBySession: { ...s.busyBySession, [sid]: true },
-      streamingBySession: { ...s.streamingBySession, [sid]: [] },
-      pendingAskBySession: { ...s.pendingAskBySession, [sid]: null },
-    }));
+    pendingDeltas.delete(sid);
+    set((s) => {
+      const idx = s.messages.findIndex((m) => m.id === userMessageId);
+      const nextMessages = idx >= 0 ? s.messages.slice(0, idx + 1) : s.messages;
+      return {
+        messages: nextMessages,
+        busyBySession: { ...s.busyBySession, [sid]: true },
+        streamingBySession: { ...s.streamingBySession, [sid]: [] },
+        pendingAskBySession: { ...s.pendingAskBySession, [sid]: null },
+      };
+    });
     try {
       await agentApi.regenerate(sid, userMessageId);
     } catch (e) {
       const msg = (e as Error).message || "重试失败";
       if (!msg.includes("cancelled")) pushToast(`重新生成失败：${msg}`, "error");
     } finally {
+      pendingDeltas.delete(sid!);
       set((s) => {
         const nextBusy = { ...s.busyBySession };
         delete nextBusy[sid];
@@ -550,6 +586,61 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
   },
 
+  editMessage: async (id, text, resend = false) => {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      pushToast("消息内容不能为空", "error");
+      return;
+    }
+    try {
+      await agentApi.editMessage(id, trimmed);
+      set((s) => ({
+        messages: s.messages.map((m) => (m.id === id ? { ...m, text: trimmed } : m)),
+      }));
+      if (resend) {
+        await get().regenerate(id);
+      } else {
+        pushToast("已修改消息");
+      }
+    } catch (e) {
+      pushToast(`修改消息失败：${(e as Error).message}`, "error");
+    }
+  },
+
+  withdrawMessage: async (id) => {
+    const sid = get().activeId;
+    if (!sid) return;
+    try {
+      pendingDeltas.delete(sid);
+      const { text, attachments } = await agentApi.withdrawMessage(sid, id);
+      set((s) => {
+        const idx = s.messages.findIndex((m) => m.id === id);
+        const nextMessages = idx >= 0 ? s.messages.slice(0, idx) : s.messages;
+        const nextBusy = { ...s.busyBySession };
+        delete nextBusy[sid];
+        const nextStream = { ...s.streamingBySession };
+        delete nextStream[sid];
+        const nextAsk = { ...s.pendingAskBySession };
+        delete nextAsk[sid];
+        return {
+          messages: nextMessages,
+          draftText: text,
+          draftAttachments: attachments,
+          busyBySession: nextBusy,
+          streamingBySession: nextStream,
+          pendingAskBySession: nextAsk,
+        };
+      });
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("wb:agent-focus-composer"));
+      }
+      await get().refreshSessions();
+      pushToast("已撤回到输入框，可修改后重新发送");
+    } catch (e) {
+      pushToast(`撤回消息失败：${(e as Error).message}`, "error");
+    }
+  },
+
   answerAskUser: async (answer, items = []) => {
     const sid = get().activeId;
     if (!sid) return;
@@ -571,18 +662,28 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   },
 
   onStreamEvent: ({ sessionId, textDelta, thinkingDelta }) => {
-    set((s) => {
-      const cur = s.streamingBySession[sessionId] ?? [];
-      return {
-        streamingBySession: {
-          ...s.streamingBySession,
-          [sessionId]: applyStreamDelta(cur, textDelta, thinkingDelta),
-        },
-      };
-    });
+    if (!textDelta && !thinkingDelta) return;
+    const prev = pendingDeltas.get(sessionId);
+    if (prev) {
+      if (textDelta) prev.text += textDelta;
+      if (thinkingDelta) prev.thinking += thinkingDelta;
+    } else {
+      pendingDeltas.set(sessionId, {
+        text: textDelta || "",
+        thinking: thinkingDelta || "",
+      });
+    }
+    if (deltaFlushHandle === null) {
+      if (typeof requestAnimationFrame === "function") {
+        deltaFlushHandle = requestAnimationFrame(() => flushPendingDeltas(set));
+      } else {
+        deltaFlushHandle = setTimeout(() => flushPendingDeltas(set), 16) as unknown as number;
+      }
+    }
   },
 
   onToolEvent: (payload) => {
+    flushPendingDeltas(set);
     const { sessionId, kind, id, tool, input } = payload;
     set((s) => {
       const cur = s.streamingBySession[sessionId] ?? [];

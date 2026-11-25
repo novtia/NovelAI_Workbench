@@ -1,4 +1,4 @@
-import { useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { Brain, ImagePlus, Send, Square } from "lucide-react";
 import { readStudioShotDrag } from "@/data";
 import { useAgentStore } from "@/state/agentStore";
@@ -27,6 +27,21 @@ export function AgentComposer() {
 
   const [dragOver, setDragOver] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const onFocusReq = () => {
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+      });
+    };
+    window.addEventListener("wb:agent-focus-composer", onFocusReq);
+    return () => window.removeEventListener("wb:agent-focus-composer", onFocusReq);
+  }, []);
 
   const configuredProviders = providers.filter((p) => p.enabled && p.hasApiKey && p.models.length > 0);
   const currentProviderId =
@@ -180,6 +195,7 @@ export function AgentComposer() {
 
       <div className="ag-input-box">
         <textarea
+          ref={textareaRef}
           className="ag-textarea"
           placeholder={
             activeId && busy
