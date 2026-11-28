@@ -54,7 +54,7 @@ export {
   charCaptions,
   copyText,
 } from "./artwork";
-export { filesFromClipboard, filesFromDataTransfer, fileFromShotRef, hasDropPayload, hasFilePayload, mapPool, readStudioShotDrag, writeStudioShotDrag, encodeStudioShotDrag, decodeStudioShotDrag, STUDIO_SHOT_DRAG } from "./files";
+export { filesFromClipboard, filesFromDataTransfer, fileFromShotRef, hasDropPayload, hasFilePayload, hasStudioShotPayload, mapPool, readStudioShotDrag, writeStudioShotDrag, encodeStudioShotDrag, decodeStudioShotDrag, STUDIO_SHOT_DRAG } from "./files";
 export type { StudioShotDrag } from "./files";
 export { importImageFiles } from "./importImages";
 export type { ImportResult } from "./importImages";

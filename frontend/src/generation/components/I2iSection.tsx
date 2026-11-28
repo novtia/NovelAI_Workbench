@@ -1,4 +1,5 @@
 import { useRef, type DragEvent } from "react";
+import { fileFromShotRef, readStudioShotDrag } from "@/data";
 import { useStudioActions, useStudioStore, useUiStore } from "@/state";
 import { IconImage, IconPencil, IconX } from "./icons";
 
@@ -38,14 +39,22 @@ export function I2iSection() {
   const { setI2iFromFile, setI2iFromShot, clearI2i, openEditor } = useStudioActions();
   const fileRef = useRef<HTMLInputElement>(null);
 
-  function onDrop(e: DragEvent) {
+  async function onDrop(e: DragEvent) {
+    const shot = readStudioShotDrag(e.dataTransfer);
     const file = [...(e.dataTransfer?.files || [])][0];
-    if (!file) return;
+    if (!shot && !file) return;
     // 全局拖入会弹元数据窗；落在这块区域上则直接当底图。
     e.preventDefault();
     e.stopPropagation();
     useUiStore.getState().hideOverlay();
-    void setI2iFromFile(file);
+    if (file) {
+      void setI2iFromFile(file);
+      return;
+    }
+    if (shot) {
+      const f = await fileFromShotRef(shot);
+      if (f) void setI2iFromFile(f);
+    }
   }
 
   const input = (

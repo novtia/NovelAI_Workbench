@@ -1,5 +1,5 @@
 import { memo, type MouseEvent } from "react";
-import { asMeta } from "@/data";
+import { asMeta, writeStudioShotDrag } from "@/data";
 import type { Artwork } from "@/data/types";
 import { useBasketActions, useBasketHas, useCommands, useSession } from "@/state";
 import { IconCopy, IconDownload, IconReset, IconSparkles } from "@/generation/components/icons";
@@ -41,6 +41,15 @@ export const ArtworkCard = memo(function ArtworkCard({
       data-id={item.id}
       role="button"
       tabIndex={0}
+      draggable={Boolean(item.imageUrl || item.thumbUrl)}
+      onDragStart={(e) => {
+        if (!e.dataTransfer) return;
+        writeStudioShotDrag(e.dataTransfer, {
+          id: item.id,
+          url: item.imageUrl || item.thumbUrl,
+          name: item.name,
+        });
+      }}
       onClick={(e) => (onPick ? onPick(item, e) : openItemById(item.id))}
       onContextMenu={onContext}
       onKeyDown={(e) => {

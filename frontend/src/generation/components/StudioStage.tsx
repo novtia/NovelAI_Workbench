@@ -1,4 +1,4 @@
-import { clipPrompt, inferGender } from "@/data";
+import { clipPrompt, inferGender, writeStudioShotDrag } from "@/data";
 import { openStudioPop, pushToast, useStudioActions, useStudioEstimate, useStudioStore } from "@/state";
 import { StudioCanvas } from "./StudioCanvas";
 import {
@@ -123,7 +123,22 @@ export function StudioStage() {
           style={{ ["--ar" as string]: `${Math.max(1, w)} / ${Math.max(1, h)}` }}
         >
           <div className="frame-img" id="frame-img">
-            {previewUrl ? <img src={previewUrl} alt="生成预览" /> : null}
+            {previewUrl ? (
+              <img
+                src={previewUrl}
+                alt="生成预览"
+                draggable={Boolean(current && !directing)}
+                onDragStart={(e) => {
+                  if (!current || directing || !e.dataTransfer) return;
+                  writeStudioShotDrag(e.dataTransfer, {
+                    id: current.id,
+                    blobHash: current.blobHash,
+                    url: current.url || previewUrl,
+                    name: current.name,
+                  });
+                }}
+              />
+            ) : null}
             {showDots ? (
               <div className="load-dots" aria-label="生成中">
                 <i />

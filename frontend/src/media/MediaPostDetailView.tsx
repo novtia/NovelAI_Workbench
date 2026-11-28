@@ -25,6 +25,7 @@ import {
   queryKeys,
   resolvePostArtists,
   SINGLE_ARTIST_ALBUM_ID,
+  writeStudioShotDrag,
   type MediaPost,
   type MediaPostPage,
 } from "@/data";
@@ -508,12 +509,27 @@ export function MediaPostDetailView({
               full.siteId,
               p.previewUrl || p.fileUrl || full.previewUrl,
             );
+            const fullSrc = mediaProxyImageUrl(
+              full.siteId,
+              p.fileUrl || p.previewUrl || full.fileUrl || full.previewUrl,
+            );
             return (
               <button
                 key={p.index}
                 type="button"
                 className={`thumb${idx === pageIdx ? " on" : ""}`}
                 title={`第 ${idx + 1} 张`}
+                draggable={Boolean(fullSrc || thumb)}
+                onDragStart={(e) => {
+                  if (!e.dataTransfer) return;
+                  const src = fullSrc || thumb;
+                  if (!src) return;
+                  writeStudioShotDrag(e.dataTransfer, {
+                    id: `media:${full.siteId}:${full.id}:${p.index}`,
+                    url: src,
+                    name: `${full.id}_p${idx + 1}.png`,
+                  });
+                }}
                 onClick={() => setPageIdx(idx)}
               >
                 <span className="thumb-frame">

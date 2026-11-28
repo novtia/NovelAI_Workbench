@@ -23,6 +23,7 @@ import {
   resolvePostArtists,
   SINGLE_ARTIST_ALBUM_ID,
   tagKey,
+  writeStudioShotDrag,
   type MediaPost,
 } from "@/data";
 import {
@@ -116,12 +117,28 @@ function MediaPostCard({
     }
   }
 
+  const dragImgUrl = mediaProxyImageUrl(
+    post.siteId,
+    merged.sampleUrl || merged.fileUrl || merged.previewUrl,
+  );
+
   return (
     <div
       className="m-card"
       style={{ "--r": ratio.toFixed(3) } as React.CSSProperties}
       role="button"
       tabIndex={0}
+      draggable={Boolean(dragImgUrl || thumbSrc)}
+      onDragStart={(e) => {
+        if (!e.dataTransfer) return;
+        const src = dragImgUrl || thumbSrc;
+        if (!src) return;
+        writeStudioShotDrag(e.dataTransfer, {
+          id: `media:${merged.siteId}:${merged.id}`,
+          url: src,
+          name: `${merged.id}.png`,
+        });
+      }}
       onClick={() => onOpenDetail(merged)}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {

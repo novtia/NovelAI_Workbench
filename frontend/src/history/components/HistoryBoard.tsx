@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { SlidersHorizontal, X } from "lucide-react";
+import { writeStudioShotDrag } from "@/data";
 import { groupByDay, historyShots, type HistoryShot } from "@/data/history";
 import {
   countActiveHistoryFilters,
@@ -60,6 +61,16 @@ function HistoryCard({ shot, on, onPick, onContext }: CardProps) {
       style={{ "--r": r } as React.CSSProperties}
       data-shot-key={shot.key}
       aria-pressed={on}
+      draggable={Boolean(shot.blobHash || shot.url || shot.thumbUrl)}
+      onDragStart={(e) => {
+        if (!e.dataTransfer) return;
+        writeStudioShotDrag(e.dataTransfer, {
+          id: shot.itemId || shot.key,
+          blobHash: shot.blobHash,
+          url: shot.url || shot.thumbUrl,
+          name: typeof shot.meta?.name === "string" && shot.meta.name ? shot.meta.name : "nai.png",
+        });
+      }}
       onClick={(e) => {
         if (e.button !== 0) return;
         onPick(shot, e);

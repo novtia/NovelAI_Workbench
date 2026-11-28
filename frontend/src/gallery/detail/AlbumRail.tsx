@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { writeStudioShotDrag } from "@/data";
 import type { Artwork } from "@/data/types";
 
 function isLandscape(width?: number | null, height?: number | null) {
@@ -36,6 +37,15 @@ export function AlbumRail({
             type="button"
             className={`thumb${it.id === currentId ? " on" : ""}`}
             title={it.name || "图片"}
+            draggable={Boolean(it.imageUrl || it.thumbUrl)}
+            onDragStart={(e) => {
+              if (!e.dataTransfer) return;
+              writeStudioShotDrag(e.dataTransfer, {
+                id: it.id,
+                url: it.imageUrl || it.thumbUrl,
+                name: it.name,
+              });
+            }}
             onClick={() => onSelect(it.id)}
           >
             <span className={`thumb-frame${isLandscape(it.width, it.height) ? " land" : ""}`}>

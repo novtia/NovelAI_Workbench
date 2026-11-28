@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { Brain, ImagePlus, Send, Square } from "lucide-react";
-import { readStudioShotDrag } from "@/data";
+import { fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
 import { useAgentStore } from "@/state/agentStore";
+import { useUiStore } from "@/state/uiStore";
 import { getThinkingControlSpec, resolveEffortForSpec } from "./thinkingCapabilities";
 
 const AGENT_MODES = [
@@ -121,27 +122,61 @@ export function AgentComposer() {
     }
   };
 
-  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+  const canAcceptDrop = (dt: DataTransfer | null) => {
+    if (!dt) return false;
+    return hasStudioShotPayload(dt) || [...dt.types].includes("Files");
+  };
+
+  const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!canAcceptDrop(e.dataTransfer)) return;
     e.preventDefault();
+    e.stopPropagation();
+    useUiStore.getState().hideOverlay();
+    setDragOver(true);
+  };
+
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!canAcceptDrop(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    if (!dragOver) setDragOver(true);
+  };
+
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragOver(false);
+    }
+  };
+
+  const onDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
     setDragOver(false);
+    useUiStore.getState().hideOverlay();
     const shot = readStudioShotDrag(e.dataTransfer);
-    if (shot?.blobHash) {
-      void addBlobAttachment(shot.blobHash);
+    if (shot) {
+      if (shot.blobHash) {
+        void addBlobAttachment(shot.blobHash);
+      } else if (shot.url) {
+        const file = await fileFromShotRef(shot);
+        if (file) void addFileAttachment(file);
+      }
+      textareaRef.current?.focus();
       return;
     }
     const files = Array.from(e.dataTransfer.files || []).filter((f) => f.type.startsWith("image/"));
     for (const f of files) void addFileAttachment(f);
+    if (files.length) textareaRef.current?.focus();
   };
 
   return (
     <div
       className={`ag-composer${dragOver ? " drag-over" : ""}`}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragOver(true);
-      }}
-      onDragLeave={() => setDragOver(false)}
-      onDrop={onDrop}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={(e) => void onDrop(e)}
     >
       <input
         ref={fileRef}
@@ -265,7 +300,7 @@ export function AgentComposer() {
             <button
               type="button"
               className="ag-icon-btn"
-              title="添加参考图（也支持粘贴或从生图室拖入）"
+              title="添加参考图（也支持粘贴或从生图历史、图库、媒体等界面拖入）"
               onClick={() => fileRef.current?.click()}
             >
               <ImagePlus />
