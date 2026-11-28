@@ -42,6 +42,29 @@ const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { text: stri
   return <ChatMarkdown text={throttled} />;
 });
 
+function CompactionCard({ msg }: { msg: AgentMessage }) {
+  const [open, setOpen] = useState(false);
+  const tokens =
+    typeof msg.params?.triggerTokens === "number"
+      ? `${Math.round(msg.params.triggerTokens / 1000)}K`
+      : "256K+";
+  const model = msg.params?.model || "快速模型";
+  return (
+    <div className="ag-compact">
+      <button type="button" className="ag-compact-head" onClick={() => setOpen((v) => !v)}>
+        {open ? <ChevronDown /> : <ChevronRight />}
+        <span className="ag-compact-title">输入已超 256K（{tokens}），已由 {model} 总结并切换新上下文窗口</span>
+        <span className="ag-compact-toggle">{open ? "收起摘要" : "查看摘要"}</span>
+      </button>
+      {open && msg.text ? (
+        <div className="ag-compact-body">
+          <ChatMarkdown text={msg.text} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function ThinkingCard({ content, durationMs, streaming }: { content: string; durationMs?: number; streaming?: boolean }) {
   const [open, setOpen] = useState(Boolean(streaming));
   const secs = durationMs && durationMs > 0 ? `${(durationMs / 1000).toFixed(1)}s` : "";
@@ -246,6 +269,10 @@ export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessag
         <div className="ag-msg-card">{msg.text || "发生未知错误"}</div>
       </div>
     );
+  }
+
+  if (msg.params?.compaction) {
+    return <CompactionCard msg={msg} />;
   }
 
   const blocks = Array.isArray(msg.params?.blocks) ? msg.params.blocks : [];

@@ -143,6 +143,9 @@ export type AgentMessage = {
       total_ms?: number | null;
       tps?: number | null;
     };
+    compaction?: boolean;
+    triggerTokens?: number;
+    compactedMessages?: number;
     interrupted?: boolean;
     cancelled?: boolean;
   };

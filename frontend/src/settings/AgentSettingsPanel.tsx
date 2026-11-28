@@ -1,5 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Plus, RefreshCw, Trash2, Upload } from "lucide-react";
+import {
+  Bot,
+  Brain,
+  Check,
+  Copy,
+  Cpu,
+  Eye,
+  EyeOff,
+  FileText,
+  Image as ImageIcon,
+  KeyRound,
+  Layers,
+  ListTodo,
+  Lock,
+  MessageSquareText,
+  Palette,
+  Plus,
+  RefreshCw,
+  Search,
+  Server,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wand2,
+  Wrench,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 import {
   agentApi,
   type AgentSettings,
@@ -10,8 +38,9 @@ import {
   type RemoteModelInfo,
 } from "@/api/agent";
 import { useAgentStore } from "@/state/agentStore";
+import { confirmDialog } from "@/state/confirm";
 import { pushToast } from "@/state/toast";
-import { Card } from "./controls";
+import { Card, Switch } from "./controls";
 import { RemoteModelsModal } from "./RemoteModelsModal";
 import {
   composeVertexEndpoint,
@@ -27,20 +56,141 @@ import {
 } from "./vertexHelpers";
 
 const SDK_OPTIONS = [
-  { value: "openai", label: "OpenAI 兼容 (Chat Completions)" },
-  { value: "openai-responses", label: "OpenAI Responses API" },
-  { value: "claude", label: "Anthropic Claude" },
-  { value: "gemini", label: "Google Gemini (AI Studio)" },
-  { value: "vertex", label: "Google Vertex AI" },
-  { value: "grok", label: "xAI Grok" },
+  { value: "openai", label: "OpenAI 兼容 (Chat Completions)", short: "OpenAI" },
+  { value: "openai-responses", label: "OpenAI Responses API", short: "Responses" },
+  { value: "claude", label: "Anthropic Claude", short: "Claude" },
+  { value: "gemini", label: "Google Gemini (AI Studio)", short: "Gemini" },
+  { value: "vertex", label: "Google Vertex AI", short: "Vertex AI" },
+  { value: "grok", label: "xAI Grok", short: "Grok" },
 ];
 
+function sdkShortLabel(sdk: string): string {
+  return SDK_OPTIONS.find((o) => o.value === sdk)?.short ?? sdk;
+}
+
+const TOGGLEABLE_CAPS: Array<{ key: string; label: string; icon: LucideIcon; title: string }> = [
+  { key: "vision", label: "视觉", icon: Eye, title: "支持图片输入 / 视觉理解" },
+  { key: "reasoning", label: "推理", icon: Brain, title: "支持深度思考 / 推理链" },
+  { key: "tools", label: "工具", icon: Wrench, title: "支持函数与工作台工具调用" },
+];
+
+const EXTRA_CAP_LABELS: Record<string, string> = {
+  web: "联网",
+  image: "生图",
+};
+
+function formatCtxWindow(n?: number | null): string {
+  if (!n || n <= 0) return "";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(n);
+}
+
+type ToolMeta = {
+  title: string;
+  summary: string;
+  category: "工作台" | "生图" | "交互" | "核心";
+  icon: LucideIcon;
+};
+
+const TOOL_META: Record<string, ToolMeta> = {
+  Agent: {
+    title: "子代理派发",
+    summary: "将复杂任务拆分并委派给专用子代理独立执行。",
+    category: "核心",
+    icon: Bot,
+  },
+  AskUser: {
+    title: "向用户提问",
+    summary: "在需求不明确或需要决策时，弹出选项卡片向你确认。",
+    category: "交互",
+    icon: MessageSquareText,
+  },
+  ArtistBasket: {
+    title: "画师串篮子",
+    summary: "读取、批量添加、移除或清空工作台左下角的画师串篮子。",
+    category: "工作台",
+    icon: Palette,
+  },
+  FixToolCall: {
+    title: "工具调用纠错",
+    summary: "自动修正模型产生的格式异常或参数错误的工具调用。",
+    category: "核心",
+    icon: Wrench,
+  },
+  GallerySearch: {
+    title: "图库画师检索",
+    summary: "按画师名称、标签或画风检索本地画师图库与样图。",
+    category: "工作台",
+    icon: Search,
+  },
+  MediaDanbooru: {
+    title: "Danbooru 标签查询",
+    summary: "查询 Danbooru 标签补全、词条释义与关联参考图。",
+    category: "工作台",
+    icon: Layers,
+  },
+  NovelAI: {
+    title: "NovelAI 生图",
+    summary: "直接调用本地生图引擎发起绘图任务并返回结果。",
+    category: "生图",
+    icon: Sparkles,
+  },
+  WritePromptCard: {
+    title: "提示词卡片",
+    summary: "生成结构化的正面/负面提示词卡片，支持一键复制或导入生图室。",
+    category: "生图",
+    icon: Wand2,
+  },
+  ReadImage: {
+    title: "图像视觉读取",
+    summary: "读取图库、收藏夹或用户上传的图片内容供多模态模型分析。",
+    category: "工作台",
+    icon: ImageIcon,
+  },
+  ReadUserInput: {
+    title: "读取长文本附件",
+    summary: "读取用户粘贴的超长文本或本地输入附件内容。",
+    category: "核心",
+    icon: FileText,
+  },
+  StudioWorkspace: {
+    title: "生图室联动",
+    summary: "读取或回填生图室当前的提示词、分辨率与采样参数。",
+    category: "生图",
+    icon: SlidersHorizontal,
+  },
+  TodoList: {
+    title: "任务清单规划",
+    summary: "在多步骤任务中自动维护执行步骤与完成进度。",
+    category: "交互",
+    icon: ListTodo,
+  },
+};
+
+function cleanFallbackDescription(raw: string): string {
+  const plain = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/——[\s\S]*$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (plain.length <= 72) return plain || "内置智能体工具。";
+  return `${plain.slice(0, 70).trim()}…`;
+}
+
+type AgentTab = "providers" | "chat" | "tools" | "agents";
 type VertexAuthMode = "key" | "json";
 
 export function AgentSettingsPanel() {
+  const [tab, setTab] = useState<AgentTab>("providers");
+
   const [providers, setProviders] = useState<PublicModelProvider[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
+  const [creatingNew, setCreatingNew] = useState(false);
   const [settings, setSettings] = useState<AgentSettings | null>(null);
+  const [savedSettings, setSavedSettings] = useState<AgentSettings | null>(null);
   const [tools, setTools] = useState<AgentToolSpecDto[]>([]);
   const [customAgents, setCustomAgents] = useState<CustomAgent[]>([]);
 
@@ -59,7 +209,9 @@ export function AgentSettingsPanel() {
   const [vertexImportedEmail, setVertexImportedEmail] = useState("");
   const [models, setModels] = useState<ModelServiceModel[]>([]);
   const [newModelId, setNewModelId] = useState("");
+  const [modelQuery, setModelQuery] = useState("");
   const [fetching, setFetching] = useState(false);
+  const [savingProv, setSavingProv] = useState(false);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [remoteModels, setRemoteModels] = useState<RemoteModelInfo[]>([]);
   const [remoteError, setRemoteError] = useState("");
@@ -71,37 +223,8 @@ export function AgentSettingsPanel() {
   const [newAgentDesc, setNewAgentDesc] = useState("");
   const [newAgentPrompt, setNewAgentPrompt] = useState("");
 
-  const refreshAll = async () => {
-    try {
-      const [provs, st, tls, ags] = await Promise.all([
-        agentApi.listProviders(),
-        agentApi.getSettings(),
-        agentApi.listTools(),
-        agentApi.listAgents(),
-      ]);
-      setProviders(provs);
-      setSettings(st);
-      setTools(tls);
-      setCustomAgents(ags.customAgents);
-      if (!selectedId && provs.length > 0) {
-        selectProvider(provs[0]);
-      } else {
-        const cur = provs.find((p) => p.id === selectedId);
-        if (cur) selectProvider(cur);
-      }
-      await useAgentStore.getState().refreshProviders();
-      await useAgentStore.getState().refreshSettings();
-    } catch (e) {
-      pushToast(`读取智能体配置失败：${(e as Error).message}`, "error");
-    }
-  };
-
-  useEffect(() => {
-    void refreshAll();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const selectProvider = (p: PublicModelProvider) => {
+    setCreatingNew(false);
     setSelectedId(p.id);
     setName(p.name);
     setSdk(p.sdk);
@@ -117,11 +240,77 @@ export function AgentSettingsPanel() {
     setVertexJsonError("");
     setVertexImportedEmail(p.serviceAccountEmail ?? "");
     setModels(p.models || []);
+    setModelQuery("");
   };
+
+  const refreshAll = async () => {
+    try {
+      const [provs, st, tls, ags] = await Promise.all([
+        agentApi.listProviders(),
+        agentApi.getSettings(),
+        agentApi.listTools(),
+        agentApi.listAgents(),
+      ]);
+      setProviders(provs);
+      setSettings(st);
+      setSavedSettings(st);
+      setTools(tls);
+      setCustomAgents(ags.customAgents);
+      if (!selectedId && !creatingNew && provs.length > 0) {
+        selectProvider(provs[0]);
+      } else if (selectedId) {
+        const cur = provs.find((p) => p.id === selectedId);
+        if (cur) selectProvider(cur);
+      }
+      await useAgentStore.getState().refreshProviders();
+      await useAgentStore.getState().refreshSettings();
+    } catch (e) {
+      pushToast(`读取智能体配置失败：${(e as Error).message}`, "error");
+    }
+  };
+
+  useEffect(() => {
+    void refreshAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const selectedProvider = providers.find((p) => p.id === selectedId) || null;
   const vertexMode = isVertexSdk(sdk);
   const parsedVertex = parseVertexEndpoint(endpoint);
+
+  const stats = useMemo(() => {
+    const readyProviders = providers.filter((p) => p.enabled && p.hasApiKey).length;
+    const enabledProviders = providers.filter((p) => p.enabled).length;
+    const totalModels = providers.reduce((sum, p) => sum + (p.models?.length ?? 0), 0);
+    const enabledTools = tools.filter((t) => !t.disabled).length;
+    return {
+      readyProviders,
+      enabledProviders,
+      totalProviders: providers.length,
+      totalModels,
+      enabledTools,
+      totalTools: tools.length,
+      customAgents: customAgents.length,
+    };
+  }, [providers, tools, customAgents]);
+
+  const chatDirty = useMemo(() => {
+    if (!settings || !savedSettings) return false;
+    return (
+      settings.historyTurns !== savedSettings.historyTurns ||
+      settings.maxRetries !== savedSettings.maxRetries ||
+      settings.quickProviderId !== savedSettings.quickProviderId ||
+      settings.quickModel !== savedSettings.quickModel ||
+      settings.systemPrompt !== savedSettings.systemPrompt ||
+      Boolean(settings.defaultParams?.thinkingEnabled) !==
+        Boolean(savedSettings.defaultParams?.thinkingEnabled)
+    );
+  }, [settings, savedSettings]);
+
+  const configuredProviders = useMemo(
+    () => providers.filter((p) => p.enabled && p.hasApiKey && p.models.length > 0),
+    [providers],
+  );
 
   const handleSdkChange = (nextSdk: string) => {
     const prevDefault = SDK_DEFAULT_ENDPOINTS[sdk];
@@ -200,6 +389,7 @@ export function AgentSettingsPanel() {
         return;
       }
     }
+    setSavingProv(true);
     try {
       const res = await agentApi.saveProvider(selectedId || null, {
         name: name.trim() || "自定义供应商",
@@ -218,10 +408,13 @@ export function AgentSettingsPanel() {
       pushToast(`已保存供应商「${res.provider.name}」`);
     } catch (e) {
       pushToast(`保存失败：${(e as Error).message}`, "error");
+    } finally {
+      setSavingProv(false);
     }
   };
 
   const addCustomProvider = () => {
+    setCreatingNew(true);
     setSelectedId("");
     setName("自定义 OpenAI 兼容");
     setSdk("openai");
@@ -239,7 +432,12 @@ export function AgentSettingsPanel() {
     setModels([]);
   };
 
-  const deleteProvider = async (id: string) => {
+  const deleteProvider = async (id: string, provName: string) => {
+    const ok = await confirmDialog(`确认删除供应商「${provName}」及其保存的凭据？`, {
+      title: "删除供应商",
+      confirmText: "删除",
+    });
+    if (!ok) return;
     try {
       const list = await agentApi.deleteProvider(id);
       setProviders(list);
@@ -299,7 +497,7 @@ export function AgentSettingsPanel() {
       }));
     if (added.length > 0) {
       setModels([...models, ...added]);
-      pushToast(`已添加 ${added.length} 个模型（点击保存供应商生效）`);
+      pushToast(`已添加 ${added.length} 个模型（点击保存生效）`);
     }
   };
 
@@ -317,14 +515,56 @@ export function AgentSettingsPanel() {
     setNewModelId("");
   };
 
-  const saveSettingsPatch = async (patch: Record<string, unknown>) => {
+  const toggleModelCap = (modelId: string, cap: string) => {
+    setModels((prev) =>
+      prev.map((m) => {
+        if (m.id !== modelId) return m;
+        const set = new Set(m.capabilities || []);
+        if (set.has(cap)) set.delete(cap);
+        else set.add(cap);
+        return { ...m, capabilities: Array.from(set) };
+      }),
+    );
+  };
+
+  const copyModelId = (modelId: string) => {
+    void navigator.clipboard?.writeText(modelId).then(
+      () => pushToast(`已复制模型 ID：${modelId}`),
+      () => pushToast("复制失败", "error"),
+    );
+  };
+
+  const clearAllModels = async () => {
+    if (models.length === 0) return;
+    const ok = await confirmDialog(`确认清空当前供应商的 ${models.length} 个模型？（需点击保存供应商生效）`, {
+      title: "清空模型列表",
+      confirmText: "清空",
+    });
+    if (ok) {
+      setModels([]);
+      setModelQuery("");
+    }
+  };
+
+  const filteredModels = useMemo(() => {
+    const q = modelQuery.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.name && m.name.toLowerCase().includes(q)),
+    );
+  }, [models, modelQuery]);
+
+  const saveSettingsPatch = async (patch: Record<string, unknown>, quiet = false) => {
     try {
       const next = await agentApi.putSettings(patch);
       setSettings(next);
+      setSavedSettings(next);
       const tls = await agentApi.listTools();
       setTools(tls);
       await useAgentStore.getState().refreshSettings();
-      pushToast("智能体设置已保存");
+      if (!quiet) pushToast("智能体设置已保存");
     } catch (e) {
       pushToast(`保存失败：${(e as Error).message}`, "error");
     }
@@ -335,7 +575,12 @@ export function AgentSettingsPanel() {
     const set = new Set(settings.disabledTools);
     if (currentlyDisabled) set.delete(toolName);
     else set.add(toolName);
-    void saveSettingsPatch({ disabledTools: Array.from(set) });
+    void saveSettingsPatch({ disabledTools: Array.from(set) }, true);
+  };
+
+  const enableAllTools = () => {
+    if (!settings || settings.disabledTools.length === 0) return;
+    void saveSettingsPatch({ disabledTools: [] });
   };
 
   const createCustomAgent = async () => {
@@ -360,167 +605,433 @@ export function AgentSettingsPanel() {
     }
   };
 
+  const deleteCustomAgent = async (agent: CustomAgent) => {
+    const ok = await confirmDialog(`确认删除自定义子代理「${agent.name}」？`, {
+      title: "删除子代理",
+      confirmText: "删除",
+    });
+    if (!ok) return;
+    try {
+      await agentApi.deleteCustomAgent(agent.agentType);
+      await refreshAll();
+      pushToast(`已删除「${agent.name}」`);
+    } catch (e) {
+      pushToast(`删除失败：${(e as Error).message}`, "error");
+    }
+  };
+
+  const provStatus = useMemo(() => {
+    if (creatingNew) return { cls: "draft", label: "新建草稿" };
+    if (!enabled) return { cls: "off", label: "已停用" };
+    const hasKey = Boolean(apiKey.trim()) || (!clearSavedKey && Boolean(selectedProvider?.hasApiKey));
+    if (hasKey) return { cls: "on", label: "已就绪" };
+    return { cls: "warn", label: "待填密钥" };
+  }, [creatingNew, enabled, apiKey, clearSavedKey, selectedProvider]);
+
   return (
-    <>
-      <Card title="模型服务（API Key 仅保存在本机 secrets/agent_providers.json）">
-        <div className="ag-set-grid">
-          <div className="ag-prov-list">
-            {providers.map((p) => (
-              <div
-                key={p.id}
-                className={`ag-prov-row${p.id === selectedId ? " active" : ""}`}
-                onClick={() => selectProvider(p)}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  <span className={`ag-prov-dot${p.enabled && p.hasApiKey ? " on" : ""}`} />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {p.name}
-                  </span>
-                </span>
-                <span style={{ fontFamily: "var(--mono)", fontSize: 10.5, color: "var(--ink-4)" }}>
-                  {p.models.length}
-                </span>
-              </div>
-            ))}
-            <button type="button" className="mini" style={{ marginTop: 6 }} onClick={addCustomProvider}>
-              <Plus style={{ width: 12, height: 12, verticalAlign: "middle", marginRight: 4 }} />
-              添加自定义供应商
-            </button>
+    <div className="ag-set-root">
+      {/* 顶部概览与安全提示 */}
+      <section className="ag-set-overview">
+        <div className="ag-set-stats">
+          <div className="ag-stat">
+            <span className="ag-stat-k">就绪供应商</span>
+            <span className="ag-stat-v">
+              {stats.readyProviders}
+              <em> / {stats.totalProviders}</em>
+            </span>
           </div>
+          <div className="ag-stat">
+            <span className="ag-stat-k">可用模型</span>
+            <span className="ag-stat-v">{stats.totalModels}</span>
+          </div>
+          <div className="ag-stat">
+            <span className="ag-stat-k">启用工具</span>
+            <span className="ag-stat-v">
+              {stats.enabledTools}
+              <em> / {stats.totalTools}</em>
+            </span>
+          </div>
+          <div className="ag-stat">
+            <span className="ag-stat-k">自定义子代理</span>
+            <span className="ag-stat-v">{stats.customAgents}</span>
+          </div>
+        </div>
+        <div className="ag-vault-note" title="所有 API Key 与服务账号 JSON 均仅保存在本机数据目录，不会上传到任何第三方">
+          <Lock />
+          <span>
+            凭据仅存本机 <code>secrets/agent_providers.json</code>
+          </span>
+        </div>
+      </section>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div className="ag-form-grid">
-              <div className="ag-field">
-                <label>名称</label>
-                <input value={name} onChange={(e) => setName(e.target.value)} />
-              </div>
-              <div className="ag-field">
-                <label>接口协议（SDK）</label>
-                <select value={sdk} onChange={(e) => handleSdkChange(e.target.value)}>
-                  {SDK_OPTIONS.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+      {/* 分区导航标签栏 */}
+      <nav className="ag-set-tabs" role="tablist" aria-label="智能体配置分区">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "providers"}
+          className={`ag-set-tab${tab === "providers" ? " active" : ""}`}
+          onClick={() => setTab("providers")}
+        >
+          <Server />
+          <span>模型服务</span>
+          <span className="ag-tab-badge">{stats.totalProviders}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "chat"}
+          className={`ag-set-tab${tab === "chat" ? " active" : ""}`}
+          onClick={() => setTab("chat")}
+        >
+          <SlidersHorizontal />
+          <span>对话与提示词</span>
+          {chatDirty ? <span className="ag-tab-dot" title="有未保存更改" /> : null}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "tools"}
+          className={`ag-set-tab${tab === "tools" ? " active" : ""}`}
+          onClick={() => setTab("tools")}
+        >
+          <Wrench />
+          <span>工具池</span>
+          <span className="ag-tab-badge">
+            {stats.enabledTools}/{stats.totalTools}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "agents"}
+          className={`ag-set-tab${tab === "agents" ? " active" : ""}`}
+          onClick={() => setTab("agents")}
+        >
+          <Bot />
+          <span>自定义子代理</span>
+          {stats.customAgents > 0 ? <span className="ag-tab-badge">{stats.customAgents}</span> : null}
+        </button>
+      </nav>
 
-              {vertexMode ? (
-                <>
+      {/* Tab 1: 模型服务（双栏 Master-Detail） */}
+      {tab === "providers" ? (
+        <section className="ag-prov-shell">
+          <aside className="ag-prov-side">
+            <div className="ag-prov-side-head">
+              <span>供应商</span>
+              <button type="button" className="mini" onClick={addCustomProvider}>
+                <Plus />
+                新建
+              </button>
+            </div>
+            <div className="ag-prov-list">
+              {creatingNew ? (
+                <button type="button" className="ag-prov-item active draft">
+                  <span className="ag-prov-dot draft" />
+                  <span className="ag-prov-item-main">
+                    <span className="ag-prov-item-name">{name.trim() || "新建供应商"}</span>
+                    <span className="ag-prov-item-sub">{sdkShortLabel(sdk)} · 未保存</span>
+                  </span>
+                  <span className="ag-prov-count">{models.length}</span>
+                </button>
+              ) : null}
+              {providers.map((p) => {
+                const dotCls = !p.enabled ? "off" : p.hasApiKey ? "on" : "warn";
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`ag-prov-item${!creatingNew && p.id === selectedId ? " active" : ""}${!p.enabled ? " muted" : ""}`}
+                    onClick={() => selectProvider(p)}
+                  >
+                    <span className={`ag-prov-dot ${dotCls}`} />
+                    <span className="ag-prov-item-main">
+                      <span className="ag-prov-item-name">{p.name}</span>
+                      <span className="ag-prov-item-sub">
+                        {sdkShortLabel(p.sdk)}
+                        {p.hasApiKey ? "" : " · 未配密钥"}
+                      </span>
+                    </span>
+                    <span className="ag-prov-count">{p.models.length}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+
+          <div className="ag-prov-editor">
+            {/* 编辑器顶栏 */}
+            <header className="ag-prov-head">
+              <div className="ag-prov-head-title">
+                <h3>{creatingNew ? name.trim() || "新建供应商" : name || selectedProvider?.name || "供应商配置"}</h3>
+                <span className={`ag-status-badge ${provStatus.cls}`}>
+                  <i />
+                  {provStatus.label}
+                </span>
+              </div>
+              <div className="ag-prov-head-ops">
+                <label className="ag-inline-switch">
+                  <span>启用</span>
+                  <Switch checked={enabled} onChange={setEnabled} label="启用该供应商" />
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-primary ag-save-btn"
+                  disabled={savingProv}
+                  onClick={() => void saveProvider()}
+                >
+                  <Check />
+                  {savingProv ? "保存中…" : "保存供应商"}
+                </button>
+                {selectedId && !creatingNew ? (
+                  <button
+                    type="button"
+                    className="s-icon-btn danger"
+                    title="删除该供应商"
+                    onClick={() => void deleteProvider(selectedId, selectedProvider?.name || name)}
+                  >
+                    <Trash2 />
+                  </button>
+                ) : null}
+              </div>
+            </header>
+
+            <div className="ag-prov-body">
+              {/* 区块 1：基础信息与接入点 */}
+              <div className="ag-section">
+                <div className="ag-section-title">
+                  <Server />
+                  <span>连接与协议</span>
+                </div>
+                <div className="ag-form-grid">
                   <div className="ag-field">
-                    <label>GCP 项目 ID</label>
+                    <label>显示名称</label>
                     <input
-                      value={parsedVertex.project}
+                      value={name}
+                      placeholder="例如：OpenAI / DeepSeek / 自建中转"
+                      onChange={(e) => setName(e.target.value)}
+                    />
+                  </div>
+                  <div className="ag-field">
+                    <label>接口协议（SDK）</label>
+                    <select value={sdk} onChange={(e) => handleSdkChange(e.target.value)}>
+                      {SDK_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {vertexMode ? (
+                    <>
+                      <div className="ag-field">
+                        <label>GCP 项目 ID</label>
+                        <input
+                          className="mono"
+                          value={parsedVertex.project}
+                          spellCheck={false}
+                          placeholder="my-gcp-project"
+                          onChange={(e) =>
+                            setEndpoint(composeVertexEndpoint(e.target.value, parsedVertex.location))
+                          }
+                        />
+                        <span className="ag-field-hint">
+                          Google Cloud 项目 ID，会自动同步至下方 Vertex 地址。
+                        </span>
+                      </div>
+                      <div className="ag-field">
+                        <label>区域（Location）</label>
+                        <select
+                          value={parsedVertex.location}
+                          onChange={(e) =>
+                            setEndpoint(composeVertexEndpoint(parsedVertex.project, e.target.value))
+                          }
+                        >
+                          {[
+                            ...VERTEX_LOCATIONS,
+                            ...(VERTEX_LOCATIONS.includes(
+                              parsedVertex.location as (typeof VERTEX_LOCATIONS)[number],
+                            )
+                              ? []
+                              : [parsedVertex.location]),
+                          ].map((loc) => (
+                            <option key={loc} value={loc}>
+                              {loc === "global"
+                                ? "global（全球推荐）"
+                                : loc === "us"
+                                  ? "us（美国多区域）"
+                                  : loc === "eu"
+                                    ? "eu（欧洲多区域）"
+                                    : loc}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="ag-field-hint">
+                          仅 global / us / eu 端点提供最新 Gemini 模型。
+                        </span>
+                      </div>
+                      <div className="ag-field">
+                        <label>计费档位（Priority PayGo）</label>
+                        <select value={paygo} onChange={(e) => setPaygo(e.target.value)}>
+                          {VERTEX_PAYGO_MODES.map((opt) => (
+                            <option key={opt.value || "standard"} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="ag-field">
+                        <label>内容审核（Safety Settings）</label>
+                        <select
+                          value={safetyThreshold}
+                          onChange={(e) => setSafetyThreshold(e.target.value)}
+                        >
+                          {VERTEX_SAFETY_LEVELS.map((opt) => (
+                            <option key={opt.value || "default"} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  ) : null}
+
+                  <div className="ag-field ag-col-full">
+                    <label>
+                      API Endpoint
+                      {vertexMode ? <span className="ag-label-sub">（由项目 ID 与区域自动生成，可微调）</span> : null}
+                    </label>
+                    <input
+                      className="mono"
+                      value={endpoint}
                       spellCheck={false}
-                      placeholder="my-gcp-project"
-                      onChange={(e) =>
-                        setEndpoint(composeVertexEndpoint(e.target.value, parsedVertex.location))
+                      onChange={(e) => setEndpoint(e.target.value)}
+                      placeholder={
+                        SDK_DEFAULT_ENDPOINTS[sdk] || "https://api.openai.com/v1/chat/completions"
                       }
                     />
-                    <span className="ag-field-hint">
-                      Google Cloud 控制台中的项目 ID，会自动写入下方 Vertex 地址。
-                    </span>
+                    {vertexMode && (endpoint.includes("{project}") || endpoint.includes("{location}")) ? (
+                      <span className="ag-field-hint err">
+                        地址仍包含 {"{project}"} 或 {"{location}"}，请先填写 GCP 项目 ID 或导入服务账号 JSON。
+                      </span>
+                    ) : null}
                   </div>
-                  <div className="ag-field">
-                    <label>区域（Location）</label>
-                    <select
-                      value={parsedVertex.location}
-                      onChange={(e) =>
-                        setEndpoint(composeVertexEndpoint(parsedVertex.project, e.target.value))
-                      }
-                    >
-                      {[
-                        ...VERTEX_LOCATIONS,
-                        ...(VERTEX_LOCATIONS.includes(
-                          parsedVertex.location as (typeof VERTEX_LOCATIONS)[number],
-                        )
-                          ? []
-                          : [parsedVertex.location]),
-                      ].map((loc) => (
-                        <option key={loc} value={loc}>
-                          {loc === "global"
-                            ? "global（全球推荐）"
-                            : loc === "us"
-                              ? "us（美国多区域）"
-                              : loc === "eu"
-                                ? "eu（欧洲多区域）"
-                                : loc}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="ag-field-hint">
-                      仅 global / us / eu 端点提供最新 Gemini 模型。
-                    </span>
-                  </div>
+                </div>
+              </div>
 
-                  <div className="ag-field">
-                    <label>计费档位（Priority PayGo）</label>
-                    <select value={paygo} onChange={(e) => setPaygo(e.target.value)}>
-                      {VERTEX_PAYGO_MODES.map((opt) => (
-                        <option key={opt.value || "standard"} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="ag-field-hint">
-                      写入 Vertex 请求头；标准为默认按量计费。
-                    </span>
+              {/* 区块 2：鉴权凭据 */}
+              <div className="ag-section">
+                <div className="ag-section-head">
+                  <div className="ag-section-title">
+                    <KeyRound />
+                    <span>{vertexMode ? "Vertex 认证凭据" : "API 密钥"}</span>
                   </div>
-                  <div className="ag-field">
-                    <label>内容审核（Safety Settings）</label>
-                    <select
-                      value={safetyThreshold}
-                      onChange={(e) => setSafetyThreshold(e.target.value)}
-                    >
-                      {VERTEX_SAFETY_LEVELS.map((opt) => (
-                        <option key={opt.value || "default"} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="ag-field-hint">
-                      写入 Vertex generateContent 的 safetySettings。
-                    </span>
-                  </div>
-
-                  <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
-                    <div className="ag-field-head">
-                      <label>
-                        Vertex 认证凭据{" "}
-                        {!clearSavedKey && selectedProvider?.hasApiKey
-                          ? `（已保存：${selectedProvider.keyHint}，留空保持不变）`
-                          : ""}
-                      </label>
-                      <div className="ag-seg" role="tablist" aria-label="Vertex 认证方式">
-                        <button
-                          type="button"
-                          className={vertexAuthMode === "key" ? "active" : ""}
-                          onClick={() => {
-                            setVertexAuthMode("key");
-                            setVertexJsonError("");
-                          }}
-                        >
-                          API 密钥 / Token
-                        </button>
-                        <button
-                          type="button"
-                          className={vertexAuthMode === "json" ? "active" : ""}
-                          onClick={() => {
-                            setVertexAuthMode("json");
-                            setVertexJsonError("");
-                          }}
-                        >
-                          服务账号 JSON
-                        </button>
-                      </div>
+                  {vertexMode ? (
+                    <div className="ag-seg" role="tablist" aria-label="Vertex 认证方式">
+                      <button
+                        type="button"
+                        className={vertexAuthMode === "key" ? "active" : ""}
+                        onClick={() => {
+                          setVertexAuthMode("key");
+                          setVertexJsonError("");
+                        }}
+                      >
+                        API 密钥 / Token
+                      </button>
+                      <button
+                        type="button"
+                        className={vertexAuthMode === "json" ? "active" : ""}
+                        onClick={() => {
+                          setVertexAuthMode("json");
+                          setVertexJsonError("");
+                        }}
+                      >
+                        服务账号 JSON
+                      </button>
                     </div>
+                  ) : null}
+                </div>
 
-                    {vertexAuthMode === "key" ? (
-                      <>
-                        <div className="ag-input-row">
+                {!clearSavedKey && selectedProvider?.hasApiKey ? (
+                  <div className="ag-saved-key-bar" title={`已保存：${selectedProvider.keyHint}`}>
+                    <span className="ag-saved-key-tag">已保存</span>
+                    <code className="ag-saved-key-val">{selectedProvider.keyHint}</code>
+                  </div>
+                ) : null}
+
+                {vertexMode && vertexAuthMode === "json" ? (
+                  <div className="ag-field">
+                    <div className="ag-json-ops">
+                      <button
+                        type="button"
+                        className="mini"
+                        onClick={() => saFileRef.current?.click()}
+                      >
+                        <Upload />
+                        {vertexImportedEmail ? "重新导入 JSON 文件" : "导入 JSON 文件"}
+                      </button>
+                      {vertexImportedEmail || (selectedProvider?.hasApiKey && !clearSavedKey) ? (
+                        <button
+                          type="button"
+                          className="mini"
+                          onClick={() => {
+                            setClearSavedKey(true);
+                            setApiKey("");
+                            setVertexJsonPaste("");
+                            setVertexJsonError("");
+                            setVertexImportedEmail("");
+                          }}
+                        >
+                          清除凭据
+                        </button>
+                      ) : null}
+                      <input
+                        ref={saFileRef}
+                        type="file"
+                        accept=".json,application/json"
+                        hidden
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          void onPickServiceAccountFile(file);
+                        }}
+                      />
+                    </div>
+                    <textarea
+                      className="ag-json-area"
+                      rows={vertexImportedEmail ? 3 : 4}
+                      value={vertexJsonPaste}
+                      spellCheck={false}
+                      placeholder='或直接粘贴 Google Cloud 服务账号 JSON（含 "type": "service_account"、"client_email"、"private_key"），解析成功后会自动填充项目 ID'
+                      onChange={(e) => onVertexPasteChange(e.target.value)}
+                      onBlur={(e) => {
+                        if (e.target.value.trim()) {
+                          const r = parseVertexServiceAccount(e.target.value);
+                          if (!r.ok) setVertexJsonError(r.error);
+                        }
+                      }}
+                    />
+                    <span className={`ag-field-hint${vertexJsonError ? " err" : ""}`}>
+                      {vertexJsonError
+                        ? vertexJsonError
+                        : vertexImportedEmail
+                          ? `已就绪：${vertexImportedEmail}。对话与拉取模型都会自动签发 OAuth access token。`
+                          : "导入或粘贴 Google Cloud 服务账号 JSON，自动签发 JWT 换取访问令牌。"}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="ag-form-grid">
+                    <div className="ag-field ag-col-full">
+                      <div className="ag-secret-row">
+                        <div className="ag-secret-wrap">
                           <input
+                            className="mono"
                             type={showKey ? "text" : "password"}
-                            value={looksLikeVertexServiceAccountDraft(apiKey) ? "" : apiKey}
+                            value={
+                              vertexMode && looksLikeVertexServiceAccountDraft(apiKey) ? "" : apiKey
+                            }
                             autoComplete="off"
                             spellCheck={false}
                             onChange={(e) => {
@@ -529,385 +1040,540 @@ export function AgentSettingsPanel() {
                             }}
                             placeholder={
                               !clearSavedKey && selectedProvider?.hasApiKey
-                                ? "留空则继续使用已保存凭据；输入新密钥将替换"
-                                : "输入 Vertex Express API Key 或 OAuth Access Token"
+                                ? "留空保持已保存密钥不变；输入新密钥将覆盖"
+                                : vertexMode
+                                  ? "输入 Vertex Express API Key 或 OAuth Access Token"
+                                  : "输入 API Key（如 sk-…）"
                             }
                           />
                           <button
                             type="button"
-                            className="mini"
+                            className="ag-secret-eye"
+                            title={showKey ? "隐藏密钥" : "显示密钥"}
                             onClick={() => setShowKey((v) => !v)}
                           >
-                            {showKey ? "隐藏" : "显示"}
+                            {showKey ? <EyeOff /> : <Eye />}
                           </button>
-                          {selectedProvider?.hasApiKey && !clearSavedKey ? (
-                            <button
-                              type="button"
-                              className="mini"
-                              onClick={() => {
-                                setClearSavedKey(true);
-                                setApiKey("");
-                                setVertexImportedEmail("");
-                              }}
-                            >
-                              清除
-                            </button>
-                          ) : null}
                         </div>
+                        {selectedProvider?.hasApiKey && !clearSavedKey ? (
+                          <button
+                            type="button"
+                            className="mini"
+                            onClick={() => {
+                              setClearSavedKey(true);
+                              setApiKey("");
+                              setVertexImportedEmail("");
+                            }}
+                          >
+                            清除
+                          </button>
+                        ) : null}
+                      </div>
+                      {vertexMode ? (
                         <span className="ag-field-hint">
-                          {selectedProvider?.keyKind === "service_account" && !clearSavedKey && !apiKey
+                          {selectedProvider?.keyKind === "service_account" &&
+                          !clearSavedKey &&
+                          !apiKey
                             ? "当前保存的仍是服务账号 JSON。输入新的 API 密钥并保存后才会替换。"
                             : "支持 Vertex Express API Key 或 Google Cloud OAuth Access Token（ya29.…）。"}
                         </span>
-                      </>
-                    ) : (
-                      <>
-                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                          <button
-                            type="button"
-                            className="mini"
-                            onClick={() => saFileRef.current?.click()}
-                          >
-                            <Upload style={{ width: 12, height: 12, verticalAlign: "middle", marginRight: 4 }} />
-                            {vertexImportedEmail ? "重新导入 JSON 文件" : "导入 JSON 文件"}
-                          </button>
-                          {(vertexImportedEmail || (selectedProvider?.hasApiKey && !clearSavedKey)) ? (
-                            <button
-                              type="button"
-                              className="mini"
-                              onClick={() => {
-                                setClearSavedKey(true);
-                                setApiKey("");
-                                setVertexJsonPaste("");
-                                setVertexJsonError("");
-                                setVertexImportedEmail("");
-                              }}
-                            >
-                              清除凭据
-                            </button>
-                          ) : null}
-                          <input
-                            ref={saFileRef}
-                            type="file"
-                            accept=".json,application/json"
-                            hidden
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              e.target.value = "";
-                              void onPickServiceAccountFile(file);
-                            }}
-                          />
-                        </div>
-                        <textarea
-                          className="ag-json-area"
-                          rows={vertexImportedEmail ? 3 : 5}
-                          value={vertexJsonPaste}
-                          spellCheck={false}
-                          placeholder='或直接粘贴 Google Cloud 服务账号 JSON（含 "type": "service_account"、"client_email"、"private_key"），解析成功后会自动填充项目 ID'
-                          onChange={(e) => onVertexPasteChange(e.target.value)}
-                          onBlur={(e) => {
-                            if (e.target.value.trim()) {
-                              const r = parseVertexServiceAccount(e.target.value);
-                              if (!r.ok) setVertexJsonError(r.error);
-                            }
-                          }}
-                        />
-                        <span className={`ag-field-hint${vertexJsonError ? " err" : ""}`}>
-                          {vertexJsonError
-                            ? vertexJsonError
-                            : vertexImportedEmail
-                              ? `已就绪：${vertexImportedEmail}。对话与拉取模型列表都会自动用该服务账号换取 OAuth access token。`
-                              : "导入或粘贴 Google Cloud 服务账号 JSON。对话和拉取模型列表都会自动签发 JWT 换取 access token。"}
-                        </span>
-                      </>
-                    )}
-                  </div>
+                      ) : null}
+                    </div>
 
-                  <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
-                    <label>API Endpoint（由项目 ID 与区域自动生成，可微调）</label>
-                    <input
-                      value={endpoint}
-                      spellCheck={false}
-                      onChange={(e) => setEndpoint(e.target.value)}
-                      placeholder={SDK_DEFAULT_ENDPOINTS.vertex}
-                    />
-                    {endpoint.includes("{project}") || endpoint.includes("{location}") ? (
-                      <span className="ag-field-hint err">
-                        地址仍包含 {"{project}"} 或 {"{location}"}，请先在上方填写 GCP 项目 ID 或导入服务账号 JSON。
-                      </span>
+                    {sdk === "gemini" ? (
+                      <div className="ag-field ag-col-full">
+                        <label>内容审核（Safety Settings）</label>
+                        <select
+                          value={safetyThreshold}
+                          onChange={(e) => setSafetyThreshold(e.target.value)}
+                        >
+                          {VERTEX_SAFETY_LEVELS.map((opt) => (
+                            <option key={opt.value || "default"} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="ag-field-hint">
+                          写入 Gemini generateContent 的 safetySettings（如遇误拦截可设为 BLOCK_NONE 或 OFF）。
+                        </span>
+                      </div>
                     ) : null}
                   </div>
-                </>
-              ) : (
-                <>
-                  <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
-                    <label>API Endpoint</label>
-                    <input
-                      value={endpoint}
-                      spellCheck={false}
-                      onChange={(e) => setEndpoint(e.target.value)}
-                      placeholder={SDK_DEFAULT_ENDPOINTS[sdk] || "https://api.openai.com/v1/chat/completions"}
-                    />
+                )}
+              </div>
+
+              {/* 区块 3：可用模型清单 */}
+              <div className="ag-section">
+                <div className="ag-section-head">
+                  <div className="ag-section-title">
+                    <Cpu />
+                    <span>可用模型</span>
+                    <span className="s-chip dim">{models.length} 项</span>
                   </div>
-                  <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
-                    <label>
-                      API Key{" "}
-                      {!clearSavedKey && selectedProvider?.hasApiKey
-                        ? `（已保存：${selectedProvider.keyHint}，留空保持不变）`
-                        : ""}
-                    </label>
-                    <div className="ag-input-row">
-                      <input
-                        type={showKey ? "text" : "password"}
-                        value={apiKey}
-                        autoComplete="off"
-                        spellCheck={false}
-                        onChange={(e) => {
-                          setClearSavedKey(false);
-                          setApiKey(e.target.value);
-                        }}
-                        placeholder={
-                          !clearSavedKey && selectedProvider?.hasApiKey
-                            ? "留空则继续使用已保存的密钥"
-                            : "输入 API Key"
-                        }
-                      />
+                  <div className="ag-model-head-ops">
+                    {models.length > 1 ? (
                       <button
                         type="button"
                         className="mini"
-                        onClick={() => setShowKey((v) => !v)}
+                        onClick={() => void clearAllModels()}
                       >
-                        {showKey ? "隐藏" : "显示"}
+                        清空
                       </button>
-                    </div>
-                  </div>
-                  {sdk === "gemini" ? (
-                    <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
-                      <label>内容审核（Safety Settings）</label>
-                      <select
-                        value={safetyThreshold}
-                        onChange={(e) => setSafetyThreshold(e.target.value)}
-                      >
-                        {VERTEX_SAFETY_LEVELS.map((opt) => (
-                          <option key={opt.value || "default"} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                      <span className="ag-field-hint">
-                        写入 Gemini generateContent 的 safetySettings（如遇安全过滤可设为 BLOCK_NONE 或 OFF）。
-                      </span>
-                    </div>
-                  ) : null}
-                </>
-              )}
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-                启用该供应商
-              </label>
-              <button
-                type="button"
-                className="mini"
-                disabled={fetching}
-                onClick={() => void fetchRemoteModels()}
-              >
-                <RefreshCw style={{ width: 12, height: 12, verticalAlign: "middle", marginRight: 4 }} />
-                {fetching ? "拉取中…" : "拉取远程模型列表"}
-              </button>
-              <button type="button" className="btn btn-primary" style={{ marginLeft: "auto" }} onClick={() => void saveProvider()}>
-                保存供应商
-              </button>
-              {selectedId ? (
-                <button type="button" className="mini mini-danger" onClick={() => void deleteProvider(selectedId)}>
-                  <Trash2 style={{ width: 12, height: 12 }} />
-                </button>
-              ) : null}
-            </div>
-
-            <div className="ag-field">
-              <label>可用模型（{models.length}）</label>
-              <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  style={{ flex: 1 }}
-                  value={newModelId}
-                  onChange={(e) => setNewModelId(e.target.value)}
-                  placeholder="手动输入模型 ID，如 gpt-4.1 或 claude-sonnet-4"
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      addManualModel();
-                    }
-                  }}
-                />
-                <button type="button" className="mini" onClick={addManualModel}>
-                  添加模型
-                </button>
-              </div>
-              <div className="ag-model-chips">
-                {models.map((m) => (
-                  <span key={m.id} className="ag-model-chip">
-                    <span>{m.id}</span>
+                    ) : null}
                     <button
                       type="button"
-                      title="移除"
-                      onClick={() => setModels(models.filter((x) => x.id !== m.id))}
+                      className="mini"
+                      disabled={fetching}
+                      onClick={() => void fetchRemoteModels()}
                     >
-                      ×
+                      <RefreshCw className={fetching ? "ag-spin" : ""} />
+                      {fetching ? "拉取中…" : "拉取远程模型"}
                     </button>
-                  </span>
-                ))}
+                  </div>
+                </div>
+
+                <div className="ag-model-add">
+                  <input
+                    className="mono"
+                    value={newModelId}
+                    onChange={(e) => setNewModelId(e.target.value)}
+                    placeholder="手动输入模型 ID 并回车，如 gpt-4.1、claude-sonnet-4、gemini-2.5-pro"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addManualModel();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="mini"
+                    disabled={!newModelId.trim()}
+                    onClick={addManualModel}
+                  >
+                    <Plus />
+                    添加
+                  </button>
+                </div>
+
+                {models.length >= 6 ? (
+                  <div className="ag-model-filter">
+                    <Search />
+                    <input
+                      value={modelQuery}
+                      onChange={(e) => setModelQuery(e.target.value)}
+                      placeholder={`在 ${models.length} 个模型中筛选…`}
+                    />
+                    {modelQuery ? (
+                      <button
+                        type="button"
+                        className="ag-model-filter-clear"
+                        title="清除筛选"
+                        onClick={() => setModelQuery("")}
+                      >
+                        <X />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {models.length === 0 ? (
+                  <div className="ag-empty-inline">
+                    尚未配置模型，可点击右上角「拉取远程模型」或手动输入模型 ID。
+                  </div>
+                ) : filteredModels.length === 0 ? (
+                  <div className="ag-empty-inline">
+                    没有匹配「{modelQuery}」的模型。
+                  </div>
+                ) : (
+                  <div className="ag-model-list">
+                    {filteredModels.map((m) => {
+                      const caps = new Set(m.capabilities || []);
+                      const ctx = formatCtxWindow(m.contextWindow);
+                      const showAlias = Boolean(m.name && m.name !== m.id);
+                      const extraCaps = (m.capabilities || []).filter((c) => c in EXTRA_CAP_LABELS);
+                      return (
+                        <div key={m.id} className="ag-model-row">
+                          <div className="ag-model-row-info">
+                            <div className="ag-model-row-id-line">
+                              <span className="ag-model-row-id" title={m.id}>
+                                {m.id}
+                              </span>
+                              {ctx ? (
+                                <span className="ag-model-ctx" title={`上下文窗口 ${m.contextWindow?.toLocaleString()} tokens`}>
+                                  {ctx}
+                                </span>
+                              ) : null}
+                              {extraCaps.map((c) => (
+                                <span key={c} className="ag-model-extra-tag">
+                                  {EXTRA_CAP_LABELS[c]}
+                                </span>
+                              ))}
+                            </div>
+                            {showAlias ? (
+                              <span className="ag-model-row-name" title={m.name}>
+                                {m.name}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="ag-model-row-caps" aria-label="模型能力开关">
+                            {TOGGLEABLE_CAPS.map((cap) => {
+                              const CapIcon = cap.icon;
+                              const active = caps.has(cap.key);
+                              return (
+                                <button
+                                  key={cap.key}
+                                  type="button"
+                                  className={`ag-cap-pill${active ? " on" : ""}`}
+                                  title={`${cap.title}（点击切换）`}
+                                  aria-pressed={active}
+                                  onClick={() => toggleModelCap(m.id, cap.key)}
+                                >
+                                  <CapIcon />
+                                  <span>{cap.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="ag-model-row-ops">
+                            <button
+                              type="button"
+                              className="s-icon-btn"
+                              title="复制模型 ID"
+                              onClick={() => copyModelId(m.id)}
+                            >
+                              <Copy />
+                            </button>
+                            <button
+                              type="button"
+                              className="s-icon-btn danger"
+                              title={`移除 ${m.id}`}
+                              onClick={() => setModels(models.filter((x) => x.id !== m.id))}
+                            >
+                              <Trash2 />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
-        </div>
-      </Card>
-
-      {settings ? (
-        <Card title="默认对话参数与附加系统提示词">
-          <div className="ag-form-grid">
-            <div className="ag-field">
-              <label>上下文携带轮数</label>
-              <input
-                type="number"
-                min={1}
-                max={100}
-                value={settings.historyTurns}
-                onChange={(e) =>
-                  setSettings({ ...settings, historyTurns: Number(e.target.value) || 12 })
-                }
-              />
-            </div>
-            <div className="ag-field">
-              <label>429 限流自动重试次数</label>
-              <input
-                type="number"
-                min={0}
-                max={20}
-                value={settings.maxRetries}
-                onChange={(e) =>
-                  setSettings({ ...settings, maxRetries: Number(e.target.value) || 0 })
-                }
-              />
-            </div>
-            <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(settings.defaultParams?.thinkingEnabled)}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      defaultParams: {
-                        ...(settings.defaultParams ?? {}),
-                        thinkingEnabled: e.target.checked,
-                      },
-                    })
-                  }
-                />
-                新建会话默认开启深度思考（具体强度按所选供应商 SDK 在输入框下栏切换）
-              </label>
-            </div>
-            <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
-              <label>附加全局系统提示词（会追加到内置工作台提示词之后）</label>
-              <textarea
-                rows={3}
-                value={settings.systemPrompt}
-                onChange={(e) => setSettings({ ...settings, systemPrompt: e.target.value })}
-                placeholder="例如：默认偏好赛璐璐厚涂风格，回答用简洁中文…"
-              />
-            </div>
-          </div>
-          <div style={{ marginTop: 10, display: "flex", justifyContent: "flex-end" }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
-                void saveSettingsPatch({
-                  historyTurns: settings.historyTurns,
-                  maxRetries: settings.maxRetries,
-                  systemPrompt: settings.systemPrompt,
-                  defaultParams: settings.defaultParams,
-                })
-              }
-            >
-              保存对话参数
-            </button>
-          </div>
-        </Card>
+        </section>
       ) : null}
 
-      <Card title="精选工具池开关（共 9 项）">
-        <div className="ag-tool-grid">
-          {tools.map((tool) => (
-            <div key={tool.name} className="ag-tool-opt">
-              <div>
-                <strong>{tool.name}</strong>
-                <p>{tool.description}</p>
+      {/* Tab 2: 对话与提示词 */}
+      {tab === "chat" ? (
+        <div className="ag-tab-scroll">
+          {settings ? (
+            <div className="ag-stack">
+            <Card title="对话行为">
+              <div className="s-row">
+                <div className="s-row-text">
+                  <div className="s-row-label">上下文携带轮数</div>
+                  <div className="s-row-hint">
+                    每次请求附带的历史对话轮数（1–100）。值越大记忆越长，但消耗的 Token 也越多。
+                  </div>
+                </div>
+                <div className="s-row-ctl">
+                  <div className="ag-num-unit">
+                    <input
+                      className="s-number"
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={settings.historyTurns}
+                      onChange={(e) =>
+                        setSettings({ ...settings, historyTurns: Number(e.target.value) || 12 })
+                      }
+                    />
+                    <span>轮</span>
+                  </div>
+                </div>
               </div>
-              <input
-                type="checkbox"
-                checked={!tool.disabled}
-                onChange={() => toggleTool(tool.name, tool.disabled)}
-              />
-            </div>
-          ))}
-        </div>
-      </Card>
 
-      <Card title="自定义子代理（供 Agent 工具派发）">
-        <div className="ag-form-grid">
-          <div className="ag-field">
-            <label>子代理名称</label>
-            <input
-              value={newAgentName}
-              onChange={(e) => setNewAgentName(e.target.value)}
-              placeholder="例如：画师串配比师"
-            />
+              <div className="s-row">
+                <div className="s-row-text">
+                  <div className="s-row-label">429 限流自动重试次数</div>
+                  <div className="s-row-hint">
+                    触发上游速率限制（HTTP 429）或临时抖动时的自动退避重试上限（0–20）。
+                  </div>
+                </div>
+                <div className="s-row-ctl">
+                  <div className="ag-num-unit">
+                    <input
+                      className="s-number"
+                      type="number"
+                      min={0}
+                      max={20}
+                      value={settings.maxRetries}
+                      onChange={(e) =>
+                        setSettings({ ...settings, maxRetries: Number(e.target.value) || 0 })
+                      }
+                    />
+                    <span>次</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="s-row">
+                <div className="s-row-text">
+                  <div className="s-row-label">快速总结模型（超 256K 自动换窗）</div>
+                  <div className="s-row-hint">
+                    当单轮输入 Token 超过 256K 时，自动使用该快速模型总结历史并开启新上下文窗口继续对话；留空则沿用当前对话模型。
+                  </div>
+                </div>
+                <div className="s-row-ctl">
+                  <select
+                    className="ag-select"
+                    style={{ minWidth: 220, maxWidth: 300 }}
+                    value={
+                      settings.quickProviderId && settings.quickModel
+                        ? `${settings.quickProviderId}::${settings.quickModel}`
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (!v) {
+                        setSettings({ ...settings, quickProviderId: "", quickModel: "" });
+                        return;
+                      }
+                      const [pid, ...rest] = v.split("::");
+                      setSettings({
+                        ...settings,
+                        quickProviderId: pid || "",
+                        quickModel: rest.join("::"),
+                      });
+                    }}
+                  >
+                    <option value="">跟随当前对话模型</option>
+                    {configuredProviders.map((p) => (
+                      <optgroup key={p.id} label={p.name}>
+                        {p.models.map((m) => (
+                          <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
+                            {m.name || m.id}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="s-row">
+                <div className="s-row-text">
+                  <div className="s-row-label">新建会话默认开启深度思考</div>
+                  <div className="s-row-hint">
+                    开启后，每次新建对话默认启用推理/思考模式；具体强度可在输入框下栏按所选模型随时切换。
+                  </div>
+                </div>
+                <div className="s-row-ctl">
+                  <Switch
+                    checked={Boolean(settings.defaultParams?.thinkingEnabled)}
+                    onChange={(checked) =>
+                      setSettings({
+                        ...settings,
+                        defaultParams: {
+                          ...(settings.defaultParams ?? {}),
+                          thinkingEnabled: checked,
+                        },
+                      })
+                    }
+                    label="新建会话默认开启深度思考"
+                  />
+                </div>
+              </div>
+            </Card>
+
+            <Card
+              title="附加全局系统提示词"
+              right={<span className="ag-char-count">{settings.systemPrompt.length} 字</span>}
+            >
+              <div className="ag-prompt-wrap">
+                <p className="ag-prompt-hint">
+                  会追加在内置工作台系统提示词之后，适合写明你的画风偏好、语言风格或常用约束。
+                </p>
+                <textarea
+                  className="ag-prompt-area"
+                  rows={5}
+                  value={settings.systemPrompt}
+                  onChange={(e) => setSettings({ ...settings, systemPrompt: e.target.value })}
+                  placeholder="例如：默认偏好赛璐璐厚涂风格，画师串优先推荐日系细腻线条，回答保持简洁中文…"
+                />
+              </div>
+            </Card>
+
+            <div className="ag-save-bar">
+              <span className={`ag-save-hint${chatDirty ? " dirty" : ""}`}>
+                {chatDirty ? "有尚未保存的更改" : "当前配置已保存"}
+              </span>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!chatDirty}
+                onClick={() =>
+                  void saveSettingsPatch({
+                    historyTurns: settings.historyTurns,
+                    maxRetries: settings.maxRetries,
+                    quickProviderId: settings.quickProviderId,
+                    quickModel: settings.quickModel,
+                    systemPrompt: settings.systemPrompt,
+                    defaultParams: settings.defaultParams,
+                  })
+                }
+              >
+                保存对话参数
+              </button>
+            </div>
           </div>
-          <div className="ag-field">
-            <label>适用场景描述</label>
-            <input
-              value={newAgentDesc}
-              onChange={(e) => setNewAgentDesc(e.target.value)}
-              placeholder="擅长分析图库画师并组合权重"
-            />
-          </div>
-          <div className="ag-field" style={{ gridColumn: "1 / -1" }}>
-            <label>专属系统提示词</label>
-            <textarea
-              rows={2}
-              value={newAgentPrompt}
-              onChange={(e) => setNewAgentPrompt(e.target.value)}
-            />
-          </div>
+        ) : (
+          <div className="ag-empty-block">正在读取对话配置…</div>
+        )}
         </div>
-        <div style={{ marginTop: 8, display: "flex", justifyContent: "flex-end" }}>
-          <button type="button" className="mini" onClick={() => void createCustomAgent()}>
-            添加子代理
-          </button>
+      ) : null}
+
+      {/* Tab 3: 精选工具池 */}
+      {tab === "tools" ? (
+        <div className="ag-tab-scroll">
+          <Card
+          title={`工具池开关（已启用 ${stats.enabledTools} / ${stats.totalTools}）`}
+          right={
+            <button
+              type="button"
+              className="mini"
+              disabled={!settings || settings.disabledTools.length === 0}
+              onClick={enableAllTools}
+            >
+              全部启用
+            </button>
+          }
+        >
+          <div className="ag-tool-grid">
+            {tools.map((tool) => {
+              const meta = TOOL_META[tool.name];
+              const Icon = meta?.icon ?? Wrench;
+              const title = meta?.title ?? tool.name;
+              const summary = meta?.summary ?? cleanFallbackDescription(tool.description);
+              const category = meta?.category ?? "扩展";
+              const isOn = !tool.disabled;
+              return (
+                <div key={tool.name} className={`ag-tool-card${isOn ? " on" : " off"}`}>
+                  <div className="ag-tool-icon" aria-hidden="true">
+                    <Icon />
+                  </div>
+                  <div className="ag-tool-main">
+                    <div className="ag-tool-title-row">
+                      <strong>{title}</strong>
+                      <code className="ag-tool-id">{tool.name}</code>
+                      <span className="ag-tool-cat">{category}</span>
+                    </div>
+                    <p className="ag-tool-desc" title={tool.description}>
+                      {summary}
+                    </p>
+                  </div>
+                  <div className="ag-tool-ctl">
+                    <Switch
+                      checked={isOn}
+                      onChange={() => toggleTool(tool.name, tool.disabled)}
+                      label={`切换工具 ${title}`}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
         </div>
-        {customAgents.length > 0 ? (
-          <div className="ag-model-chips" style={{ marginTop: 10 }}>
-            {customAgents.map((a) => (
-              <span key={a.agentType} className="ag-model-chip">
-                <span>{a.name}</span>
+      ) : null}
+
+      {/* Tab 4: 自定义子代理 */}
+      {tab === "agents" ? (
+        <div className="ag-tab-scroll">
+          <div className="ag-stack">
+          <Card title={`已创建子代理（${customAgents.length}）`}>
+            {customAgents.length === 0 ? (
+              <div className="ag-empty-inline" style={{ margin: "12px 0 6px" }}>
+                暂无自定义子代理。在下方创建后，主智能体可通过 Agent 工具按适用场景自动派发。
+              </div>
+            ) : (
+              <div className="ag-agent-list">
+                {customAgents.map((a) => (
+                  <div key={a.agentType} className="ag-agent-card">
+                    <div className="ag-agent-card-head">
+                      <div className="ag-agent-card-title">
+                        <Bot />
+                        <strong>{a.name}</strong>
+                        <code className="ag-tool-id">{a.agentType}</code>
+                      </div>
+                      <button
+                        type="button"
+                        className="s-icon-btn danger"
+                        title={`删除 ${a.name}`}
+                        onClick={() => void deleteCustomAgent(a)}
+                      >
+                        <Trash2 />
+                      </button>
+                    </div>
+                    {a.whenToUse ? <p className="ag-agent-when">{a.whenToUse}</p> : null}
+                    {a.systemPrompt ? (
+                      <pre className="ag-agent-prompt-preview">{a.systemPrompt}</pre>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+
+          <Card title="新建自定义子代理">
+            <div className="ag-agent-form">
+              <div className="ag-form-grid">
+                <div className="ag-field">
+                  <label>子代理名称</label>
+                  <input
+                    value={newAgentName}
+                    onChange={(e) => setNewAgentName(e.target.value)}
+                    placeholder="例如：画师串配比师"
+                  />
+                </div>
+                <div className="ag-field">
+                  <label>适用场景描述</label>
+                  <input
+                    value={newAgentDesc}
+                    onChange={(e) => setNewAgentDesc(e.target.value)}
+                    placeholder="例如：擅长分析图库画师并组合权重"
+                  />
+                </div>
+                <div className="ag-field ag-col-full">
+                  <label>专属系统提示词</label>
+                  <textarea
+                    rows={4}
+                    value={newAgentPrompt}
+                    onChange={(e) => setNewAgentPrompt(e.target.value)}
+                    placeholder="定义该子代理的角色定位、输出格式与专长…"
+                  />
+                </div>
+              </div>
+              <div className="ag-agent-form-foot">
                 <button
                   type="button"
-                  title="删除"
-                  onClick={() =>
-                    void agentApi.deleteCustomAgent(a.agentType).then(() => refreshAll())
-                  }
+                  className="btn btn-primary"
+                  disabled={!newAgentName.trim()}
+                  onClick={() => void createCustomAgent()}
                 >
-                  ×
+                  <Plus />
+                  创建子代理
                 </button>
-              </span>
-            ))}
-          </div>
-        ) : null}
-      </Card>
+              </div>
+            </div>
+          </Card>
+        </div>
+        </div>
+      ) : null}
+
       <RemoteModelsModal
         open={remoteModalOpen}
         providerName={name || selectedProvider?.name || sdk}
@@ -919,6 +1585,6 @@ export function AgentSettingsPanel() {
         onClose={() => setRemoteModalOpen(false)}
         onConfirm={addSelectedRemoteModels}
       />
-    </>
+    </div>
   );
 }

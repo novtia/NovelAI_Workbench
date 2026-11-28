@@ -179,7 +179,7 @@ export function SettingsView() {
                 </button>
               ) : null}
             </header>
-            <div className="s-scroll" key={active}>
+            <div className={`s-scroll${isAgentPage ? " s-scroll-agent" : ""}`} key={active}>
               {isDataPage ? (
                 <DataMaintenancePanel />
               ) : isAgentPage ? (

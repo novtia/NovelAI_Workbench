@@ -734,16 +734,66 @@ impl AgentService {
 
     fn build_history_turns(&self, session_id: &str, exclude_msg_id: &str, limit: usize) -> AppResult<Vec<HistoryTurn>> {
         let loaded = self.store.load_session(session_id)?;
-        let mut msgs: Vec<AgentMessage> = loaded
-            .messages
-            .into_iter()
-            .filter(|m| m.id != exclude_msg_id && (m.role == "user" || m.role == "assistant"))
+        let all_msgs = loaded.messages;
+
+        // 若存在自动总结换窗检查点，从最近一次检查点截断历史，开启干净的新上下文窗口
+        let last_compact_idx = all_msgs.iter().rposition(|m| {
+            m.params
+                .get("compaction")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+
+        let mut turns = Vec::new();
+        let slice: &[AgentMessage] = if let Some(idx) = last_compact_idx {
+            let summary = all_msgs[idx]
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !summary.is_empty() {
+                turns.push(HistoryTurn {
+                    role: "user".into(),
+                    text: Some(
+                        "【上下文已总结并切换新窗口】以下是先前对话的交接摘要，请在此基础上无缝继续当前任务："
+                            .into(),
+                    ),
+                    images: Vec::new(),
+                    thinking_content: None,
+                    timeline: Vec::new(),
+                });
+                turns.push(HistoryTurn {
+                    role: "assistant".into(),
+                    text: Some(summary),
+                    images: Vec::new(),
+                    thinking_content: None,
+                    timeline: Vec::new(),
+                });
+            }
+            &all_msgs[idx + 1..]
+        } else {
+            &all_msgs[..]
+        };
+
+        let mut msgs: Vec<AgentMessage> = slice
+            .iter()
+            .filter(|m| {
+                m.id != exclude_msg_id
+                    && (m.role == "user" || m.role == "assistant")
+                    && !m
+                        .params
+                        .get("compaction")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
+            .cloned()
             .collect();
         let max_msgs = limit.saturating_mul(2);
         if max_msgs > 0 && msgs.len() > max_msgs {
             msgs = msgs.split_off(msgs.len() - max_msgs);
         }
-        let mut turns = Vec::with_capacity(msgs.len());
+        turns.reserve(msgs.len());
         for m in msgs {
             let mut images = Vec::new();
             if m.role == "user" {
@@ -789,6 +839,108 @@ impl AgentService {
         Ok(turns)
     }
 
+    /// 当当前上下文窗口中最近一轮助手输入的 Token 数超过 256K 时，
+    /// 使用设置页配置的「快速模型」自动总结先前对话并写入换窗检查点。
+    async fn maybe_auto_compact_session(&self, session_id: &str) -> AppResult<bool> {
+        const AUTO_COMPACT_INPUT_THRESHOLD: i64 = 256_000;
+
+        let loaded = self.store.load_session(session_id)?;
+        let msgs = &loaded.messages;
+        let start_idx = msgs
+            .iter()
+            .rposition(|m| {
+                m.params
+                    .get("compaction")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(0);
+        let active_slice = &msgs[start_idx..];
+
+        let latest_input_tokens = active_slice
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == "assistant"
+                    && !m
+                        .params
+                        .get("compaction")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
+            .and_then(|m| m.params.get("usage"))
+            .map(|u| {
+                let p = u.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0);
+                let lp = u
+                    .get("last_prompt_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                p.max(lp)
+            })
+            .unwrap_or(0);
+
+        if latest_input_tokens < AUTO_COMPACT_INPUT_THRESHOLD {
+            return Ok(false);
+        }
+
+        let settings = self.store.get_settings()?;
+        let (quick_provider, quick_model) =
+            resolve_quick_provider_and_model(&self.vault, &settings, Some(&loaded.session))?;
+
+        let transcript = build_compaction_transcript(active_slice);
+        if transcript.trim().is_empty() {
+            return Ok(false);
+        }
+
+        let mut quick_params = ModelParamSettings::default();
+        quick_params.thinking_enabled = Some(false);
+        let gen_params = parameters::factory().build("auto".into(), "auto".into(), quick_params);
+        let compact_sys = "\
+你是上下文压缩与交接专家。当前对话输入 Token 已超过 256K，需要压缩历史以便主模型在新上下文窗口中无缝继续。\n\
+请用精炼、结构化的中文输出交接摘要，必须完整保留：\n\
+1. 当前创作主题、角色外貌/身份设定、题材与风格要求；\n\
+2. 用户已明确确认的偏好、规则、修改意见与画师串/UC 约定；\n\
+3. 已完成的提示词卡片、分镜页进度与关键结论；\n\
+4. 当前正在推进或待继续的下一步任务。\n\
+禁止寒暄与客套，直接输出高密度摘要。";
+
+        let compact_req = router::build_chat_request(
+            &quick_provider,
+            &quick_model,
+            format!("请压缩以下对话记录：\n\n{transcript}"),
+            Vec::new(),
+            compact_sys.to_string(),
+            Vec::new(),
+            gen_params,
+        )?;
+
+        match self.provider_engine.run_turn(compact_req, None).await {
+            Ok(turn) => {
+                let summary = turn
+                    .response
+                    .text
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if summary.is_empty() {
+                    return Ok(false);
+                }
+                let params = json!({
+                    "compaction": true,
+                    "model": quick_model,
+                    "provider": quick_provider.name,
+                    "triggerTokens": latest_input_tokens,
+                    "compactedMessages": active_slice.len(),
+                });
+                self.store
+                    .insert_message(session_id, "assistant", Some(&summary), Some(&params))?;
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
     pub async fn send_message(
         self: &Arc<Self>,
         session_id: &str,
@@ -826,6 +978,7 @@ impl AgentService {
                 return Ok((user_msg, assistant_msg));
             }
             NsfwCommand::EnableWithContent(content) => {
+                let _ = self.maybe_auto_compact_session(session_id).await;
                 if !session.llm_params.nsfw_input_mode {
                     let mut next = session.llm_params.clone();
                     next.nsfw_input_mode = true;
@@ -862,6 +1015,8 @@ impl AgentService {
             }
             NsfwCommand::None => {}
         }
+
+        let _ = self.maybe_auto_compact_session(session_id).await;
 
         let via_input_file = session.llm_params.nsfw_input_mode && !prompt.trim().is_empty();
         let user_params = via_input_file.then(|| json!({ "viaInputFile": true }));
@@ -1212,6 +1367,82 @@ fn parse_nsfw_command(prompt: &str) -> NsfwCommand {
         }
     }
     NsfwCommand::None
+}
+
+fn resolve_quick_provider_and_model(
+    vault: &ProvidersVault,
+    settings: &AgentSettings,
+    session: Option<&AgentSession>,
+) -> AppResult<(ModelProvider, String)> {
+    let q_pid = settings.quick_provider_id.trim();
+    let q_model = settings.quick_model.trim();
+    if !q_pid.is_empty() && !q_model.is_empty() {
+        if let Some(p) = vault
+            .list()
+            .into_iter()
+            .find(|p| p.id == q_pid && p.is_configured())
+        {
+            return Ok((p, q_model.to_string()));
+        }
+    }
+    let (p, m, _) = resolve_provider_and_model(vault, settings, session, None)?;
+    Ok((p, m))
+}
+
+fn build_compaction_transcript(msgs: &[AgentMessage]) -> String {
+    const MAX_CHARS: usize = 60_000;
+    let mut parts: Vec<String> = Vec::new();
+    for m in msgs {
+        let role = match m.role.as_str() {
+            "user" => "用户",
+            "assistant" => {
+                if m.params
+                    .get("compaction")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "先前摘要"
+                } else {
+                    "助手"
+                }
+            }
+            _ => continue,
+        };
+        let mut entry = String::new();
+        if let Some(t) = m.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            entry.push_str(t);
+        }
+        if m.role == "assistant" {
+            if let Some(blocks) = m.params.get("blocks").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let tool = b.get("tool").and_then(Value::as_str).unwrap_or("");
+                    if tool == "WritePromptCard" {
+                        if let Some(out) = b.get("output") {
+                            let title = out.get("title").and_then(Value::as_str).unwrap_or("");
+                            let notes = out.get("notes").and_then(Value::as_str).unwrap_or("");
+                            if !title.is_empty() || !notes.is_empty() {
+                                entry.push_str(&format!("\n[提示词卡片：{title}] {notes}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !entry.trim().is_empty() {
+            parts.push(format!("{role}：{entry}"));
+        }
+    }
+    let full = parts.join("\n\n");
+    if full.chars().count() <= MAX_CHARS {
+        return full;
+    }
+    let head: String = full.chars().take(MAX_CHARS / 3).collect();
+    let tail_skip = full.chars().count().saturating_sub((MAX_CHARS * 2) / 3);
+    let tail: String = full.chars().skip(tail_skip).collect();
+    format!("{head}\n\n...（中间较早内容已省略）...\n\n{tail}")
 }
 
 fn resolve_provider_and_model(
