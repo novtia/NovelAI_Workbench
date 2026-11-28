@@ -24,8 +24,10 @@ pub mod fix_tool_call;
 pub mod gallery;
 pub mod media;
 pub mod novelai;
+pub mod prompt_card;
 pub mod prompt_registry;
 pub mod read_image;
+pub mod read_user_input;
 pub mod studio_bridge;
 pub mod todo;
 
@@ -165,6 +167,12 @@ pub trait Tool: Send + Sync {
         Ok(())
     }
 
+    /// Whether this specific invocation can safely execute concurrently with
+    /// sibling concurrency-safe tool calls in the same turn.
+    fn is_concurrency_safe(&self, _input: &serde_json::Value) -> bool {
+        self.spec().concurrency_safe
+    }
+
     fn execute<'a>(&'a self, invocation: ToolInvocation<'a>) -> ToolFuture<'a>;
 }
 
@@ -238,6 +246,13 @@ impl ToolPool {
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.lock().ok()?.get(name).cloned()
+    }
+
+    /// Check whether a specific tool call can safely execute concurrently in a parallel batch.
+    pub fn is_concurrency_safe(&self, name: &str, input: &serde_json::Value) -> bool {
+        self.get(name)
+            .map(|t| t.is_concurrency_safe(input))
+            .unwrap_or(false)
     }
 
     /// Snapshot of all currently-registered tools, ordered by name. Returns

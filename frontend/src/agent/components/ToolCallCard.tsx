@@ -7,8 +7,10 @@ import {
   ChevronRight,
   Compass,
   Eye,
+  FileText,
   HelpCircle,
   Images,
+  LayoutTemplate,
   ListTodo,
   ShoppingBasket,
   Sparkles,
@@ -18,6 +20,7 @@ import type { AssistantBlock } from "@/api/agent";
 import { useAgentStore } from "@/state/agentStore";
 import { useTabs } from "@/state/tabs";
 import { ImageLightbox } from "./ImageLightbox";
+import { parsePromptCard, PromptCardView } from "./PromptCardView";
 
 type ToolBlock = Extract<AssistantBlock, { type: "tool_use" }>;
 
@@ -28,6 +31,8 @@ const TOOL_LABELS: Record<string, string> = {
   GallerySearch: "本地图库检索",
   MediaDanbooru: "Danbooru / 媒体",
   ReadImage: "读取图片",
+  ReadUserInput: "读取用户输入",
+  WritePromptCard: "提示词卡片",
   AskUser: "向你确认",
   TodoList: "任务清单",
   Agent: "子代理任务",
@@ -48,6 +53,10 @@ function toolIcon(tool: string) {
       return <Compass />;
     case "ReadImage":
       return <Eye />;
+    case "ReadUserInput":
+      return <FileText />;
+    case "WritePromptCard":
+      return <LayoutTemplate />;
     case "AskUser":
       return <HelpCircle />;
     case "TodoList":
@@ -86,6 +95,10 @@ function summarize(block: ToolBlock): string {
         String(inp.artwork_id || inp.artist || inp.path || inp.url || inp.blob_hash || "").slice(0, 40);
       return detail ? `${src} · ${detail}` : src;
     }
+    case "ReadUserInput":
+      return String(inp.file || "input.txt");
+    case "WritePromptCard":
+      return String(inp.title || "结构化提示词方案");
     case "Agent":
       return String(inp.description || inp.subagent_type || "执行子任务");
     case "TodoList":
@@ -97,6 +110,7 @@ function summarize(block: ToolBlock): string {
 
 export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolBlock }) {
   const [open, setOpen] = useState(
+    block.tool === "WritePromptCard" ||
     block.tool === "NovelAI" ||
     block.tool === "ReadImage" ||
     block.tool === "TodoList" ||
@@ -136,6 +150,9 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
 
   const studioTabId =
     block.tool === "StudioWorkspace" && typeof outObj?.tabId === "string" ? outObj.tabId : null;
+
+  const promptCard =
+    block.tool === "WritePromptCard" ? parsePromptCard(block.output, block.input) : null;
 
   return (
     <div className={`ag-tool ${block.status}`}>
@@ -204,7 +221,12 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
             </div>
           ) : null}
 
-          {block.output !== undefined && novelAiImages.length === 0 && todoItems.length === 0 ? (
+          {promptCard ? <PromptCardView data={promptCard} /> : null}
+
+          {block.output !== undefined &&
+          !promptCard &&
+          novelAiImages.length === 0 &&
+          todoItems.length === 0 ? (
             <pre className="ag-tool-json">
               {typeof block.output === "string"
                 ? block.output

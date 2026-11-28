@@ -1,18 +1,51 @@
 //! `NovelAI` 工具：直接对接画师串工作台现有的多账号 `GenerationService` 队列。
 //! 生成的图片自动进入工作台后台任务与历史记录，同时返回 `wb://` 协议地址在 Agent 气泡内展示。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::{json, Value};
 
+fn strip_prompt_groups(text: &str) -> String {
+    static ADJ_RE: OnceLock<Regex> = OnceLock::new();
+    static SEP_RE: OnceLock<Regex> = OnceLock::new();
+    static GROUP_RE: OnceLock<Regex> = OnceLock::new();
+    static DUP_COMMA_RE: OnceLock<Regex> = OnceLock::new();
+    static DOT_COMMA_RE: OnceLock<Regex> = OnceLock::new();
+
+    let adj_re = ADJ_RE.get_or_init(|| {
+        Regex::new(r"\]\]\s*§+\s*\[\[#|\]\]\s*\n+\s*\[\[#|\]\]\[\[#").expect("valid adj regex")
+    });
+    let sep_re = SEP_RE.get_or_init(|| Regex::new(r"\s*§+\s*").expect("valid sep regex"));
+    let group_re = GROUP_RE.get_or_init(|| {
+        Regex::new(r"\[\[#[^|\[\]\r\n]+\|(?s:(.*?))\]\]").expect("valid prompt group regex")
+    });
+    let dup_comma = DUP_COMMA_RE.get_or_init(|| Regex::new(r",\s*,+").expect("valid comma regex"));
+    let dot_comma = DOT_COMMA_RE.get_or_init(|| Regex::new(r"\.\s*,").expect("valid dot regex"));
+
+    let mut out = adj_re.replace_all(text, "]], [[#").into_owned();
+    out = sep_re.replace_all(&out, ", ").into_owned();
+    loop {
+        let next = group_re.replace_all(&out, "$1").into_owned();
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    out = dup_comma.replace_all(&out, ", ").into_owned();
+    dot_comma.replace_all(&out, ".").into_owned()
+}
+
 use crate::assets;
+use crate::contexts::agent::ai::agent::tools::read_image::prepare_image_bytes;
 use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::{AppError, AppResult};
 use crate::contexts::gallery::application::GalleryService;
 use crate::contexts::generation::application::GenerationService;
+use crate::kernel::bus::Kernel;
 
 pub const TOOL_NAME: &str = "NovelAI";
 
@@ -20,24 +53,29 @@ pub struct NovelAITool {
     spec: ToolSpec,
     generation: Arc<GenerationService>,
     gallery: Arc<GalleryService>,
+    kernel: Arc<Kernel>,
 }
 
 impl NovelAITool {
-    pub fn new(generation: Arc<GenerationService>, gallery: Arc<GalleryService>) -> Self {
+    pub fn new(
+        generation: Arc<GenerationService>,
+        gallery: Arc<GalleryService>,
+        kernel: Arc<Kernel>,
+    ) -> Self {
         Self {
             spec: ToolSpec {
                 name: TOOL_NAME.into(),
-                description: "使用工作台现有的 NovelAI V5 多账号队列生成图片。任务会自动进入工作台后台队列与历史记录，并返回生成结果图（可直接预览）。支持主提示词、负面词、多角色卡（含坐标）、尺寸、步数、引导、采样器、种子，以及可选自动拼接当前「画师串篮子」。".into(),
+                description: "使用工作台现有的 NovelAI V5 多账号队列生成图片。任务会自动进入工作台后台队列与历史记录，并直接将生成结果图以多模态视觉附件形式返回给模型查看（无需再调用 ReadImage 重复读取刚生成的图）。支持主提示词、负面词、多角色卡（含坐标）、尺寸、步数、引导、采样器、种子，以及可选自动拼接当前「画师串篮子」。".into(),
                 schema: json!({
                     "type": "object",
                     "properties": {
                         "prompt": {
                             "type": "string",
-                            "description": "主体正向提示词（Danbooru 标签 + 简短自然语言）。"
+                            "description": "主体正向提示词（固定死 Tag + 英文自然语言画面/方格行；禁含单格差分动作 Tag、台词原文或 Text:）。"
                         },
                         "uc": {
                             "type": "string",
-                            "description": "负向提示词（留空则沿用工作台默认负向预设）。"
+                            "description": "全局负向提示词（留空沿用工作台默认预设；有对白时勿加 no text）。"
                         },
                         "prepend_basket": {
                             "type": "boolean",
@@ -83,12 +121,18 @@ impl NovelAITool {
                         },
                         "characters": {
                             "type": "array",
-                            "description": "可选角色独立提示词列表。",
+                            "description": "可选角色独立提示词列表（每槽填差分 Tag + 可选英文文字句；严禁任意两槽坐标重叠，彼此间距必须 ≥ 0.15，按画面左右/上下位置关系摆放；非空时自动启用坐标定位）。",
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "prompt": { "type": "string" },
-                                    "uc": { "type": "string" },
+                                    "prompt": {
+                                        "type": "string",
+                                        "description": "该槽差分 Tag + 可选英文文字句（禁写自然语言动作句或未入画外貌）。"
+                                    },
+                                    "uc": {
+                                        "type": "string",
+                                        "description": "角色级负向词（无边框槽或叠加图底图槽追加 border）。"
+                                    },
                                     "x": { "type": "number", "minimum": 0, "maximum": 1 },
                                     "y": { "type": "number", "minimum": 0, "maximum": 1 }
                                 },
@@ -99,10 +143,11 @@ impl NovelAITool {
                     "required": ["prompt"]
                 }),
                 read_only: false,
-                concurrency_safe: false,
+                concurrency_safe: true,
             },
             generation,
             gallery,
+            kernel,
         }
     }
 }
@@ -133,13 +178,14 @@ impl Tool for NovelAITool {
 
     fn execute<'a>(&'a self, invocation: ToolInvocation<'a>) -> ToolFuture<'a> {
         Box::pin(async move {
-            let mut prompt = invocation
-                .input
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let mut prompt = strip_prompt_groups(
+                invocation
+                    .input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim(),
+            );
 
             if invocation
                 .input
@@ -233,12 +279,13 @@ impl Tool for NovelAITool {
                 .get("seed")
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let uc = invocation
-                .input
-                .get("uc")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let uc = strip_prompt_groups(
+                invocation
+                    .input
+                    .get("uc")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
 
             let characters: Vec<Value> = invocation
                 .input
@@ -247,13 +294,16 @@ impl Tool for NovelAITool {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|c| {
-                            let p = c.get("prompt").and_then(Value::as_str)?.trim();
-                            if p.is_empty() {
+                            let p = strip_prompt_groups(c.get("prompt").and_then(Value::as_str)?.trim());
+                            if p.trim().is_empty() {
                                 return None;
                             }
+                            let cuc = strip_prompt_groups(
+                                c.get("uc").and_then(Value::as_str).unwrap_or(""),
+                            );
                             Some(json!({
                                 "prompt": p,
-                                "uc": c.get("uc").and_then(Value::as_str).unwrap_or(""),
+                                "uc": cuc,
                                 "x": c.get("x").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
                                 "y": c.get("y").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
                             }))
@@ -307,22 +357,31 @@ impl Tool for NovelAITool {
                             .as_array()
                             .cloned()
                             .unwrap_or_default();
-                        let images: Vec<Value> = items
-                            .iter()
-                            .filter_map(|it| {
-                                let hash = it["blobHash"].as_str()?;
-                                Some(json!({
-                                    "blobHash": hash,
-                                    "url": format!("{}/blobs/{hash}", assets::base()),
-                                    "width": it["width"],
-                                    "height": it["height"],
-                                }))
-                            })
-                            .collect();
-                        let mut res = ToolResult::ok(json!({
+                        let mut images: Vec<Value> = Vec::new();
+                        let mut atts = Vec::new();
+                        for it in &items {
+                            let Some(hash) = it["blobHash"].as_str() else {
+                                continue;
+                            };
+                            images.push(json!({
+                                "blobHash": hash,
+                                "url": format!("{}/blobs/{hash}", assets::base()),
+                                "width": it["width"],
+                                "height": it["height"],
+                            }));
+                            if let Some(p) = self.kernel.blobs.find(hash) {
+                                if let Ok(raw) = std::fs::read(&p) {
+                                    if let Ok((att, _, _)) = prepare_image_bytes(&raw) {
+                                        atts.push(att);
+                                    }
+                                }
+                            }
+                        }
+                        let payload = json!({
                             "jobId": job_id,
                             "status": "done",
                             "images": images,
+                            "attachedToVision": !atts.is_empty(),
                             "model": model,
                             "width": width,
                             "height": height,
@@ -330,7 +389,12 @@ impl Tool for NovelAITool {
                             "sampler": sampler,
                             "scale": scale,
                             "prompt": prompt,
-                        }));
+                        });
+                        let mut res = if atts.is_empty() {
+                            ToolResult::ok(payload)
+                        } else {
+                            ToolResult::ok_with_images(payload, atts)
+                        };
                         res.metadata = Some(json!({
                             "kind": "novelai",
                             "jobId": job_id,

@@ -722,7 +722,7 @@ fn agent_tool_spec() -> ToolSpec {
             "required": []
         }),
         read_only: false,
-        concurrency_safe: false,
+        concurrency_safe: true,
     }
 }
 

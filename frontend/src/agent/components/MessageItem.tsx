@@ -288,6 +288,40 @@ export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessag
           {msg.text ? <ChatMarkdown text={msg.text} /> : null}
         </>
       )}
+
+      {(() => {
+        const u = msg.params?.usage;
+        const t = msg.params?.timing;
+        const inp = typeof u?.prompt_tokens === "number" ? u.prompt_tokens : 0;
+        const out = typeof u?.completion_tokens === "number" ? u.completion_tokens : 0;
+        const cache = typeof u?.cache_read_tokens === "number" ? u.cache_read_tokens : 0;
+        const ttftMs = typeof t?.ttft_ms === "number" && t.ttft_ms >= 0 ? t.ttft_ms : null;
+        const tps = typeof t?.tps === "number" && t.tps > 0 ? t.tps : null;
+        if (inp <= 0 && out <= 0 && ttftMs === null && tps === null) return null;
+        const pct = inp > 0 && cache > 0 ? Math.min(100, Math.round((cache / inp) * 100)) : null;
+        const ttftLabel =
+          ttftMs === null
+            ? null
+            : ttftMs < 1000
+              ? `${Math.round(ttftMs)}ms`
+              : `${(ttftMs / 1000).toFixed(2)}s`;
+        const parts: string[] = [];
+        if (ttftLabel) parts.push(`首字 ${ttftLabel}`);
+        if (tps !== null) parts.push(`${tps.toFixed(1)} tok/s`);
+        if (inp > 0) parts.push(`输入 ${inp.toLocaleString()}`);
+        if (out > 0) parts.push(`输出 ${out.toLocaleString()}`);
+        if (cache > 0) parts.push(`缓存 ${cache.toLocaleString()}${pct !== null ? ` (${pct}%)` : ""}`);
+        return (
+          <div className="ag-msg-usage">
+            {parts.map((p, idx) => (
+              <span key={idx}>
+                {idx > 0 ? "· " : ""}
+                {p}
+              </span>
+            ))}
+          </div>
+        );
+      })()}
     </div>
   );
 });

@@ -1,7 +1,7 @@
 //! Agent 应用服务：装配工具池、多供应商引擎、会话流式调度与子代理宿主。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{json, Value};
@@ -25,8 +25,10 @@ use super::ai::agent::tools::fix_tool_call::FixToolCallTool;
 use super::ai::agent::tools::gallery::GallerySearchTool;
 use super::ai::agent::tools::media::MediaDanbooruTool;
 use super::ai::agent::tools::novelai::NovelAITool;
+use super::ai::agent::tools::prompt_card::PromptCardTool;
 use super::ai::agent::tools::prompt_registry::{PromptAnswer, PromptAnswerItem, PromptRegistry};
 use super::ai::agent::tools::read_image::ReadImageTool;
+use super::ai::agent::tools::read_user_input::{write_user_input, ReadUserInputTool};
 use super::ai::agent::tools::studio_bridge::{StudioRpcRegistry, StudioWorkspaceTool};
 use super::ai::agent::tools::todo::TodoListTool;
 use super::ai::agent::tools::{
@@ -73,6 +75,7 @@ pub struct AgentService {
     pub app: Arc<RwLock<Option<AppHandle>>>,
     pub kernel: Arc<Kernel>,
     pub settings: Arc<SettingsService>,
+    input_root: PathBuf,
     aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
@@ -285,12 +288,19 @@ impl AgentService {
         let prompt_registry = Arc::new(PromptRegistry::new());
         let studio_rpc = Arc::new(StudioRpcRegistry::new());
 
+        let input_root = data_dir.join("agent_inputs");
         let tools = Arc::new(ToolPool::new());
-        // 1-4: 保留自 MoyanAgent 的交互/任务/修正/生图工具
+        // 1-6: 交互/任务/修正/读取用户输入/结构化提示词卡片/生图工具
+        tools.register(ReadUserInputTool::new(input_root.clone()));
+        tools.register(PromptCardTool::new());
         tools.register(AskUserTool::new(prompt_registry.clone()));
         tools.register_todo_list(TodoListTool::new());
         tools.register(FixToolCallTool::new());
-        tools.register(NovelAITool::new(generation, gallery.clone()));
+        tools.register(NovelAITool::new(
+            generation,
+            gallery.clone(),
+            kernel.clone(),
+        ));
         // 5-8: 画师串工作台专属工具
         tools.register(StudioWorkspaceTool::new(studio_rpc.clone()));
         tools.register(ArtistBasketTool::new(
@@ -347,6 +357,7 @@ impl AgentService {
             app,
             kernel,
             settings,
+            input_root,
             aborts: Mutex::new(HashMap::new()),
         };
         svc.sync_runtime_config();
@@ -756,9 +767,20 @@ impl AgentService {
             } else {
                 Vec::new()
             };
+            let text = if m.role == "user"
+                && m.params
+                    .get("viaInputFile")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                && m.text.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            {
+                Some("用户的输入已写入 input.txt，请调用 `ReadUserInput` 工具读取。".to_string())
+            } else {
+                m.text
+            };
             turns.push(HistoryTurn {
                 role: m.role,
-                text: m.text,
+                text,
                 images,
                 thinking_content,
                 timeline,
@@ -774,10 +796,78 @@ impl AgentService {
         attachment_ids: &[String],
     ) -> AppResult<(AgentMessage, AgentMessage)> {
         self.sync_network_proxy();
-        let session = self.store.get_session(session_id)?;
+        let mut session = self.store.get_session(session_id)?;
+
+        match parse_nsfw_command(prompt) {
+            NsfwCommand::EnableOnly => {
+                if !session.llm_params.nsfw_input_mode {
+                    let mut next = session.llm_params.clone();
+                    next.nsfw_input_mode = true;
+                    let _ = self
+                        .store
+                        .update_session_model(session_id, None, None, None, Some(&next));
+                }
+                let user_msg = self.store.insert_message(session_id, "user", Some(prompt), None)?;
+                let reply = "已开启 `/NSFW` 文件阅读对话模式：后续本对话中的输入将自动写入 `input.txt`，并由模型调用 `ReadUserInput` 工具读取。输入 `/NSFW off` 或 `/normal` 可随时关闭。";
+                let assistant_msg = self.store.insert_message(session_id, "assistant", Some(reply), None)?;
+                return Ok((user_msg, assistant_msg));
+            }
+            NsfwCommand::DisableOnly => {
+                if session.llm_params.nsfw_input_mode {
+                    let mut next = session.llm_params.clone();
+                    next.nsfw_input_mode = false;
+                    let _ = self
+                        .store
+                        .update_session_model(session_id, None, None, None, Some(&next));
+                }
+                let user_msg = self.store.insert_message(session_id, "user", Some(prompt), None)?;
+                let reply = "已关闭 `/NSFW` 文件阅读对话模式，已恢复普通直接对话模式。";
+                let assistant_msg = self.store.insert_message(session_id, "assistant", Some(reply), None)?;
+                return Ok((user_msg, assistant_msg));
+            }
+            NsfwCommand::EnableWithContent(content) => {
+                if !session.llm_params.nsfw_input_mode {
+                    let mut next = session.llm_params.clone();
+                    next.nsfw_input_mode = true;
+                    if let Ok(updated) = self
+                        .store
+                        .update_session_model(session_id, None, None, None, Some(&next))
+                    {
+                        session = updated;
+                    } else {
+                        session.llm_params.nsfw_input_mode = true;
+                    }
+                }
+                let user_params = json!({
+                    "viaInputFile": true,
+                    "inputFileContent": content,
+                });
+                let user_msg = self.store.insert_message(
+                    session_id,
+                    "user",
+                    Some(prompt),
+                    Some(&user_params),
+                )?;
+                if !attachment_ids.is_empty() {
+                    self.store
+                        .bind_attachments_to_message(attachment_ids, &user_msg.id)?;
+                }
+                if session.title == "新对话" {
+                    let short: String = content.trim().chars().take(18).collect();
+                    if !short.is_empty() {
+                        let _ = self.store.rename_session(session_id, &short);
+                    }
+                }
+                return self.run_turn_for_user_message(session_id, &user_msg.id).await;
+            }
+            NsfwCommand::None => {}
+        }
+
+        let via_input_file = session.llm_params.nsfw_input_mode && !prompt.trim().is_empty();
+        let user_params = via_input_file.then(|| json!({ "viaInputFile": true }));
         let user_msg = self
             .store
-            .insert_message(session_id, "user", Some(prompt), None)?;
+            .insert_message(session_id, "user", Some(prompt), user_params.as_ref())?;
         if !attachment_ids.is_empty() {
             self.store
                 .bind_attachments_to_message(attachment_ids, &user_msg.id)?;
@@ -835,10 +925,31 @@ impl AgentService {
             format!("{}\n\n{}", settings.system_prompt.trim(), session.system_prompt.trim())
         };
 
+        let raw_user_text = user_msg.text.clone().unwrap_or_default();
+        let via_input_file = user_msg
+            .params
+            .get("viaInputFile")
+            .and_then(Value::as_bool)
+            .unwrap_or(session.llm_params.nsfw_input_mode);
+        let file_content = user_msg
+            .params
+            .get("inputFileContent")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| raw_user_text.clone());
+
+        let prompt_for_model = if via_input_file && !file_content.trim().is_empty() {
+            let _ = write_user_input(&self.input_root, session_id, &file_content)?;
+            "用户的最新输入已写入 input.txt。请先调用 `ReadUserInput` 工具读取 input.txt 中的完整内容，再根据读取到的内容进行回复或执行任务。"
+                .to_string()
+        } else {
+            raw_user_text
+        };
+
         let chat_request = router::build_chat_request(
             &provider,
             &model_id,
-            user_msg.text.clone().unwrap_or_default(),
+            prompt_for_model.clone(),
             attachments,
             combined_sys.clone(),
             history,
@@ -867,14 +978,50 @@ impl AgentService {
             session_id.to_string(),
             user_message_id.to_string(),
         ));
-        let on_text_delta = make_stream_text_cb(emitter.clone(), blocks.clone());
-        let on_tool_event = make_tool_event_cb(
+        let turn_started = std::time::Instant::now();
+        let first_token_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+
+        let inner_text_cb = make_stream_text_cb(emitter.clone(), blocks.clone());
+        let ttft_for_text = first_token_ms.clone();
+        let on_text_delta: TextDeltaCallback = Arc::new(move |delta| {
+            let has_content = delta
+                .text
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+                || delta
+                    .thinking
+                    .as_deref()
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+            if has_content {
+                if let Ok(mut g) = ttft_for_text.lock() {
+                    if g.is_none() {
+                        *g = Some(turn_started.elapsed().as_millis() as u64);
+                    }
+                }
+            }
+            inner_text_cb(delta);
+        });
+
+        let inner_tool_cb = make_tool_event_cb(
             self.app.clone(),
             session_id.to_string(),
             user_message_id.to_string(),
             blocks.clone(),
             Some(emitter.clone()),
         );
+        let ttft_for_tool = first_token_ms.clone();
+        let on_tool_event: ToolEventCallback = Arc::new(move |evt| {
+            if matches!(evt, MessageEvent::ToolUse { .. }) {
+                if let Ok(mut g) = ttft_for_tool.lock() {
+                    if g.is_none() {
+                        *g = Some(turn_started.elapsed().as_millis() as u64);
+                    }
+                }
+            }
+            inner_tool_cb(evt);
+        });
 
         self.emit(
             "agent://status",
@@ -886,7 +1033,7 @@ impl AgentService {
         let mcp = self.mcp.clone();
         let sid = session_id.to_string();
         let uid = user_message_id.to_string();
-        let prompt_text = user_msg.text.clone().unwrap_or_default();
+        let prompt_text = prompt_for_model;
         let parent_sys = (!combined_sys.trim().is_empty()).then_some(combined_sys);
 
         let handle = tokio::spawn(async move {
@@ -949,10 +1096,25 @@ impl AgentService {
                     .or_else(|| run_res.thinking_content.clone())
                     .filter(|s| !s.trim().is_empty());
                 let timeline = restore_timeline_from_blocks(&final_blocks);
+                let total_ms = turn_started.elapsed().as_millis() as u64;
+                let ttft_ms = first_token_ms.lock().ok().and_then(|g| *g);
+                let completion_tokens = run_res.usage.completion_tokens.unwrap_or(0);
+                let tps = if completion_tokens > 0 && total_ms > 0 {
+                    let gen_ms = total_ms.saturating_sub(ttft_ms.unwrap_or(0));
+                    let denom_ms = if gen_ms >= 50 { gen_ms } else { total_ms };
+                    Some(((completion_tokens as f64 / (denom_ms as f64 / 1000.0)) * 10.0).round() / 10.0)
+                } else {
+                    None
+                };
                 let mut params = json!({
                     "model": model_id,
                     "provider": provider.name,
                     "usage": run_res.usage,
+                    "timing": {
+                        "ttft_ms": ttft_ms,
+                        "total_ms": total_ms,
+                        "tps": tps,
+                    },
                     "blocks": final_blocks,
                     "timeline": timeline,
                 });
@@ -1014,6 +1176,42 @@ impl AgentService {
             }
         }
     }
+}
+
+enum NsfwCommand {
+    None,
+    EnableOnly,
+    DisableOnly,
+    EnableWithContent(String),
+}
+
+fn parse_nsfw_command(prompt: &str) -> NsfwCommand {
+    let trimmed = prompt.trim();
+    if trimmed.eq_ignore_ascii_case("/normal") {
+        return NsfwCommand::DisableOnly;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "/nsfw" {
+        return NsfwCommand::EnableOnly;
+    }
+    if lower.starts_with("/nsfw") {
+        let rest = &trimmed[5..];
+        if rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+            let arg = rest.trim();
+            if arg.is_empty()
+                || arg.eq_ignore_ascii_case("on")
+                || arg == "开"
+                || arg == "开启"
+            {
+                return NsfwCommand::EnableOnly;
+            }
+            if arg.eq_ignore_ascii_case("off") || arg == "关" || arg == "关闭" {
+                return NsfwCommand::DisableOnly;
+            }
+            return NsfwCommand::EnableWithContent(arg.to_string());
+        }
+    }
+    NsfwCommand::None
 }
 
 fn resolve_provider_and_model(

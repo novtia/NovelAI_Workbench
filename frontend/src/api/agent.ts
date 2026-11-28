@@ -9,6 +9,7 @@ export type ModelParamSettings = {
   thinkingEnabled?: boolean | null;
   thinkingEffort?: string | null;
   persona?: string | null;
+  nsfwInputMode?: boolean;
 };
 
 export type ModelServiceModel = {
@@ -133,6 +134,14 @@ export type AgentMessage = {
       prompt_tokens?: number | null;
       completion_tokens?: number | null;
       total_tokens?: number | null;
+      last_prompt_tokens?: number | null;
+      cache_read_tokens?: number | null;
+      cache_creation_tokens?: number | null;
+    };
+    timing?: {
+      ttft_ms?: number | null;
+      total_ms?: number | null;
+      tps?: number | null;
     };
     interrupted?: boolean;
     cancelled?: boolean;

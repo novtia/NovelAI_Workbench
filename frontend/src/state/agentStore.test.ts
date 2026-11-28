@@ -65,5 +65,36 @@ describe("StudioWorkspace RPC bridge", () => {
 
     const readBack = await handleStudioRpc({ requestId: "req-2", action: "get" });
     expect(readBack.hasOpenStudioTab).toBe(true);
+    expect(readBack.tabId).toBe(tabId);
+    expect(readBack.isActiveTabStudio).toBe(true);
+  });
+
+  it("reads the user-selected studio tab even with multiple studio tabs or after switching away", async () => {
+    const { openTab, activateTab } = useTabs.getState();
+    const tabA = openTab("studio");
+    await handleStudioRpc({ requestId: "a-1", action: "update", prompt: "prompt A" });
+
+    const tabB = openTab("studio");
+    await handleStudioRpc({ requestId: "b-1", action: "update", prompt: "prompt B" });
+
+    // 当前选中 tabB → 读取 tabB
+    const readB = await handleStudioRpc({ requestId: "get-b", action: "get" });
+    expect(readB.tabId).toBe(tabB);
+    expect((readB.form as { prompt: string }).prompt).toBe("prompt B");
+
+    // 切到非生图室标签（如 gallery）→ 仍应读取最近选中的 tabB，而不是第一个 tabA
+    const galleryTab = openTab("gallery");
+    activateTab(galleryTab);
+    const readAfterSwitch = await handleStudioRpc({ requestId: "get-recent", action: "get" });
+    expect(readAfterSwitch.tabId).toBe(tabB);
+    expect(readAfterSwitch.isActiveTabStudio).toBe(false);
+    expect((readAfterSwitch.form as { prompt: string }).prompt).toBe("prompt B");
+
+    // 重新选中 tabA → 读取 tabA
+    activateTab(tabA);
+    const readA = await handleStudioRpc({ requestId: "get-a", action: "get" });
+    expect(readA.tabId).toBe(tabA);
+    expect(readA.isActiveTabStudio).toBe(true);
+    expect((readA.form as { prompt: string }).prompt).toBe("prompt A");
   });
 });

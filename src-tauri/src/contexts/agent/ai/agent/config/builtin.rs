@@ -23,16 +23,19 @@ pub fn builtin_definitions() -> Vec<AgentDefinition> {
 }
 
 fn general_purpose() -> AgentDefinition {
-    let mut d = AgentDefinition::builtin(AGENT_GENERAL_PURPOSE, prompts::GENERAL_PURPOSE_PROMPT);
+    let mut d =
+        AgentDefinition::builtin(AGENT_GENERAL_PURPOSE, prompts::general_purpose_prompt());
     d.when_to_use = prompts::GENERAL_PURPOSE_WHEN_TO_USE.into();
     d.tools = vec!["*".into()];
     d
 }
 
 fn chat() -> AgentDefinition {
-    let mut d = AgentDefinition::builtin(AGENT_CHAT, prompts::CHAT_PROMPT);
+    let mut d = AgentDefinition::builtin(AGENT_CHAT, prompts::chat_prompt());
     d.when_to_use = prompts::CHAT_WHEN_TO_USE.into();
     d.tools = vec![
+        "ReadUserInput".into(),
+        "WritePromptCard".into(),
         "AskUser".into(),
         "NovelAI".into(),
         "StudioWorkspace".into(),
@@ -43,7 +46,7 @@ fn chat() -> AgentDefinition {
 }
 
 fn plan() -> AgentDefinition {
-    let mut d = AgentDefinition::builtin(AGENT_PLAN, prompts::PLAN_PROMPT);
+    let mut d = AgentDefinition::builtin(AGENT_PLAN, prompts::plan_prompt());
     d.when_to_use = prompts::PLAN_WHEN_TO_USE.into();
     d.tools = vec!["*".into()];
     d.disallowed_tools = read_only_deny();

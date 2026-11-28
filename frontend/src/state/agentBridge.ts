@@ -6,6 +6,7 @@ import { generationApi } from "@/api";
 import {
   applySizeToForm,
   defaultChar,
+  extractArtistGroup,
   formToPayload,
   persistDraft,
   queryKeys,
@@ -23,6 +24,7 @@ type StudioRpcPayload = {
   requestId: string;
   action: "get" | "update" | "generate";
   open_studio?: boolean;
+  tab_id?: string;
   prompt?: string;
   uc?: string;
   characters?: Array<{
@@ -50,10 +52,35 @@ type StudioRpcPayload = {
   useCoords?: boolean;
 };
 
-function resolveStudioTabId(openIfMissing: boolean, focusTab: boolean): string | null {
-  const { tabs, activeId, activateTab, openTab } = useTabs.getState();
+function resolveStudioTabId(
+  openIfMissing: boolean,
+  focusTab: boolean,
+  explicitTabId?: string,
+): string | null {
+  const { tabs, activeId, lastStudioTabId, activateTab, openTab } = useTabs.getState();
+
+  if (explicitTabId) {
+    const targeted = tabs.find((t) => t.id === explicitTabId && t.view === "studio");
+    if (targeted) {
+      if (focusTab && targeted.id !== activeId) activateTab(targeted.id);
+      return targeted.id;
+    }
+  }
+
+  // 1. 始终优先使用用户当前选中的标签窗口（只要它是生图室）
   const active = tabs.find((t) => t.id === activeId);
   if (active?.view === "studio") return active.id;
+
+  // 2. 若当前停留在其他视图（如图库/历史），回退到用户最近一次选中的生图室标签窗口
+  if (lastStudioTabId) {
+    const recent = tabs.find((t) => t.id === lastStudioTabId && t.view === "studio");
+    if (recent) {
+      if (focusTab) activateTab(recent.id);
+      return recent.id;
+    }
+  }
+
+  // 3. 兜底查找已有生图室标签
   const existing = tabs.find((t) => t.view === "studio");
   if (existing) {
     if (focusTab) activateTab(existing.id);
@@ -63,21 +90,46 @@ function resolveStudioTabId(openIfMissing: boolean, focusTab: boolean): string |
   return openTab("studio");
 }
 
+/** 返回当前选中的生图室标签表单（优先级：当前选中标签 → 最近选中的生图室标签 → 首个生图室标签）。 */
+export function getSelectedStudioForm(): StudioForm | null {
+  const tabId = resolveStudioTabId(false, false);
+  if (!tabId) return null;
+  return useStudioStore.forTab(tabId).getState().form;
+}
+
 export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record<string, unknown>> {
   const openStudio = payload.open_studio !== false;
   if (payload.action === "get") {
-    const tabId = resolveStudioTabId(false, false);
+    const { tabs, activeId } = useTabs.getState();
+    const active = tabs.find((t) => t.id === activeId);
+    const studioTabCount = tabs.filter((t) => t.view === "studio").length;
+    const tabId = resolveStudioTabId(false, false, payload.tab_id);
     if (!tabId) {
       return {
         hasOpenStudioTab: false,
+        isActiveTabStudio: false,
+        activeTabId: activeId,
+        activeTabView: active?.view ?? "gallery",
+        studioTabCount,
         note: "当前没有打开「生图室」标签页；调用 update 时可自动新建并填入。",
       };
     }
     const form = useStudioStore.forTab(tabId).getState().form;
-    return { hasOpenStudioTab: true, tabId, form };
+    const artistGroup = extractArtistGroup(form.prompt);
+    return {
+      hasOpenStudioTab: true,
+      tabId,
+      isActiveTabStudio: tabId === activeId,
+      activeTabId: activeId,
+      activeTabView: active?.view ?? "gallery",
+      studioTabCount,
+      artistGroup,
+      currentUc: form.uc,
+      form,
+    };
   }
 
-  const tabId = resolveStudioTabId(true, openStudio);
+  const tabId = resolveStudioTabId(true, openStudio, payload.tab_id);
   if (!tabId) throw new Error("无法定位或创建生图室标签页");
 
   if (payload.action === "update") {

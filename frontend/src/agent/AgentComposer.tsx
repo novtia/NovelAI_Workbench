@@ -264,6 +264,28 @@ export function AgentComposer() {
             ))}
           </select>
 
+          {activeSession?.llmParams?.nsfwInputMode ? (
+            <button
+              type="button"
+              className="mini"
+              style={{
+                borderColor: "var(--zhu)",
+                color: "var(--zhu)",
+                fontFamily: "var(--mono)",
+                fontSize: 10.5,
+                padding: "2px 6px",
+              }}
+              title="已开启 /NSFW 文件阅读模式（点击退出）"
+              onClick={() =>
+                void updateModel({
+                  llmParams: { ...(activeSession.llmParams || {}), nsfwInputMode: false },
+                })
+              }
+            >
+              /NSFW ×
+            </button>
+          ) : null}
+
           {thinkingSpec.mode !== "none" ? (
             <div className={`ag-think-group${thinkingOn ? " active" : ""}`}>
               <button

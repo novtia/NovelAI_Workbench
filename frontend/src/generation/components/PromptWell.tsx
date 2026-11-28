@@ -16,13 +16,16 @@ import {
   filterArtistNames,
   formatWeight,
   parseWeightInput,
+  PROMPT_GROUP_PRESETS,
   stepWeight,
   stripMutedArtists,
+  stripPromptGroups,
   suggestQueryFromSegment,
   tagKey,
   tokenFillPercent,
   estimateTokens,
   TOKEN_LIMIT,
+  wrapRangeWithGroup,
 } from "@/data";
 import { useSettings } from "@/state/settingsStore";
 import { armArtistLibrary, useArtistHover, useArtistLibrary, useArtistPreviews } from "@/ui/ArtistHover";
@@ -36,11 +39,15 @@ import {
   deleteSelection,
   ensureEnd,
   getCaretOffset,
+  getSelectionRangeOffsets,
+  groupName,
+  groupOf,
   insertPlainText,
   needsRender,
   offsetAfterNode,
   offsetBeforeNode,
   refreshEmpty,
+  renameGroupEl,
   revealCaret,
   scrollParentOf,
   segmentBeforeCaret,
@@ -49,9 +56,18 @@ import {
   setCaretOffset,
   setCardMuted,
   setCardWeight,
+  unwrapGroupEl,
 } from "@/ui/promptDom";
 
 type Suggest = { items: string[]; index: number; left: number; top?: number; bottom?: number };
+type GroupMenu = {
+  x: number;
+  y: number;
+  selection: { start: number; end: number } | null;
+  groupEl: HTMLElement | null;
+  groupTitle: string;
+  mode: "create" | "rename";
+};
 type Snap = { v: string; c: number };
 
 const SUGGEST_W = 260;
@@ -93,6 +109,10 @@ export function PromptWell({
   const [sug, setSug] = useState<Suggest | null>(null);
   const sugRef = useRef(sug);
   sugRef.current = sug;
+  const [groupMenu, setGroupMenu] = useState<GroupMenu | null>(null);
+  const [groupInput, setGroupInput] = useState("");
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuInputRef = useRef<HTMLInputElement>(null);
 
   const el = () => rootRef.current!;
 
@@ -473,11 +493,88 @@ export function PromptWell({
       return;
     }
     if (t === e.currentTarget) el().focus({ preventScroll: true });
+    const ungroupBtn = t.closest<HTMLElement>("button.pg-ungroup");
+    if (ungroupBtn) {
+      const gEl = ungroupBtn.closest<HTMLElement>(".prompt-group");
+      if (gEl) applyUngroup(gEl);
+      return;
+    }
+  }
+
+  useEffect(() => {
+    if (!groupMenu) return;
+    window.setTimeout(() => menuInputRef.current?.focus(), 0);
+    const onDocDown = (ev: globalThis.MouseEvent) => {
+      if (menuRef.current?.contains(ev.target as Node)) return;
+      setGroupMenu(null);
+    };
+    const onKey = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key === "Escape") setGroupMenu(null);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [groupMenu]);
+
+  function applyNewGroup(name: string) {
+    const sel = groupMenu?.selection;
+    if (!sel) return;
+    const s = serializeNode(el());
+    const next = wrapRangeWithGroup(s, sel.start, sel.end, name);
+    setGroupMenu(null);
+    if (next.text === s) return;
+    el().focus({ preventScroll: true });
+    rebuild(next.text, next.caret);
+    emit(false);
+  }
+
+  function applyRenameGroup(name: string) {
+    const gEl = groupMenu?.groupEl;
+    setGroupMenu(null);
+    if (!gEl || !el().contains(gEl)) return;
+    renameGroupEl(gEl, name);
+    emit(false);
+  }
+
+  function applyUngroup(gEl: HTMLElement | null) {
+    setGroupMenu(null);
+    if (!gEl || !el().contains(gEl)) return;
+    const at = offsetBeforeNode(el(), gEl);
+    unwrapGroupEl(gEl);
+    emit(false);
+    if (document.activeElement === el()) setCaretOffset(el(), at);
+  }
+
+  function onContextMenu(e: MouseEvent<HTMLDivElement>) {
+    if (lockedRef.current) return;
+    const root = el();
+    const sel = getSelectionRangeOffsets(root);
+    const hitGroup = groupOf(root, e.target as Node);
+    if (!sel && !hitGroup) return;
+    e.preventDefault();
+    setSug(null);
+    const menuW = 248;
+    const menuH = 210;
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+    const title = hitGroup ? groupName(hitGroup) : "";
+    setGroupInput(sel ? "" : title);
+    setGroupMenu({
+      x,
+      y,
+      selection: sel,
+      groupEl: hitGroup,
+      groupTitle: title,
+      mode: sel ? "create" : "rename",
+    });
   }
 
   function onMouseDown(e: MouseEvent<HTMLDivElement>) {
-    // 点加减不能抢走编辑器的焦点和光标。
-    if ((e.target as HTMLElement).closest("button.ac-btn, button.ac-del, .ac-name")) e.preventDefault();
+    // 点加减或取消分组按钮不能抢走编辑器的焦点和光标。
+    if ((e.target as HTMLElement).closest("button.ac-btn, button.ac-del, .ac-name, button.pg-ungroup")) e.preventDefault();
     else setSug(null);
   }
 
@@ -556,6 +653,7 @@ export function PromptWell({
         onInput={onInput}
         onKeyDown={onKeyDown}
         onClick={onClick}
+        onContextMenu={onContextMenu}
         onMouseDown={onMouseDown}
         onFocus={onFocus}
         onMouseUp={onMouseUp}
@@ -607,13 +705,75 @@ export function PromptWell({
           </div>,
           document.body,
         )}
+      {groupMenu &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="pg-ctx"
+            role="menu"
+            style={{ left: groupMenu.x, top: groupMenu.y }}
+          >
+            <div className="pg-ctx-title">
+              {groupMenu.mode === "create" ? "将选中提示词设为分组" : `编辑分组「${groupMenu.groupTitle}」`}
+            </div>
+            <form
+              className="pg-ctx-form"
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                const name = groupInput.trim();
+                if (!name) return;
+                if (groupMenu.mode === "create") applyNewGroup(name);
+                else applyRenameGroup(name);
+              }}
+            >
+              <input
+                ref={menuInputRef}
+                type="text"
+                className="pg-ctx-input"
+                placeholder={groupMenu.mode === "create" ? "输入分组名（如：画师串）" : "输入新分组名"}
+                value={groupInput}
+                onChange={(ev) => setGroupInput(ev.target.value)}
+              />
+              <button type="submit" className="pg-ctx-ok" disabled={!groupInput.trim()}>
+                确定
+              </button>
+            </form>
+            <div className="pg-ctx-presets">
+              {PROMPT_GROUP_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className="pg-ctx-chip"
+                  onClick={() => {
+                    if (groupMenu.mode === "create") applyNewGroup(preset);
+                    else applyRenameGroup(preset);
+                  }}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            {groupMenu.groupEl ? (
+              <div className="pg-ctx-foot">
+                <button
+                  type="button"
+                  className="pg-ctx-danger"
+                  onClick={() => applyUngroup(groupMenu.groupEl)}
+                >
+                  取消「{groupMenu.groupTitle}」分组
+                </button>
+              </div>
+            ) : null}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
 
 /** 只统计传进来的这一个输入框；悬停显示它自己占用的 token。 */
 export const TokenBar = memo(function TokenBar({ text, label }: { text: string; label?: string }) {
-  const sent = stripMutedArtists(text);
+  const sent = stripPromptGroups(stripMutedArtists(text));
   const n = estimateTokens(sent);
   const warn = useSettings((s) => s.generation.tokenWarn) && n > TOKEN_LIMIT;
   const tip = `${label ? `${label} ` : ""}占用约 ${n} tokens · 总上限 ${TOKEN_LIMIT}${warn ? "（已超出）" : ""}`;

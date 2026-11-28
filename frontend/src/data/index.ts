@@ -41,6 +41,19 @@ export {
 export type { ArtistCard, PromptSegment, SuggestQuery } from "./artistCards";
 export { hasInsertTag, placeChain, stripInsertTags } from "./insertTag";
 export type { InsertScope } from "./insertTag";
+export {
+  GROUP_COLOR_COUNT,
+  GROUP_SEP,
+  PROMPT_GROUP_PRESETS,
+  extractArtistGroup,
+  formatPromptGroup,
+  groupColorIndex,
+  parsePromptGroups,
+  sanitizeGroupName,
+  stripPromptGroups,
+  wrapRangeWithGroup,
+} from "./promptGroups";
+export type { PromptGroupSegment } from "./promptGroups";
 export { findFormulas, uniqueFormulas, expandFormulas, previewFormula, formulaItems, sortedPool, stepsUntilEnd } from "./tagFormula";
 export type { TagFormula, FormulaPreview, ExpandResult } from "./tagFormula";
 export { extractArtists, isImageFile, makeThumb, parseImageMeta, reencodePngClean, sha256Hex, triggerBlobDownload, downloadImageFile } from "./png";

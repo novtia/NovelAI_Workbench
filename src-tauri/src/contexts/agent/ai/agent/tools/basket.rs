@@ -115,6 +115,10 @@ impl Tool for ArtistBasketTool {
         Ok(())
     }
 
+    fn is_concurrency_safe(&self, input: &Value) -> bool {
+        input.get("action").and_then(Value::as_str) == Some("get")
+    }
+
     fn execute<'a>(&'a self, invocation: ToolInvocation<'a>) -> ToolFuture<'a> {
         Box::pin(async move {
             let action = invocation

@@ -105,23 +105,33 @@ impl StudioWorkspaceTool {
                         },
                         "prompt": {
                             "type": "string",
-                            "description": "写入主体正向提示词。"
+                            "description": "写入主体正向提示词（固定死 Tag + 英文自然语言画面/方格行；推荐使用 `[[#分组名|提示词内容]]` 内联分组语法，并在修改时保留用户原有分组名；禁含单格差分动作 Tag、台词原文或 Text:）。"
                         },
                         "uc": {
                             "type": "string",
-                            "description": "写入负向提示词。"
+                            "description": "写入全局负向提示词（有对白时勿加 no text）。"
                         },
                         "characters": {
                             "type": "array",
-                            "description": "完整替换角色提示词卡列表。",
+                            "description": "完整替换角色提示词卡列表。每槽对应一个 Girl(f)/Boy(m)/Other(o) 实例，仅填该处差分 Tag、可见区分特征与可选英文文字句；严禁任意两槽坐标重叠，彼此间距必须 ≥ 0.15，按画面左右/上下位置关系摆放。",
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "prompt": { "type": "string" },
-                                    "uc": { "type": "string" },
+                                    "prompt": {
+                                        "type": "string",
+                                        "description": "该槽差分 Tag + 可选英文文字句（禁写自然语言动作句或未入画外貌）。"
+                                    },
+                                    "uc": {
+                                        "type": "string",
+                                        "description": "角色级负向词（无边框槽或叠加图底图槽追加 border）。"
+                                    },
                                     "x": { "type": "number", "minimum": 0, "maximum": 1 },
                                     "y": { "type": "number", "minimum": 0, "maximum": 1 },
-                                    "gender": { "type": "string", "enum": ["f", "m", "o"] },
+                                    "gender": {
+                                        "type": "string",
+                                        "enum": ["f", "m", "o"],
+                                        "description": "槽类型：f=Girl，m=Boy，o=Other（无人环境、道具、怪物/动物等非人物）。"
+                                    },
                                     "enabled": { "type": "boolean" }
                                 },
                                 "required": ["prompt"]
@@ -141,7 +151,10 @@ impl StudioWorkspaceTool {
                         "cfgRescale": { "type": "number" },
                         "seed": { "type": "integer" },
                         "nSamples": { "type": "integer", "minimum": 1, "maximum": 4 },
-                        "useCoords": { "type": "boolean" }
+                        "useCoords": {
+                            "type": "boolean",
+                            "description": "是否启用角色画布坐标定位（使用角色构图或多格漫画切格时设为 true）。"
+                        }
                     },
                     "required": ["action"]
                 }),
@@ -166,6 +179,10 @@ impl Tool for StudioWorkspaceTool {
             ));
         }
         Ok(())
+    }
+
+    fn is_concurrency_safe(&self, input: &Value) -> bool {
+        input.get("action").and_then(Value::as_str) == Some("get")
     }
 
     fn execute<'a>(&'a self, invocation: ToolInvocation<'a>) -> ToolFuture<'a> {

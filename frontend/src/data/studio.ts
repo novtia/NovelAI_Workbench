@@ -1,6 +1,7 @@
 import { blobUrl } from "@/api/assets";
 import { stripMutedArtists } from "./artistCards";
 import { stripInsertTags } from "./insertTag";
+import { stripPromptGroups } from "./promptGroups";
 import { DEFAULT_SETTINGS, type Settings } from "./settings";
 import type {
   Artwork,
@@ -136,13 +137,18 @@ export function cloneForm(form: StudioForm): StudioForm {
 export function enabledCharacters(form: StudioForm) {
   return (form.characters || [])
     .filter((c) => c.enabled !== false)
-    .map((c) => ({ prompt: stripMutedArtists(c.prompt || ""), uc: stripMutedArtists(c.uc || ""), x: c.x, y: c.y }));
+    .map((c) => ({
+      prompt: stripPromptGroups(stripMutedArtists(c.prompt || "")),
+      uc: stripPromptGroups(stripMutedArtists(c.uc || "")),
+      x: c.x,
+      y: c.y,
+    }));
 }
 
 export function formToPayload(form: StudioForm, extras: Record<string, unknown> = {}) {
   return {
-    prompt: stripInsertTags(stripMutedArtists(form.prompt)),
-    uc: stripMutedArtists(form.uc),
+    prompt: stripPromptGroups(stripInsertTags(stripMutedArtists(form.prompt))),
+    uc: stripPromptGroups(stripMutedArtists(form.uc)),
     characters: enabledCharacters(form),
     model: form.model,
     effort: form.effort,

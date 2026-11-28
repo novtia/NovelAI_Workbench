@@ -1,18 +1,111 @@
 import { applyMute, fixCardRaw, formatArtistCard, formatArtistGroup, formatWeight, splitPromptSegments, type ArtistCard } from "@/data/artistCards";
+import { formatPromptGroup, GROUP_SEP, groupColorIndex, parsePromptGroups, sanitizeGroupName } from "@/data/promptGroups";
 import { highlight, weightStyle } from "@/data/studio";
 
 /**
  * 提示词编辑器的 DOM 工具。
  * 编辑器是一个 contenteditable：普通文字是文本节点，画师 tag 是不可编辑的内联卡片，
+ * 分组是带背景色和标签徽章的内联包裹元素（`.prompt-group`），
  * 末尾固定一个 <br data-end> 让最后一个换行能显示出来。
- * 所有函数都以「序列化后的字符串偏移」为准，卡片按它的原文长度计。
+ * 所有函数都以「序列化后的字符串偏移」为准，卡片按它的原文长度计，分组按 `[[#分组名|...]]` 长度计。
  */
 
 export const CARD_CLASS = "artist-card";
+export const GROUP_CLASS = "prompt-group";
+const GROUP_BADGE_ATTR = "data-pg-badge";
+const GROUP_SEP_ATTR = "data-pg-sep";
 const NEUTRAL_BG = "rgba(21, 20, 15, .06)";
 
 export function isCardEl(n: Node | null | undefined): n is HTMLElement {
   return !!n && n.nodeType === 1 && (n as HTMLElement).classList.contains(CARD_CLASS);
+}
+
+export function isGroupEl(n: Node | null | undefined): n is HTMLElement {
+  return !!n && n.nodeType === 1 && (n as HTMLElement).classList.contains(GROUP_CLASS);
+}
+
+export function isGroupBadgeEl(n: Node | null | undefined): n is HTMLElement {
+  return !!n && n.nodeType === 1 && (n as HTMLElement).hasAttribute(GROUP_BADGE_ATTR);
+}
+
+export function isGroupSepEl(n: Node | null | undefined): n is HTMLElement {
+  return !!n && n.nodeType === 1 && (n as HTMLElement).hasAttribute(GROUP_SEP_ATTR);
+}
+
+function createGroupSepEl(): HTMLElement {
+  const s = document.createElement("span");
+  s.className = "pg-sep";
+  s.contentEditable = "false";
+  s.setAttribute(GROUP_SEP_ATTR, "");
+  return s;
+}
+
+export function groupOf(root: HTMLElement, node: Node | null): HTMLElement | null {
+  let n: Node | null = node;
+  while (n && n !== root) {
+    if (isGroupEl(n)) return n;
+    n = n.parentNode;
+  }
+  return null;
+}
+
+export function groupName(el: HTMLElement): string {
+  return el.dataset.group || "";
+}
+
+export function createGroupEl(name: string): HTMLElement {
+  const clean = sanitizeGroupName(name) || "分组";
+  const el = document.createElement("span");
+  el.className = GROUP_CLASS;
+  el.dataset.group = clean;
+  el.dataset.gcolor = String(groupColorIndex(clean));
+
+  const badge = document.createElement("span");
+  badge.className = "pg-badge";
+  badge.contentEditable = "false";
+  badge.setAttribute(GROUP_BADGE_ATTR, "");
+
+  const label = document.createElement("span");
+  label.className = "pg-label";
+  label.textContent = clean;
+
+  const del = document.createElement("button");
+  del.type = "button";
+  del.className = "pg-ungroup";
+  del.dataset.act = "ungroup";
+  del.tabIndex = -1;
+  del.title = `取消「${clean}」分组`;
+  del.setAttribute("aria-label", `取消「${clean}」分组`);
+  del.textContent = "×";
+
+  badge.append(label, del);
+  el.appendChild(badge);
+  return el;
+}
+
+/** 取消分组：移除外壳和徽章，保留内部所有文本与画师卡片。 */
+export function unwrapGroupEl(groupEl: HTMLElement) {
+  const parent = groupEl.parentNode;
+  if (!parent) return;
+  const kids = Array.from(groupEl.childNodes).filter((c) => !isGroupBadgeEl(c));
+  for (const k of kids) parent.insertBefore(k, groupEl);
+  groupEl.remove();
+  parent.normalize();
+}
+
+/** 重命名分组并同步更新配色和徽章文字。 */
+export function renameGroupEl(groupEl: HTMLElement, nextName: string) {
+  const clean = sanitizeGroupName(nextName);
+  if (!clean) return;
+  groupEl.dataset.group = clean;
+  groupEl.dataset.gcolor = String(groupColorIndex(clean));
+  const label = groupEl.querySelector<HTMLElement>(".pg-label");
+  if (label) label.textContent = clean;
+  const del = groupEl.querySelector<HTMLElement>(".pg-ungroup");
+  if (del) {
+    del.title = `取消「${clean}」分组`;
+    del.setAttribute("aria-label", `取消「${clean}」分组`);
+  }
 }
 
 function isEndEl(n: Node | null | undefined) {
@@ -146,23 +239,58 @@ export function stillTyping(card: { start: number; end: number; weight: number |
 /** 渲染成卡片后，原文里补了空格会让光标之前多出几个字符；把光标偏移换算成渲染后的偏移。 */
 export function caretAfterRender(value: string, caret: number) {
   let shift = 0;
-  for (const seg of splitPromptSegments(value)) {
-    if (seg.type !== "card" || seg.card.end > caret || stillTyping(seg.card, caret)) continue;
-    shift += fixCardRaw(seg.card.raw).length - seg.card.raw.length;
+  const countIn = (chunk: string, base: number) => {
+    const relCaret = caret >= base && caret <= base + chunk.length ? caret - base : null;
+    for (const seg of splitPromptSegments(chunk)) {
+      if (seg.type !== "card" || base + seg.card.end > caret || stillTyping(seg.card, relCaret)) continue;
+      shift += fixCardRaw(seg.card.raw).length - seg.card.raw.length;
+    }
+  };
+  for (const g of parsePromptGroups(value)) {
+    if (g.type === "text") countIn(g.value, g.start);
+    else countIn(g.body, g.bodyStart);
   }
   return caret + shift;
 }
 
-export function buildEditor(root: HTMLElement, value: string, opts?: { caret?: number | null }) {
-  root.textContent = "";
-  for (const seg of splitPromptSegments(value)) {
-    if (seg.type === "card" && !stillTyping(seg.card, opts?.caret)) {
-      root.appendChild(createCardEl(seg.card));
+function appendSegments(container: HTMLElement, text: string, relCaret: number | null | undefined) {
+  for (const seg of splitPromptSegments(text)) {
+    if (seg.type === "card" && !stillTyping(seg.card, relCaret)) {
+      container.appendChild(createCardEl(seg.card));
       continue;
     }
     const tpl = document.createElement("template");
     tpl.innerHTML = highlight(seg.type === "card" ? seg.card.raw : seg.value);
-    root.appendChild(tpl.content);
+    container.appendChild(tpl.content);
+  }
+}
+
+export function buildEditor(root: HTMLElement, value: string, opts?: { caret?: number | null }) {
+  root.textContent = "";
+  const caret = opts?.caret;
+  const parts = parsePromptGroups(value);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part.type === "text") {
+      const prevIsGroup = i > 0 && parts[i - 1].type === "group";
+      const nextIsGroup = i + 1 < parts.length && parts[i + 1].type === "group";
+      // 两个分组之间仅有 § 或孤立逗号/空白时，渲染为隐藏分隔符，界面不再出现孤立逗号
+      if (prevIsGroup && nextIsGroup && /^[\s,，§]+$/.test(part.value)) {
+        root.appendChild(createGroupSepEl());
+        continue;
+      }
+      if (part.value === GROUP_SEP) {
+        root.appendChild(createGroupSepEl());
+        continue;
+      }
+      const rel = caret != null && caret >= part.start && caret <= part.end ? caret - part.start : null;
+      appendSegments(root, part.value, rel);
+      continue;
+    }
+    const gEl = createGroupEl(part.name);
+    const rel = caret != null && caret >= part.bodyStart && caret <= part.bodyEnd ? caret - part.bodyStart : null;
+    appendSegments(gEl, part.body, rel);
+    root.appendChild(gEl);
   }
   root.appendChild(endEl());
   refreshEmpty(root);
@@ -200,16 +328,32 @@ export function serializeNode(node: Node): string {
   let out = "";
   node.childNodes.forEach((c) => {
     if (c.nodeType === 3) out += (c as Text).data;
+    else if (isGroupBadgeEl(c)) return;
+    else if (isGroupSepEl(c)) out += GROUP_SEP;
     else if (isCardEl(c)) out += c.dataset.raw || "";
-    else if (c.nodeName === "BR") return;
+    else if (isGroupEl(c)) {
+      const inner = serializeNode(c);
+      if (inner) out += formatPromptGroup(groupName(c), inner);
+    } else if (c.nodeName === "BR") return;
     else if (c.nodeType === 1 || c.nodeType === 11) out += serializeNode(c);
   });
   return out;
 }
 
+function groupPrefixLen(el: HTMLElement): number {
+  const n = sanitizeGroupName(groupName(el));
+  return n ? n.length + 4 : 0; // "[[#" + name + "|"
+}
+
 function lenOf(n: Node): number {
   if (n.nodeType === 3) return (n as Text).data.length;
+  if (isGroupBadgeEl(n)) return 0;
+  if (isGroupSepEl(n)) return GROUP_SEP.length;
   if (isCardEl(n)) return (n.dataset.raw || "").length;
+  if (isGroupEl(n)) {
+    const inner = serializeNode(n);
+    return inner ? formatPromptGroup(groupName(n), inner).length : 0;
+  }
   if (n.nodeName === "BR") return 0;
   return serializeNode(n).length;
 }
@@ -217,7 +361,7 @@ function lenOf(n: Node): number {
 export function cardOf(root: HTMLElement, node: Node | null) {
   let n: Node | null = node;
   while (n && n !== root) {
-    if (isCardEl(n)) return n;
+    if (isCardEl(n) || isGroupBadgeEl(n) || isGroupSepEl(n)) return n;
     n = n.parentNode;
   }
   return null;
@@ -228,11 +372,25 @@ function offsetOf(root: HTMLElement, node: Node, off: number) {
   const visit = (cur: Node): boolean => {
     if (cur === node) {
       if (cur.nodeType === 3) total += off;
-      else for (let i = 0; i < off && i < cur.childNodes.length; i++) total += lenOf(cur.childNodes[i]);
+      else {
+        if (isGroupEl(cur)) total += groupPrefixLen(cur);
+        for (let i = 0; i < off && i < cur.childNodes.length; i++) total += lenOf(cur.childNodes[i]);
+      }
       return true;
     }
-    if (cur.nodeType === 3 || isCardEl(cur) || cur.nodeName === "BR") {
+    if (cur.nodeType === 3 || isGroupBadgeEl(cur) || isGroupSepEl(cur) || isCardEl(cur) || cur.nodeName === "BR") {
       total += lenOf(cur);
+      return false;
+    }
+    if (isGroupEl(cur)) {
+      const inner = serializeNode(cur);
+      if (!inner) return false;
+      const prefix = groupPrefixLen(cur);
+      total += prefix;
+      for (const c of Array.from(cur.childNodes)) {
+        if (visit(c)) return true;
+      }
+      total += 2; // "]]"
       return false;
     }
     for (const c of Array.from(cur.childNodes)) if (visit(c)) return true;
@@ -240,6 +398,19 @@ function offsetOf(root: HTMLElement, node: Node, off: number) {
   };
   visit(root);
   return total;
+}
+
+/** 返回当前非折叠选区在序列化字符串中的起止偏移；无有效选区返回 null。 */
+export function getSelectionRangeOffsets(root: HTMLElement): { start: number; end: number } | null {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.commonAncestorContainer)) return null;
+  const a = offsetOf(root, range.startContainer, range.startOffset);
+  const b = offsetOf(root, range.endContainer, range.endOffset);
+  const start = Math.min(a, b);
+  const end = Math.max(a, b);
+  return end > start ? { start, end } : null;
 }
 
 function selectionInEditor(root: HTMLElement) {
@@ -270,6 +441,11 @@ export function positionAt(root: HTMLElement, offset: number): { node: Node; off
           return true;
         }
         remaining -= len;
+      } else if (isGroupBadgeEl(c)) {
+        continue;
+      } else if (isGroupSepEl(c)) {
+        remaining = Math.max(0, remaining - GROUP_SEP.length);
+        continue;
       } else if (isCardEl(c)) {
         if (remaining === 0) {
           found = { node: parent, offset: i };
@@ -280,6 +456,21 @@ export function positionAt(root: HTMLElement, offset: number): { node: Node; off
           found = { node: parent, offset: i + 1 };
           return true;
         }
+      } else if (isGroupEl(c)) {
+        const totalLen = lenOf(c);
+        if (totalLen === 0) continue;
+        if (remaining === 0) {
+          found = { node: parent, offset: i };
+          return true;
+        }
+        const prefix = groupPrefixLen(c);
+        if (remaining < totalLen) {
+          remaining = Math.max(0, remaining - prefix);
+          if (visit(c)) return true;
+          found = { node: parent, offset: i + 1 };
+          return true;
+        }
+        remaining -= totalLen;
       } else if (isEndEl(c)) {
         found = { node: parent, offset: i };
         return true;
@@ -355,6 +546,7 @@ export function segmentBeforeCaret(root: HTMLElement): string | null {
   let text = "";
   const take = (n: Node) => {
     if (n.nodeType === 3) text += (n as Text).data;
+    else if (isGroupBadgeEl(n)) return;
     else if (isCardEl(n)) text += "\n";
     else if (n.nodeName !== "BR") n.childNodes.forEach(take);
   };

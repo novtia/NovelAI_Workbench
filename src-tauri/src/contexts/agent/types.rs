@@ -24,6 +24,9 @@ pub struct ModelParamSettings {
     pub thinking_effort: Option<String>,
     #[serde(default)]
     pub persona: Option<String>,
+    /// 是否开启 `/NSFW` 文件阅读模式（用户输入写入 `input.txt`，由模型调用 `ReadUserInput` 读取）。
+    #[serde(default, alias = "nsfw_input_mode")]
+    pub nsfw_input_mode: bool,
 }
 
 impl ModelParamSettings {

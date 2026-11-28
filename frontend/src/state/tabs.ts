@@ -32,6 +32,8 @@ type Persisted = { tabs: Tab[]; activeId: string };
 type TabsState = {
   tabs: Tab[];
   activeId: string;
+  /** 最近一次被用户选中的「生图室」标签 ID（用于多生图室标签时供全局 Agent 精准定位）。 */
+  lastStudioTabId: string | null;
   /** 新开一个标签并切过去，返回它的 id。 */
   openTab: (view?: ViewId) => string;
   closeTab: (id: string) => void;
@@ -126,16 +128,30 @@ if (typeof location !== "undefined") {
 }
 setActiveTab(initial.activeId);
 
+const initialLastStudioTabId =
+  initial.tabs.find((t) => t.id === initial.activeId && t.view === "studio")?.id ??
+  initial.tabs.find((t) => t.view === "studio")?.id ??
+  null;
+
 export const useTabs = create<TabsState>((set, get) => {
   /** 更新并持久化。 */
   const commit = (patch: Pick<TabsState, "tabs" | "activeId">) => {
-    set(patch);
+    const activeTab = patch.tabs.find((t) => t.id === patch.activeId);
+    const prevLast = get().lastStudioTabId;
+    const nextLastStudio =
+      activeTab?.view === "studio"
+        ? activeTab.id
+        : prevLast && patch.tabs.some((t) => t.id === prevLast && t.view === "studio")
+          ? prevLast
+          : (patch.tabs.find((t) => t.view === "studio")?.id ?? null);
+    set({ ...patch, lastStudioTabId: nextLastStudio });
     persist(patch);
     setActiveTab(patch.activeId);
   };
   return {
     tabs: initial.tabs,
     activeId: initial.activeId,
+    lastStudioTabId: initialLastStudioTabId,
     openTab: (view = "gallery") => {
       // 详细页必须带收藏夹 id，网页必须带网址，普通开标签不能走进去。
       const useView = view === "album" || view === "web" ? "gallery" : view;

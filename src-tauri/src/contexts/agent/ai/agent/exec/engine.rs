@@ -475,10 +475,123 @@ impl QueryEngine for ProviderQueryEngine {
                     thinking_content: response.thinking_content.clone(),
                     tool_calls: response.tool_calls.clone(),
                 });
-                for req in &tool_uses {
+
+                // Partition requested tool calls into contiguous batches:
+                // - Consecutive concurrency-safe calls (excluding FixToolCall) run in parallel via join_all.
+                // - Non-concurrency-safe calls (AskUser, TodoList, FixToolCall, mutating writes) run serially.
+                // Results are always committed back to `chat.tool_results` in exact original order.
+                let mut cursor = 0usize;
+                while cursor < tool_uses.len() {
                     if context.abort.aborted() {
                         return Err(AppError::Canceled);
                     }
+                    let is_parallel_eligible = |req: &ToolUseRequest| -> bool {
+                        req.tool_name != crate::contexts::agent::ai::agent::tools::fix_tool_call::TOOL_NAME
+                            && tools.is_concurrency_safe(&req.tool_name, &req.input)
+                    };
+
+                    if is_parallel_eligible(&tool_uses[cursor]) {
+                        let start = cursor;
+                        while cursor < tool_uses.len() && is_parallel_eligible(&tool_uses[cursor]) {
+                            cursor += 1;
+                        }
+                        let batch = &tool_uses[start..cursor];
+
+                        for req in batch {
+                            let use_event = MessageEvent::ToolUse {
+                                id: req.id.clone(),
+                                tool: req.tool_name.clone(),
+                                input: req.input.clone(),
+                                thought_signature: req.thought_signature.clone(),
+                            };
+                            fire_tool_event(&on_tool_event, &use_event);
+                            events.push(use_event);
+                        }
+
+                        let futs = batch.iter().map(|req| {
+                            let tools_ref = tools.as_ref();
+                            let resolver_ref = self.resolver.as_ref();
+                            let ctx_ref = context.as_ref();
+                            let on_event_ref = &on_tool_event;
+                            async move {
+                                let tool_started_at = now_epoch_ms();
+                                let tool_timer = std::time::Instant::now();
+                                let mut result = execute_tool_call(
+                                    tools_ref,
+                                    resolver_ref,
+                                    ctx_ref,
+                                    req.id.clone(),
+                                    req.tool_name.as_str(),
+                                    &req.input,
+                                )
+                                .await;
+                                if result.content.get("error").and_then(|v| v.as_str())
+                                    != Some("generation cancelled")
+                                    && result.is_error
+                                {
+                                    if let Some(tool) = tools_ref.get(&req.tool_name) {
+                                        crate::contexts::agent::ai::agent::tools::fix_tool_call::annotate_failure(
+                                            &mut result.content,
+                                            &req.tool_name,
+                                            &req.id.0,
+                                            &req.input,
+                                            Some(&tool.spec().schema),
+                                        );
+                                    }
+                                }
+                                let elapsed_ms = tool_timer.elapsed().as_millis() as i64;
+                                let result_event = MessageEvent::ToolResult {
+                                    id: req.id.clone(),
+                                    tool: req.tool_name.clone(),
+                                    output: result.content.clone(),
+                                    is_error: result.is_error,
+                                };
+                                fire_tool_event(on_event_ref, &result_event);
+                                (req, result, result_event, tool_started_at, elapsed_ms)
+                            }
+                        });
+
+                        let outcomes = futures_util::future::join_all(futs).await;
+                        for (req, result, result_event, tool_started_at, elapsed_ms) in outcomes {
+                            chat.tool_results.push(crate::contexts::agent::ai::chat::ToolResultMessage {
+                                tool_call_id: req.id.0.clone(),
+                                content: result.content.clone(),
+                                is_error: result.is_error,
+                                images: result.images.clone(),
+                            });
+
+                            if context.token_stats.is_some() || context.session_logger.is_some() {
+                                let ctx = log_context(context.as_ref());
+                                if let Some(stats) = context.token_stats.as_ref() {
+                                    stats.log_tool_call(ToolCallLog {
+                                        ctx: ctx.clone(),
+                                        tool_name: req.tool_name.clone(),
+                                        result: result.clone(),
+                                        input: req.input.clone(),
+                                    });
+                                }
+                                if let Some(logger) = context.session_logger.as_ref() {
+                                    logger.log_tool_call(
+                                        &ctx,
+                                        &req.tool_name,
+                                        &req.input,
+                                        &result,
+                                        tool_started_at,
+                                        elapsed_ms,
+                                    );
+                                }
+                            }
+
+                            events.push(result_event);
+                            tool_call_count += 1;
+                        }
+                        continue;
+                    }
+
+                    // Serial execution for non-concurrency-safe tools (and FixToolCall).
+                    let req = &tool_uses[cursor];
+                    cursor += 1;
+
                     let use_event = MessageEvent::ToolUse {
                         id: req.id.clone(),
                         tool: req.tool_name.clone(),
