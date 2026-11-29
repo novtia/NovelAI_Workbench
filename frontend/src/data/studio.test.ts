@@ -118,6 +118,7 @@ describe("studio data", () => {
 
   it("names original and clean studio downloads", () => {
     expect(studioDownloadName("nai.png", "abc", "original", 42)).toBe("nai-s42-abc.png");
+    expect(studioDownloadName("nai.png", "abc", "nai", 42)).toBe("nai-s42-abc-nai.png");
     expect(studioDownloadName("nai.png", "abc", "clean", 42)).toBe("nai-s42-abc-nodata.png");
     expect(studioDownloadName("", "shot-1", "original")).toBe("nai-shot1.png");
     expect(studioDownloadName("scene.png", "deadbeef99", "original", -1)).toBe("scene-deadbeef.png");
@@ -161,5 +162,42 @@ describe("studio data", () => {
     const payload = formToPayload({ ...form, uc: "lowres", sampler: "k_euler", steps: 28 });
     expect(payload.effort).toBe("medium");
     expect(payload.model).toBe("nai-diffusion-5-full");
+  });
+
+  it("preserves prompt groups in workbenchMeta and restores them on import", () => {
+    const form = defaultForm();
+    form.prompt = "[[#画师串|artist:foo]]§[[#人物外貌|1girl, solo]]";
+    form.uc = "[[#画质|lowres]]";
+    form.characters = [
+      { prompt: "[[#服装|white dress]]", uc: "", x: 0.3, y: 0.7, enabled: true },
+    ];
+    const payload = formToPayload(form);
+    expect(payload.prompt).toBe("artist:foo, 1girl, solo");
+    expect(payload.uc).toBe("lowres");
+    expect(payload.characters).toEqual([{ prompt: "white dress", uc: "", x: 0.3, y: 0.7 }]);
+    expect(payload.workbenchMeta).toEqual({
+      version: 1,
+      prompt: "[[#画师串|artist:foo]]§[[#人物外貌|1girl, solo]]",
+      uc: "[[#画质|lowres]]",
+      characters: [{ prompt: "[[#服装|white dress]]", uc: "", x: 0.3, y: 0.7 }],
+    });
+
+    const restored = formFromMeta({
+      prompt: payload.prompt,
+      uc: payload.uc,
+      workbenchMeta: payload.workbenchMeta,
+    });
+    expect(restored.prompt).toBe("[[#画师串|artist:foo]]§[[#人物外貌|1girl, solo]]");
+    expect(restored.uc).toBe("[[#画质|lowres]]");
+    expect(restored.characters?.[0]?.prompt).toBe("[[#服装|white dress]]");
+  });
+
+  it("keeps prompt group wrappers intact when cleaning quality tags", () => {
+    expect(cleanPromptText("[[#画质画风|masterpiece, best quality]]§[[#人物外貌|1girl, very aesthetic]]")).toBe(
+      "[[#人物外貌|1girl]]",
+    );
+    expect(cleanPromptText("[[#画师串|artist:foo]]§[[#人物外貌|1girl, masterpiece]]")).toBe(
+      "[[#画师串|artist:foo]]§[[#人物外貌|1girl]]",
+    );
   });
 });

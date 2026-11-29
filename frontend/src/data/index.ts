@@ -56,7 +56,7 @@ export {
 export type { PromptGroupSegment } from "./promptGroups";
 export { findFormulas, uniqueFormulas, expandFormulas, previewFormula, formulaItems, sortedPool, stepsUntilEnd } from "./tagFormula";
 export type { TagFormula, FormulaPreview, ExpandResult } from "./tagFormula";
-export { extractArtists, isImageFile, makeThumb, parseImageMeta, reencodePngClean, sha256Hex, triggerBlobDownload, downloadImageFile } from "./png";
+export { extractArtists, isImageFile, makeThumb, parseImageMeta, reencodePngClean, reencodePngNai, rewritePngAsNaiOfficial, sha256Hex, triggerBlobDownload, downloadImageFile } from "./png";
 export type { CharCaption, ImageMeta } from "./png";
 export {
   asMeta,

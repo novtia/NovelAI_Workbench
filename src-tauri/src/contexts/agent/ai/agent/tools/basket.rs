@@ -30,7 +30,7 @@ impl ArtistBasketTool {
         Self {
             spec: ToolSpec {
                 name: TOOL_NAME.into(),
-                description: "读取或管理工作台左下角的「画师串篮子」（支持查询当前画师列表与格式化串、批量添加画师、移除指定画师、清空篮子）。".into(),
+                description: "读取或管理工作台左下角的「画师串篮子」（支持查询当前画师列表与格式化串、批量添加画师、移除指定画师、清空篮子）。注意：仅在用户明确要求设计、搭配或管理画师串，或主动提及「篮子」时才调用；常规生图、写提示词或分镜任务不要调用本工具。".into(),
                 schema: json!({
                     "type": "object",
                     "properties": {

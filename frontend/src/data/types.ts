@@ -249,7 +249,7 @@ export type StudioImportOpts = {
 
 export type StudioPop = "token" | "sampler" | "gender" | "album" | "paramSet" | "download" | "enhance" | null;
 
-export type StudioDownloadKind = "original" | "clean";
+export type StudioDownloadKind = "original" | "nai" | "clean";
 
 /** 图生图底图。图片和蒙版都已经上传到后端 blob，这里只存哈希和预览地址。 */
 export type I2iBase = {

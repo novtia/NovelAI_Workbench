@@ -695,7 +695,7 @@ export function useStudioActions() {
     const seed = typeof seedRaw === "number" ? seedRaw : Number(seedRaw);
     const filename = studioDownloadName(current?.name, current?.id || current?.blobHash, kind, Number.isFinite(seed) ? seed : null);
     try {
-      await downloadImageFile(src, filename, kind === "clean");
+      await downloadImageFile(src, filename, kind);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "下载失败", "warn");
     }

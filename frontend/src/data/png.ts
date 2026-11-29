@@ -1,4 +1,6 @@
+import { stripMutedArtists } from "./artistCards";
 import { tagKey } from "./hashKey";
+import { stripPromptGroups } from "./promptGroups";
 import { ARTIST_RE } from "./singleArtist";
 
 export const PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -8,8 +10,22 @@ export type CharCaption = {
   centers?: Array<{ x: number; y: number }>;
 };
 
+export type WorkbenchCharMeta = {
+  prompt?: string;
+  uc?: string;
+  x?: number;
+  y?: number;
+};
+
+export type WorkbenchMeta = {
+  version?: number;
+  prompt?: string;
+  uc?: string;
+  characters?: WorkbenchCharMeta[];
+};
+
 export type ImageMeta = {
-  source: "png-text" | "stealth" | "none";
+  source: "png-text" | "stealth" | "exif" | "none";
   software: string;
   model: string;
   title: string;
@@ -27,6 +43,7 @@ export type ImageMeta = {
   v4Prompt: { caption?: { base_caption?: string; char_captions?: CharCaption[] } } | null;
   v4Negative: { caption?: { base_caption?: string } } | null;
   rawComment: Record<string, unknown>;
+  workbenchMeta: WorkbenchMeta | null;
   artists: string[];
   artistLine: string;
   artistChain: string;
@@ -161,6 +178,7 @@ class BitReader {
 export type PixelData = { data: Uint8ClampedArray; width: number; height: number };
 
 const STEALTH_MAGICS = ["stealth_pngcomp", "stealth_pnginfo", "stealth_rgbcomp", "stealth_rgbinfo"];
+const STEALTH_MAGIC_LEN = 15;
 
 function alphaBitReader(imageData: PixelData) {
   const { data, width, height } = imageData;
@@ -171,7 +189,20 @@ function alphaBitReader(imageData: PixelData) {
   }, width * height);
 }
 
+/** 标准 stealth_pnginfo RGB 模式：列优先遍历像素，每像素依次取 R/G/B 最低位。 */
 function rgbBitReader(imageData: PixelData) {
+  const { data, width, height } = imageData;
+  return new BitReader((i) => {
+    const pixel = Math.floor(i / 3);
+    const channel = i % 3;
+    const x = Math.floor(pixel / height);
+    const y = pixel % height;
+    return data[(y * width + x) * 4 + channel];
+  }, width * height * 3);
+}
+
+/** 兼容少数按行优先写入 RGB 隐写的第三方工具。 */
+function rgbRowBitReader(imageData: PixelData) {
   const { data, width, height } = imageData;
   return new BitReader((i) => {
     const pixel = Math.floor(i / 3);
@@ -183,10 +214,10 @@ function rgbBitReader(imageData: PixelData) {
 }
 
 async function decodeStealthPayload(reader: BitReader) {
-  const head = reader.readBytes(16);
-  if (head.length < 16) return null;
+  const head = reader.readBytes(STEALTH_MAGIC_LEN);
+  if (head.length < STEALTH_MAGIC_LEN) return null;
   const magic = decodeText(head, false);
-  const matched = STEALTH_MAGICS.find((m) => magic.startsWith(m));
+  const matched = STEALTH_MAGICS.find((m) => magic === m);
   if (!matched) return null;
   const bitLen = reader.readU32();
   if (bitLen == null || bitLen === 0) return null;
@@ -203,12 +234,31 @@ async function decodeStealthPayload(reader: BitReader) {
   return json;
 }
 
+export async function decodeStealthFromPixels(imageData: PixelData) {
+  for (const reader of [alphaBitReader(imageData), rgbBitReader(imageData), rgbRowBitReader(imageData)]) {
+    try {
+      const parsed = await decodeStealthPayload(reader);
+      if (parsed) return parsed;
+    } catch {
+      /* try next reader */
+    }
+  }
+  return null;
+}
+
 async function parseStealth(file: Blob) {
   let bitmap: ImageBitmap;
   try {
-    bitmap = await createImageBitmap(file);
+    bitmap = await createImageBitmap(file, {
+      premultiplyAlpha: "none",
+      colorSpaceConversion: "none",
+    });
   } catch {
-    return null;
+    try {
+      bitmap = await createImageBitmap(file);
+    } catch {
+      return null;
+    }
   }
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
   const ctx = canvas.getContext("2d", { willReadFrequently: true, alpha: true });
@@ -219,16 +269,133 @@ async function parseStealth(file: Blob) {
   ctx.drawImage(bitmap, 0, 0);
   const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
   bitmap.close();
-  try {
-    return await decodeStealthPayload(alphaBitReader(imageData));
-  } catch {
-    /* rgb */
+  return decodeStealthFromPixels(imageData);
+}
+
+function readU16(bytes: Uint8Array, offset: number, littleEndian: boolean) {
+  if (offset + 2 > bytes.length) return 0;
+  return littleEndian ? bytes[offset] | (bytes[offset + 1] << 8) : (bytes[offset] << 8) | bytes[offset + 1];
+}
+
+function readU32Endian(bytes: Uint8Array, offset: number, littleEndian: boolean) {
+  if (offset + 4 > bytes.length) return 0;
+  if (littleEndian) {
+    return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
   }
-  try {
-    return await decodeStealthPayload(rgbBitReader(imageData));
-  } catch {
+  return readU32(bytes, offset);
+}
+
+function decodeExifUserComment(raw: Uint8Array): string {
+  if (raw.length < 8) return decodeText(raw).replace(/\0+$/, "");
+  const prefix = decodeText(raw.subarray(0, 8), false);
+  const body = raw.subarray(8);
+  if (prefix.startsWith("ASCII")) return decodeText(body).replace(/\0+$/, "");
+  if (prefix.startsWith("UNICODE")) {
+    const isLe = body.length >= 2 && body[0] !== 0 && body[1] === 0;
+    try {
+      return new TextDecoder(isLe ? "utf-16le" : "utf-16be", { fatal: false }).decode(body).replace(/\0+$/, "");
+    } catch {
+      return decodeText(body).replace(/\0+$/, "");
+    }
+  }
+  return decodeText(raw).replace(/\0+$/, "");
+}
+
+function extractTiffBytes(bytes: Uint8Array): Uint8Array | null {
+  // JPEG: SOI (FF D8) -> APP1 (FF E1) with "Exif\0\0"
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let p = 2;
+    while (p + 4 <= bytes.length) {
+      if (bytes[p] !== 0xff) break;
+      const marker = bytes[p + 1];
+      if (marker === 0xda || marker === 0xd9) break;
+      const segLen = (bytes[p + 2] << 8) | bytes[p + 3];
+      if (segLen < 2 || p + 2 + segLen > bytes.length) break;
+      if (marker === 0xe1 && segLen >= 8 && decodeText(bytes.subarray(p + 4, p + 10), false) === "Exif\0\0") {
+        return bytes.subarray(p + 10, p + 2 + segLen);
+      }
+      p += 2 + segLen;
+    }
     return null;
   }
+  // WebP: RIFF....WEBP -> EXIF chunk
+  if (
+    bytes.length >= 16 &&
+    decodeText(bytes.subarray(0, 4), false) === "RIFF" &&
+    decodeText(bytes.subarray(8, 12), false) === "WEBP"
+  ) {
+    let p = 12;
+    while (p + 8 <= bytes.length) {
+      const fourcc = decodeText(bytes.subarray(p, p + 4), false);
+      const size = readU32Endian(bytes, p + 4, true);
+      const start = p + 8;
+      const end = Math.min(bytes.length, start + size);
+      if (fourcc === "EXIF") {
+        const chunk = bytes.subarray(start, end);
+        if (chunk.length >= 6 && decodeText(chunk.subarray(0, 6), false) === "Exif\0\0") {
+          return chunk.subarray(6);
+        }
+        return chunk;
+      }
+      p = start + size + (size & 1);
+    }
+  }
+  return null;
+}
+
+function parseExifFields(bytes: Uint8Array): Record<string, string> | null {
+  const tiff = extractTiffBytes(bytes);
+  if (!tiff || tiff.length < 8) return null;
+  const order = decodeText(tiff.subarray(0, 2), false);
+  const le = order === "II";
+  if (!le && order !== "MM") return null;
+  if (readU16(tiff, 2, le) !== 42) return null;
+  const ifd0 = readU32Endian(tiff, 4, le);
+  const fields: Record<string, string> = {};
+  let exifIfdOffset = 0;
+
+  const readIfd = (offset: number) => {
+    if (!offset || offset + 2 > tiff.length) return;
+    const count = readU16(tiff, offset, le);
+    for (let i = 0; i < count; i++) {
+      const entry = offset + 2 + i * 12;
+      if (entry + 12 > tiff.length) break;
+      const tag = readU16(tiff, entry, le);
+      const type = readU16(tiff, entry + 2, le);
+      const num = readU32Endian(tiff, entry + 4, le);
+      const valOff = readU32Endian(tiff, entry + 8, le);
+      if (tag === 0x8769) {
+        exifIfdOffset = valOff;
+        continue;
+      }
+      if (tag !== 0x010e && tag !== 0x0131 && tag !== 0x9286) continue;
+      if (type !== 2 && type !== 7 && type !== 1) continue;
+      const raw = num <= 4 ? tiff.subarray(entry + 8, entry + 8 + num) : tiff.subarray(valOff, Math.min(tiff.length, valOff + num));
+      if (!raw.length) continue;
+      if (tag === 0x010e) fields.Description = decodeText(raw).replace(/\0+$/, "");
+      else if (tag === 0x0131) fields.Software = decodeText(raw).replace(/\0+$/, "");
+      else if (tag === 0x9286) {
+        const text = decodeExifUserComment(raw).trim();
+        const parsed = tryJson(text);
+        if (parsed) {
+          if (typeof parsed.Comment === "string") fields.Comment = parsed.Comment;
+          else if (parsed.Comment && typeof parsed.Comment === "object") fields.Comment = JSON.stringify(parsed.Comment);
+          else fields.Comment = text;
+          if (typeof parsed.Description === "string" && !fields.Description) fields.Description = parsed.Description;
+          if (typeof parsed.Software === "string" && !fields.Software) fields.Software = parsed.Software;
+          if (typeof parsed.Source === "string") fields.Source = parsed.Source;
+          if (typeof parsed.Title === "string") fields.Title = parsed.Title;
+          if (typeof parsed["Generation time"] === "string") fields["Generation time"] = parsed["Generation time"];
+        } else if (text) {
+          fields.Comment = text;
+        }
+      }
+    }
+  };
+
+  readIfd(ifd0);
+  if (exifIfdOffset) readIfd(exifIfdOffset);
+  return Object.keys(fields).length ? fields : null;
 }
 
 export function extractArtists(text: string) {
@@ -270,12 +437,41 @@ function collectPromptText(comment: Record<string, unknown>, fields: Record<stri
   return parts.join("\n");
 }
 
+function parseWorkbenchMeta(raw: unknown): WorkbenchMeta | null {
+  const obj = tryJson(raw);
+  if (!obj) return null;
+  const prompt = typeof obj.prompt === "string" ? obj.prompt : undefined;
+  const uc = typeof obj.uc === "string" ? obj.uc : undefined;
+  const characters = Array.isArray(obj.characters)
+    ? obj.characters
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+        .map((c) => ({
+          prompt: typeof c.prompt === "string" ? c.prompt : "",
+          uc: typeof c.uc === "string" ? c.uc : "",
+          x: typeof c.x === "number" ? c.x : undefined,
+          y: typeof c.y === "number" ? c.y : undefined,
+        }))
+    : undefined;
+  if (!prompt && !uc && (!characters || !characters.length)) return null;
+  return {
+    version: typeof obj.version === "number" ? obj.version : 1,
+    prompt,
+    uc,
+    characters,
+  };
+}
+
 function normalizeMeta(fields: Record<string, string> | null, stealth: Record<string, unknown> | null, source: ImageMeta["source"]): ImageMeta {
   const comment =
     tryJson(fields?.Comment) ||
     (stealth && typeof stealth.Comment === "object" ? (stealth.Comment as Record<string, unknown>) : tryJson(stealth?.Comment)) ||
     (stealth && !stealth.Comment ? stealth : null) ||
     {};
+
+  const workbenchMeta =
+    parseWorkbenchMeta(fields?.WorkbenchMeta) ||
+    parseWorkbenchMeta(comment.workbench_meta) ||
+    parseWorkbenchMeta(stealth?.WorkbenchMeta);
 
   const mergedFields = {
     Title: fields?.Title || String(stealth?.Title || ""),
@@ -310,6 +506,7 @@ function normalizeMeta(fields: Record<string, string> | null, stealth: Record<st
     v4Prompt: v4 || null,
     v4Negative: neg || null,
     rawComment: comment,
+    workbenchMeta,
     artists: extracted.names,
     artistLine: extracted.line,
     artistChain: extracted.chain || extracted.line,
@@ -319,17 +516,22 @@ function normalizeMeta(fields: Record<string, string> | null, stealth: Record<st
 function isNaiFields(fields: Record<string, string> | null) {
   if (!fields) return false;
   if (fields.Software === "NovelAI") return true;
+  if (fields.WorkbenchMeta) return true;
   const comment = tryJson(fields.Comment);
   return Boolean(comment && (comment.prompt != null || comment.sampler != null || comment.v4_prompt));
 }
 
 export async function parseImageMeta(file: Blob, buffer?: ArrayBuffer): Promise<ImageMeta> {
   const buf = buffer || (await file.arrayBuffer());
-  const fields = await parsePngText(buf);
+  const bytes = new Uint8Array(buf);
+  const fields = await parsePngText(bytes);
   if (isNaiFields(fields)) return normalizeMeta(fields, null, "png-text");
-  const stealth = await parseStealth(file instanceof File ? file : new Blob([buf], { type: "image/png" }));
-  if (stealth) return normalizeMeta(fields, stealth, "stealth");
+  const exifFields = parseExifFields(bytes);
+  if (isNaiFields(exifFields)) return normalizeMeta(exifFields, null, "exif");
+  const stealth = await parseStealth(file instanceof File ? file : new Blob([buf], { type: file.type || "image/png" }));
+  if (stealth) return normalizeMeta(fields || exifFields, stealth, "stealth");
   if (fields) return normalizeMeta(fields, null, "png-text");
+  if (exifFields) return normalizeMeta(exifFields, null, "exif");
   return normalizeMeta(null, null, "none");
 }
 
@@ -367,8 +569,11 @@ export async function makeThumb(file: Blob, max = 320, quality = 0.82) {
  */
 export function scrubStealth(img: PixelData) {
   const d = img.data;
-  const head = rgbBitReader(img).readBytes(16);
-  const rgbStealth = head.length === 16 && STEALTH_MAGICS.some((m) => decodeText(head, false).startsWith(m));
+  const hasRgbMagic = (reader: BitReader) => {
+    const head = reader.readBytes(STEALTH_MAGIC_LEN);
+    return head.length === STEALTH_MAGIC_LEN && STEALTH_MAGICS.some((m) => decodeText(head, false) === m);
+  };
+  const rgbStealth = hasRgbMagic(rgbBitReader(img)) || hasRgbMagic(rgbRowBitReader(img));
   for (let i = 0; i < d.length; i += 4) {
     if (rgbStealth) {
       for (let c = 0; c < 3; c++) d[i + c] = (d[i + c] & 0xfe) | (Math.random() < 0.5 ? 1 : 0);
@@ -398,6 +603,173 @@ export async function reencodePngClean(blob: Blob) {
   return out;
 }
 
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(typeBytes: Uint8Array, data: Uint8Array) {
+  let c = 0xffffffff;
+  for (let i = 0; i < typeBytes.length; i++) c = CRC_TABLE[(c ^ typeBytes[i]) & 0xff] ^ (c >>> 8);
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function encodePngChunk(type: string, data: Uint8Array) {
+  const typeBytes = new TextEncoder().encode(type);
+  const out = new Uint8Array(12 + data.length);
+  const len = data.length;
+  out[0] = (len >>> 24) & 0xff;
+  out[1] = (len >>> 16) & 0xff;
+  out[2] = (len >>> 8) & 0xff;
+  out[3] = len & 0xff;
+  out.set(typeBytes, 4);
+  out.set(data, 8);
+  const crc = pngCrc32(typeBytes, data);
+  out[8 + len] = (crc >>> 24) & 0xff;
+  out[9 + len] = (crc >>> 16) & 0xff;
+  out[10 + len] = (crc >>> 8) & 0xff;
+  out[11 + len] = crc & 0xff;
+  return out;
+}
+
+function encodeTextOrItxtChunk(keyword: string, text: string) {
+  const enc = new TextEncoder();
+  const keyBytes = enc.encode(keyword);
+  const asciiOnly = /^[\x00-\x7f]*$/.test(text);
+  const textBytes = enc.encode(text);
+  if (asciiOnly) {
+    const data = new Uint8Array(keyBytes.length + 1 + textBytes.length);
+    data.set(keyBytes, 0);
+    data[keyBytes.length] = 0;
+    data.set(textBytes, keyBytes.length + 1);
+    return encodePngChunk("tEXt", data);
+  }
+  const data = new Uint8Array(keyBytes.length + 5 + textBytes.length);
+  data.set(keyBytes, 0);
+  data.set(textBytes, keyBytes.length + 5);
+  return encodePngChunk("iTXt", data);
+}
+
+function stripWorkbenchSyntax(text: string) {
+  return stripPromptGroups(stripMutedArtists(text));
+}
+
+function stripCommentWorkbenchSyntax(comment: Record<string, unknown>) {
+  const next: Record<string, unknown> = { ...comment };
+  delete next.workbench_meta;
+  if (typeof next.prompt === "string") next.prompt = stripWorkbenchSyntax(next.prompt);
+  if (typeof next.uc === "string") next.uc = stripWorkbenchSyntax(next.uc);
+  if (typeof next.negative_prompt === "string") next.negative_prompt = stripWorkbenchSyntax(next.negative_prompt);
+
+  const cleanV4 = (val: unknown) => {
+    if (!val || typeof val !== "object") return val;
+    const obj = { ...(val as Record<string, unknown>) };
+    if (obj.caption && typeof obj.caption === "object") {
+      const cap = { ...(obj.caption as Record<string, unknown>) };
+      if (typeof cap.base_caption === "string") cap.base_caption = stripWorkbenchSyntax(cap.base_caption);
+      if (Array.isArray(cap.char_captions)) {
+        cap.char_captions = cap.char_captions.map((c) => {
+          if (!c || typeof c !== "object") return c;
+          const item = { ...(c as Record<string, unknown>) };
+          if (typeof item.char_caption === "string") item.char_caption = stripWorkbenchSyntax(item.char_caption);
+          return item;
+        });
+      }
+      obj.caption = cap;
+    }
+    return obj;
+  };
+
+  if (next.v4_prompt) next.v4_prompt = cleanV4(next.v4_prompt);
+  if (next.v4_negative_prompt) next.v4_negative_prompt = cleanV4(next.v4_negative_prompt);
+  if (Array.isArray(next.characterPrompts)) {
+    next.characterPrompts = next.characterPrompts.map((c) => {
+      if (!c || typeof c !== "object") return c;
+      const item = { ...(c as Record<string, unknown>) };
+      if (typeof item.prompt === "string") item.prompt = stripWorkbenchSyntax(item.prompt);
+      if (typeof item.uc === "string") item.uc = stripWorkbenchSyntax(item.uc);
+      return item;
+    });
+  }
+  return next;
+}
+
+/** 零损重写 PNG 文本块：剥离工作台分组语法与静音标记，还原为标准 NovelAI 官方元数据格式。 */
+export async function rewritePngAsNaiOfficial(buffer: ArrayBuffer | Uint8Array): Promise<Uint8Array> {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (!isPng(bytes)) return bytes;
+
+  const parts: Uint8Array[] = [new Uint8Array(PNG_SIG)];
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const length = readU32(bytes, offset);
+    const type = decodeText(bytes.subarray(offset + 4, offset + 8), false);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const chunkEnd = dataEnd + 4;
+    if (chunkEnd > bytes.length) return bytes;
+    const data = bytes.subarray(dataStart, dataEnd);
+
+    if (type === "tEXt" || type === "iTXt" || type === "zTXt") {
+      let pair: { key: string; text: string } | null = null;
+      try {
+        if (type === "tEXt") pair = decodeTextChunk(data);
+        else if (type === "iTXt") pair = await decodeItxt(data);
+        else if (type === "zTXt") pair = await decodeZtxt(data);
+      } catch {
+        pair = null;
+      }
+      if (pair?.key === "WorkbenchMeta") {
+        offset = chunkEnd;
+        continue;
+      }
+      if (pair?.key === "Description") {
+        parts.push(encodeTextOrItxtChunk("Description", stripWorkbenchSyntax(pair.text)));
+        offset = chunkEnd;
+        continue;
+      }
+      if (pair?.key === "Comment") {
+        const parsed = tryJson(pair.text);
+        if (parsed) {
+          parts.push(encodeTextOrItxtChunk("Comment", JSON.stringify(stripCommentWorkbenchSyntax(parsed))));
+          offset = chunkEnd;
+          continue;
+        }
+      }
+    }
+
+    parts.push(bytes.subarray(offset, chunkEnd));
+    offset = chunkEnd;
+    if (type === "IEND") {
+      if (offset < bytes.length) parts.push(bytes.subarray(offset));
+      break;
+    }
+  }
+
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const part of parts) {
+    out.set(part, p);
+    p += part.length;
+  }
+  return out;
+}
+
+export async function reencodePngNai(blob: Blob) {
+  const buf = await blob.arrayBuffer();
+  const rewritten = await rewritePngAsNaiOfficial(buf);
+  const bytes = new Uint8Array(rewritten.byteLength);
+  bytes.set(rewritten);
+  return new Blob([bytes], { type: "image/png" });
+}
+
 export function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -409,11 +781,14 @@ export function triggerBlobDownload(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-/** 下载原文件，或重新编码成去掉隐写和文本元数据的 PNG。 */
-export async function downloadImageFile(src: string, filename: string, clean: boolean) {
+/** 下载原图（带工作台分组数据）、NAI 官方格式图（剥离分组标记），或去掉隐写和元数据的纯净 PNG。 */
+export async function downloadImageFile(src: string, filename: string, mode: "original" | "nai" | "clean" | boolean) {
   if (!src) throw new Error("没有可下载的图片");
   const res = await fetch(src);
   if (!res.ok) throw new Error("无法读取图片");
   const raw = await res.blob();
-  triggerBlobDownload(clean ? await reencodePngClean(raw) : raw, filename);
+  const resolved = typeof mode === "boolean" ? (mode ? "clean" : "original") : mode;
+  const out =
+    resolved === "clean" ? await reencodePngClean(raw) : resolved === "nai" ? await reencodePngNai(raw) : raw;
+  triggerBlobDownload(out, filename);
 }

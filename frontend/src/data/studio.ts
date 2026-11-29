@@ -1,7 +1,7 @@
 import { blobUrl } from "@/api/assets";
 import { stripMutedArtists } from "./artistCards";
 import { stripInsertTags } from "./insertTag";
-import { stripPromptGroups } from "./promptGroups";
+import { formatPromptGroup, parsePromptGroups, stripPromptGroups } from "./promptGroups";
 import { DEFAULT_SETTINGS, type Settings } from "./settings";
 import type {
   Artwork,
@@ -146,10 +146,24 @@ export function enabledCharacters(form: StudioForm) {
 }
 
 export function formToPayload(form: StudioForm, extras: Record<string, unknown> = {}) {
+  const rawChars = (form.characters || [])
+    .filter((c) => c.enabled !== false)
+    .map((c) => ({
+      prompt: c.prompt || "",
+      uc: c.uc || "",
+      x: c.x,
+      y: c.y,
+    }));
   return {
     prompt: stripPromptGroups(stripInsertTags(stripMutedArtists(form.prompt))),
     uc: stripPromptGroups(stripMutedArtists(form.uc)),
     characters: enabledCharacters(form),
+    workbenchMeta: {
+      version: 1,
+      prompt: stripInsertTags(form.prompt || ""),
+      uc: form.uc || "",
+      characters: rawChars,
+    },
     model: form.model,
     effort: form.effort,
     width: form.width,
@@ -361,9 +375,7 @@ function withoutCleanTags(chunk: string, drop: Set<string>) {
   return kept.join(",");
 }
 
-export function cleanPromptText(text: string) {
-  const drop = new Set(CLEAN_TAGS.map((t) => t.toLowerCase()));
-  const src = String(text ?? "");
+function cleanPlainPromptText(src: string, drop: Set<string>) {
   const weight = /(-?\d*\.?\d+)::([\s\S]*?)::/g;
   let out = "";
   let last = 0;
@@ -375,6 +387,28 @@ export function cleanPromptText(text: string) {
   }
   out += withoutCleanTags(src.slice(last), drop);
   return out;
+}
+
+export function cleanPromptText(text: string) {
+  const drop = new Set(CLEAN_TAGS.map((t) => t.toLowerCase()));
+  const src = String(text ?? "");
+  if (!src.includes("[[#")) return cleanPlainPromptText(src, drop);
+  const segs = parsePromptGroups(src);
+  if (!segs.some((s) => s.type === "group")) return cleanPlainPromptText(src, drop);
+  let out = "";
+  for (const seg of segs) {
+    if (seg.type === "text") {
+      if (/^\s*§+\s*$/.test(seg.value)) {
+        out += seg.value;
+      } else {
+        out += cleanPlainPromptText(seg.value, drop);
+      }
+    } else {
+      const cleanedBody = cleanPlainPromptText(seg.body, drop).trim();
+      if (cleanedBody) out += formatPromptGroup(seg.name, cleanedBody);
+    }
+  }
+  return out.replace(/§{2,}/g, "§").replace(/^§+|§+$/g, "");
 }
 
 export function defaultImportOpts(): StudioImportOpts {
@@ -410,6 +444,9 @@ type CharRaw = {
 
 export function charactersFromParams(src: Record<string, unknown> | null | undefined): Character[] {
   const p = src || {};
+  const wb = (p.workbenchMeta && typeof p.workbenchMeta === "object" ? p.workbenchMeta : null) as {
+    characters?: CharRaw[];
+  } | null;
   const comment = (p.rawComment && typeof p.rawComment === "object" ? p.rawComment : {}) as Record<string, unknown>;
   const v4 = (p.v4Prompt || p.v4_prompt || comment.v4_prompt || {}) as {
     caption?: { char_captions?: Array<{ char_caption?: string; centers?: Array<{ x?: number; y?: number }> }> };
@@ -418,7 +455,7 @@ export function charactersFromParams(src: Record<string, unknown> | null | undef
   const v4neg = (p.v4Negative || p.v4_negative_prompt || comment.v4_negative_prompt || {}) as {
     caption?: { char_captions?: Array<{ char_caption?: string }> };
   };
-  const lists = [p.characters, p.characterPrompts, comment.characterPrompts];
+  const lists = [wb?.characters, p.characters, p.characterPrompts, comment.characterPrompts];
   let raw = lists.find(
     (list) => Array.isArray(list) && list.some((c: CharRaw) => String(c?.prompt || c?.char_caption || "").trim()),
   ) as CharRaw[] | undefined;
@@ -451,11 +488,15 @@ function num(v: unknown, fallback: number) {
 
 export function formFromItem(item: Artwork): Partial<StudioForm> {
   const p = item.params || {};
+  const wb = (p.workbenchMeta && typeof p.workbenchMeta === "object" ? p.workbenchMeta : null) as {
+    prompt?: string;
+    uc?: string;
+  } | null;
   const v4 = p.v4Prompt as { caption?: { base_caption?: string }; use_coords?: boolean } | undefined;
   const v4neg = p.v4Negative as { caption?: { base_caption?: string } } | undefined;
   return {
-    prompt: String(p.prompt || v4?.caption?.base_caption || ""),
-    uc: String(p.uc || v4neg?.caption?.base_caption || UC.heavy),
+    prompt: String(wb?.prompt || p.prompt || v4?.caption?.base_caption || ""),
+    uc: String((wb?.uc ?? p.uc) || v4neg?.caption?.base_caption || UC.heavy),
     characters: charactersFromParams(p),
     model: uiModel(String(p.model || "")),
     effort: effortFrom(p.model, p.effort),
@@ -475,12 +516,16 @@ export function formFromItem(item: Artwork): Partial<StudioForm> {
 
 export function formFromMeta(meta: Record<string, unknown> | null | undefined): Partial<StudioForm> {
   const src = meta || {};
+  const wb = (src.workbenchMeta && typeof src.workbenchMeta === "object" ? src.workbenchMeta : null) as {
+    prompt?: string;
+    uc?: string;
+  } | null;
   const comment = (src.rawComment && typeof src.rawComment === "object" ? src.rawComment : {}) as Record<string, unknown>;
   const v4 = src.v4Prompt as { caption?: { base_caption?: string }; use_coords?: boolean } | undefined;
-  const prompt = String(src.prompt || v4?.caption?.base_caption || "");
+  const prompt = String(wb?.prompt || src.prompt || v4?.caption?.base_caption || "");
   return {
     prompt,
-    uc: String(src.uc || ""),
+    uc: String(wb?.uc || src.uc || ""),
     characters: charactersFromParams(src),
     model: uiModel(String(src.model || comment.model || "")),
     effort: effortFrom(src.model || comment.model, src.effort ?? comment.effort),
@@ -502,9 +547,15 @@ export function formFromMeta(meta: Record<string, unknown> | null | undefined): 
 
 export function hasImportableMeta(meta: Record<string, unknown> | null | undefined) {
   if (!meta) return false;
+  const wb = (meta.workbenchMeta && typeof meta.workbenchMeta === "object" ? meta.workbenchMeta : null) as {
+    prompt?: string;
+    uc?: string;
+  } | null;
   const chars = charactersFromParams(meta);
   return Boolean(
-    meta.prompt ||
+    wb?.prompt ||
+      wb?.uc ||
+      meta.prompt ||
       meta.uc ||
       meta.sampler ||
       meta.steps != null ||
@@ -726,7 +777,9 @@ export function studioDownloadName(name?: string, id?: string, kind: StudioDownl
     .replace(/[^a-z0-9]/gi, "")
     .slice(0, 8);
   const base = [label, seedPart, mark].filter(Boolean).join("-");
-  return kind === "clean" ? `${base}-nodata.png` : `${base}.png`;
+  if (kind === "clean") return `${base}-nodata.png`;
+  if (kind === "nai") return `${base}-nai.png`;
+  return `${base}.png`;
 }
 
 export function placePop(trig: DOMRect, popW: number, popH: number, preferUp: boolean, vw: number, vh: number) {

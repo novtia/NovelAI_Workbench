@@ -4,7 +4,7 @@
 use super::accounts::Account;
 use super::application::GenerationService;
 use super::domain::GenerationJob;
-use super::nai_images::{composite_infill, decode_image_b64, image_to_png};
+use super::nai_images::{composite_infill, decode_image_b64, embed_workbench_meta, image_to_png};
 use super::nai_payload::*;
 use crate::kernel::blobs::{png_size, Bucket};
 use crate::kernel::clock::now_ms;
@@ -52,6 +52,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| RunErr::Other(format!("任务异常：{e}")))
+}
+
+fn with_workbench_meta(png: Vec<u8>, meta: &Value) -> Vec<u8> {
+    match meta.get("workbenchMeta").filter(|v| v.is_object()) {
+        Some(wb) => embed_workbench_meta(&png, wb),
+        None => png,
+    }
 }
 
 /// 局部重绘的接口结果是整张新图，蒙版外面要贴回原图，和官网一样。
@@ -125,6 +132,7 @@ async fn run_upscale(
     if svc.cancelled(job_id) {
         return Err(RunErr::Interrupted);
     }
+    let out = with_workbench_meta(out, &inherit);
     let rec = svc.store_image(bucket, &out)?;
     svc.stage(job_id, &rec);
     let mut meta = inherit.as_object().cloned().unwrap_or_default();
@@ -180,7 +188,10 @@ async fn post_upscale(
             out.push(rec);
             continue;
         };
-        let upscaled = svc.gateway.upscale_image(acct, &raw, get(meta, "model")).await?;
+        let upscaled = with_workbench_meta(
+            svc.gateway.upscale_image(acct, &raw, get(meta, "model")).await?,
+            meta,
+        );
         let rec = svc.store_image(bucket, &upscaled)?;
         svc.stage(job_id, &rec);
         out.push(rec);
@@ -271,7 +282,7 @@ async fn run_inner(
             let images = svc.gateway.generate_images(&acct, &payload).await?;
             let mut items = Vec::new();
             for png in images {
-                let png = infill_png(svc, body, png).await?;
+                let png = with_workbench_meta(infill_png(svc, body, png).await?, &meta);
                 let rec = svc.store_image(bucket, &png)?;
                 svc.stage(job_id, &rec);
                 items.push(rec);
@@ -329,7 +340,10 @@ async fn run_inner(
                 let url = svc.write_preview(job_id, sample, &raw);
                 svc.emit(json!({"type": "preview", "id": job_id, "url": url, "step": step, "sample": sample, "text": text}));
             } else if et == "final" && !image.is_empty() {
-                let png = infill_png(svc, body, decode_image_b64(&image)?).await?;
+                let png = with_workbench_meta(
+                    infill_png(svc, body, decode_image_b64(&image)?).await?,
+                    &meta,
+                );
                 let rec = svc.store_image(bucket, &png)?;
                 svc.stage(job_id, &rec);
                 svc.emit(json!({"type": "preview", "id": job_id, "url": get(&rec, "url"), "sample": sample, "final": true}));

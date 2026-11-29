@@ -10,7 +10,7 @@ export async function downloadArtwork(item: Artwork, kind: StudioDownloadKind) {
     return;
   }
   try {
-    await downloadImageFile(item.imageUrl, artworkDownloadName(item, kind), kind === "clean");
+    await downloadImageFile(item.imageUrl, artworkDownloadName(item, kind), kind);
   } catch (err) {
     pushToast(err instanceof Error ? err.message : "下载失败", "warn");
   }
@@ -21,8 +21,12 @@ export function DownloadChoices({ onPick }: { onPick: (kind: StudioDownloadKind)
     <>
       <div className="pop-h">下载</div>
       <button type="button" onClick={() => onPick("original")}>
-        <span>原图（带原数据）</span>
-        <span className="sub">完整 PNG，含生成参数</span>
+        <span>原图（工作台分组数据）</span>
+        <span className="sub">完整 PNG，保留分组标记</span>
+      </button>
+      <button type="button" onClick={() => onPick("nai")}>
+        <span>原图（NAI 官方数据）</span>
+        <span className="sub">剥离分组标记，兼容官网导入</span>
       </button>
       <button type="button" onClick={() => onPick("clean")}>
         <span>图片（不带数据）</span>
@@ -41,7 +45,7 @@ export function useDownloadPop() {
       return;
     }
     const rect = el.getBoundingClientRect();
-    const height = 148;
+    const height = 204;
     setPos(placePop(rect, 250, height, rect.top > height + 12, window.innerWidth, window.innerHeight));
     setOpen(true);
   }

@@ -436,7 +436,7 @@ pub fn build_payload(body: &Value) -> NaiRes<(Value, Value)> {
         .iter()
         .map(|c| json!({"prompt": c.prompt, "uc": c.uc, "center": center(c)}))
         .collect();
-    let meta = json!({
+    let mut meta = json!({
         "prompt": prompt,
         "uc": uc,
         "model": model,
@@ -461,6 +461,9 @@ pub fn build_payload(body: &Value) -> NaiRes<(Value, Value)> {
         "requestType": "generate",
         "straightAlpha": straight_alpha,
     });
+    if let Some(wb) = body.get("workbenchMeta").filter(|v| v.is_object()) {
+        meta["workbenchMeta"] = wb.clone();
+    }
     Ok((payload, meta))
 }
 

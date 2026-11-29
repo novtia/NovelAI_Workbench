@@ -892,9 +892,6 @@ impl AgentService {
             return Ok(false);
         }
 
-        let mut quick_params = ModelParamSettings::default();
-        quick_params.thinking_enabled = Some(false);
-        let gen_params = parameters::factory().build("auto".into(), "auto".into(), quick_params);
         let compact_sys = "\
 你是上下文压缩与交接专家。当前对话输入 Token 已超过 256K，需要压缩历史以便主模型在新上下文窗口中无缝继续。\n\
 请用精炼、结构化的中文输出交接摘要，必须完整保留：\n\
@@ -904,17 +901,52 @@ impl AgentService {
 4. 当前正在推进或待继续的下一步任务。\n\
 禁止寒暄与客套，直接输出高密度摘要。";
 
-        let compact_req = router::build_chat_request(
-            &quick_provider,
-            &quick_model,
-            format!("请压缩以下对话记录：\n\n{transcript}"),
-            Vec::new(),
-            compact_sys.to_string(),
-            Vec::new(),
-            gen_params,
-        )?;
+        let run_compact_with = |prov: &ModelProvider, mdl: &str| -> AppResult<ChatRequest> {
+            let gp = parameters::factory().build(
+                "auto".into(),
+                "auto".into(),
+                ModelParamSettings::default(),
+            );
+            router::build_chat_request(
+                prov,
+                mdl,
+                format!("请压缩以下对话记录：\n\n{transcript}"),
+                Vec::new(),
+                compact_sys.to_string(),
+                Vec::new(),
+                gp,
+            )
+        };
 
-        match self.provider_engine.run_turn(compact_req, None).await {
+        let mut used_provider_name = quick_provider.name.clone();
+        let mut used_model = quick_model.clone();
+        let primary_req = run_compact_with(&quick_provider, &quick_model)?;
+        let turn_res = match self.provider_engine.run_turn(primary_req, None).await {
+            Ok(turn) => Ok(turn),
+            Err(first_err) => {
+                eprintln!(
+                    "[auto-compact] quick model {}/{} failed: {}",
+                    quick_provider.name, quick_model, first_err
+                );
+                // 若快速模型调用失败且与当前主模型不同，自动回退到当前对话主模型重试
+                if let Ok((main_prov, main_model, _)) =
+                    resolve_provider_and_model(&self.vault, &settings, Some(&loaded.session), None)
+                {
+                    if main_prov.id != quick_provider.id || main_model != quick_model {
+                        used_provider_name = main_prov.name.clone();
+                        used_model = main_model.clone();
+                        let fallback_req = run_compact_with(&main_prov, &main_model)?;
+                        self.provider_engine.run_turn(fallback_req, None).await
+                    } else {
+                        Err(first_err)
+                    }
+                } else {
+                    Err(first_err)
+                }
+            }
+        };
+
+        match turn_res {
             Ok(turn) => {
                 let summary = turn
                     .response
@@ -928,8 +960,8 @@ impl AgentService {
                 }
                 let params = json!({
                     "compaction": true,
-                    "model": quick_model,
-                    "provider": quick_provider.name,
+                    "model": used_model,
+                    "provider": used_provider_name,
                     "triggerTokens": latest_input_tokens,
                     "compactedMessages": active_slice.len(),
                 });
@@ -937,7 +969,18 @@ impl AgentService {
                     .insert_message(session_id, "assistant", Some(&summary), Some(&params))?;
                 Ok(true)
             }
-            Err(_) => Ok(false),
+            Err(err) => {
+                eprintln!("[auto-compact] compaction failed completely: {err}");
+                let _ = self.store.insert_message(
+                    session_id,
+                    "error",
+                    Some(&format!(
+                        "输入已超 256K（{latest_input_tokens} tokens），自动总结换窗失败：{err}"
+                    )),
+                    None,
+                );
+                Ok(false)
+            }
         }
     }
 
