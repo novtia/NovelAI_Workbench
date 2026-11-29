@@ -74,6 +74,25 @@ export type StudioShotDrag = {
 export const STUDIO_SHOT_DRAG = "application/x-workbench-shot";
 const STUDIO_SHOT_TEXT = "workbench-shot:";
 
+/**
+ * 内存兜底：部分 WebView2 / Chromium 场景下自定义 MIME 在 dragover/drop 阶段可能被丢弃或转小写，
+ * 用模块级引用记住正在拖拽的应用内图片，dragend 时自动清理。
+ */
+let activeStudioShotDrag: StudioShotDrag | null = null;
+let dragEndHooked = false;
+
+function ensureDragEndCleanup() {
+  if (dragEndHooked || typeof window === "undefined") return;
+  dragEndHooked = true;
+  window.addEventListener("dragend", () => {
+    activeStudioShotDrag = null;
+  });
+}
+
+export function clearStudioShotDrag() {
+  activeStudioShotDrag = null;
+}
+
 export function encodeStudioShotDrag(shot: StudioShotDrag) {
   return JSON.stringify({
     id: shot.id,
@@ -97,6 +116,13 @@ export function decodeStudioShotDrag(raw: string | null | undefined): StudioShot
 }
 
 export function writeStudioShotDrag(dt: DataTransfer, shot: StudioShotDrag) {
+  ensureDragEndCleanup();
+  activeStudioShotDrag = {
+    id: shot.id,
+    blobHash: shot.blobHash || "",
+    url: shot.url || "",
+    name: shot.name || "",
+  };
   const raw = encodeStudioShotDrag(shot);
   dt.effectAllowed = "copy";
   dt.setData(STUDIO_SHOT_DRAG, raw);
@@ -104,13 +130,17 @@ export function writeStudioShotDrag(dt: DataTransfer, shot: StudioShotDrag) {
 }
 
 export function readStudioShotDrag(dt: DataTransfer | null): StudioShotDrag | null {
-  if (!dt) return null;
-  return decodeStudioShotDrag(dt.getData(STUDIO_SHOT_DRAG) || dt.getData("text/plain"));
+  if (dt) {
+    const decoded = decodeStudioShotDrag(dt.getData(STUDIO_SHOT_DRAG) || dt.getData("text/plain"));
+    if (decoded) return decoded;
+  }
+  return activeStudioShotDrag;
 }
 
 export function hasStudioShotPayload(dt: DataTransfer | null) {
+  if (activeStudioShotDrag) return true;
   if (!dt) return false;
-  return [...dt.types].includes(STUDIO_SHOT_DRAG);
+  return [...dt.types].some((t) => t.toLowerCase() === STUDIO_SHOT_DRAG);
 }
 
 export function hasFilePayload(e: DragEvent) {

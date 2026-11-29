@@ -1015,6 +1015,65 @@ impl GenerationService {
         }))
     }
 
+    /// 把漫画嵌字 / 绘气泡 / 洗白等后期成图作为已完成的生图室任务写入历史记录并推送前端事件。
+    /// 若 `source_hash` 对应已有生图记录，则自动继承其 `meta`（提示词、模型、角色槽等）。
+    pub fn record_studio_derived_image(
+        &self,
+        png: &[u8],
+        request_type: &str,
+        source_hash: Option<&str>,
+    ) -> Res<(Value, Value)> {
+        let rec = self.store_image(&Bucket::Studio, png)?;
+        let mut meta = serde_json::Map::new();
+        if let Some(src) = source_hash.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(conn) = self.k.store.connect() {
+                let pattern = format!("%{src}%");
+                let inherited: Option<String> = conn
+                    .query_row(
+                        "SELECT meta_json FROM projections_jobs
+                         WHERE status='done' AND items_json LIKE ?1
+                         ORDER BY created_at DESC LIMIT 1",
+                        [pattern],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(raw_meta) = inherited {
+                    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw_meta) {
+                        meta = obj;
+                    }
+                }
+            }
+            meta.insert("sourceHash".into(), json!(src));
+        }
+        meta.insert("requestType".into(), json!(request_type));
+        meta.insert("width".into(), get(&rec, "width").clone());
+        meta.insert("height".into(), get(&rec, "height").clone());
+
+        let job_id = new_id();
+        let now = now_ms();
+        let mut job: GenerationJob = self.k.load(&job_id)?;
+        job.queue(json!({
+            "source": "studio",
+            "payload": {},
+            "client": {},
+            "progress": {
+                "text": "完成",
+                "kind": request_type,
+                "width": get(&rec, "width"),
+                "height": get(&rec, "height"),
+            },
+            "createdAt": now,
+        }))?;
+        job.complete(json!([rec.clone()]), Value::Object(meta), Value::Null, now);
+        self.k
+            .commit(&mut job, Some(&format!("job.derived:{job_id}")))?;
+        let public = self.get_job(&job_id)?;
+        if let Some(p) = &public {
+            self.emit(json!({"type": "job", "job": p}));
+        }
+        Ok((rec, public.unwrap_or(Value::Null)))
+    }
+
     /// 记下这次任务写出的文件，结束时把没被完成事件引用的删掉。
     pub fn stage(&self, job_id: &str, item: &Value) {
         let bucket = get(item, "bucket")

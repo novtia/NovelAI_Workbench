@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { Brain, ImagePlus, Send, Square } from "lucide-react";
-import { fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
+import { clearStudioShotDrag, fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
 import { useAgentStore } from "@/state/agentStore";
 import { useUiStore } from "@/state/uiStore";
 import { getThinkingControlSpec, resolveEffortForSpec } from "./thinkingCapabilities";
@@ -122,9 +122,29 @@ export function AgentComposer() {
     }
   };
 
+  const extractBlobHash = (raw: string | null | undefined): string | null => {
+    const text = String(raw || "");
+    const m = text.match(/\/blobs\/([a-f0-9]{64})/i);
+    return m ? m[1].toLowerCase() : null;
+  };
+
+  const extractBlobHashFromDataTransfer = (dt: DataTransfer): string | null => {
+    for (const mime of ["text/uri-list", "text/html", "text/plain"]) {
+      const hit = extractBlobHash(dt.getData(mime));
+      if (hit) return hit;
+    }
+    return null;
+  };
+
   const canAcceptDrop = (dt: DataTransfer | null) => {
     if (!dt) return false;
-    return hasStudioShotPayload(dt) || [...dt.types].includes("Files");
+    const types = [...dt.types];
+    return (
+      hasStudioShotPayload(dt) ||
+      types.includes("Files") ||
+      types.includes("text/uri-list") ||
+      types.includes("text/html")
+    );
   };
 
   const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
@@ -155,13 +175,21 @@ export function AgentComposer() {
     setDragOver(false);
     useUiStore.getState().hideOverlay();
     const shot = readStudioShotDrag(e.dataTransfer);
+    clearStudioShotDrag();
     if (shot) {
-      if (shot.blobHash) {
-        void addBlobAttachment(shot.blobHash);
+      const hash = shot.blobHash || extractBlobHash(shot.url);
+      if (hash) {
+        void addBlobAttachment(hash);
       } else if (shot.url) {
         const file = await fileFromShotRef(shot);
         if (file) void addFileAttachment(file);
       }
+      textareaRef.current?.focus();
+      return;
+    }
+    const blobFromDrag = extractBlobHashFromDataTransfer(e.dataTransfer);
+    if (blobFromDrag) {
+      void addBlobAttachment(blobFromDrag);
       textareaRef.current?.focus();
       return;
     }

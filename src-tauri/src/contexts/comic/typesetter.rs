@@ -279,8 +279,46 @@ fn resolve_renderable_char(font: &FontArc, ch: char) -> Option<char> {
     (font.glyph_id(fallback).0 != 0).then_some(fallback)
 }
 
+/// 规范化漫画台词中的转义换行符：
+/// 把模型常误输出的字面 `\n`、`\r\n`、`/n`、`<br>` 统一转为真正的换行符 `\n`。
+pub fn normalize_comic_text(raw: &str) -> String {
+    let s = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("<BR/>", "\n")
+        .replace("<BR />", "\n")
+        .replace("<BR>", "\n");
+
+    // 兼容模型把换行打成 `/n` 或 `/N`（避免误伤英文路径/单词，仅当后面不是 ASCII 字母时替换）
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '/' && i + 1 < chars.len() && matches!(chars[i + 1], 'n' | 'N') {
+            let next_is_ascii_alpha = chars
+                .get(i + 2)
+                .map(|c| c.is_ascii_alphabetic())
+                .unwrap_or(false);
+            if !next_is_ascii_alpha {
+                out.push('\n');
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn sanitize_text_for_font(font: &FontArc, raw: &str) -> String {
-    raw.chars()
+    normalize_comic_text(raw)
+        .chars()
         .filter_map(|ch| resolve_renderable_char(font, ch))
         .collect()
 }
@@ -583,6 +621,14 @@ fn raster_blend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_comic_text_handles_escaped_newlines() {
+        assert_eq!(normalize_comic_text("洞外那帮人\\n还没走"), "洞外那帮人\n还没走");
+        assert_eq!(normalize_comic_text("别乱叫/n快闭嘴"), "别乱叫\n快闭嘴");
+        assert_eq!(normalize_comic_text("第一行\\r\\n第二行<br/>第三行"), "第一行\n第二行\n第三行");
+        assert_eq!(normalize_comic_text("a/name"), "a/name");
+    }
 
     #[test]
     fn vertical_column_layout_wraps_cleanly() {

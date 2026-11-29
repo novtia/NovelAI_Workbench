@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { ArrowLeft, ChevronDown, PanelRightClose, Plus, Settings, Trash2 } from "lucide-react";
+import { clearStudioShotDrag, fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
 import { useAgentStore } from "@/state/agentStore";
 import { useSession } from "@/state/session";
+import { useUiStore } from "@/state/uiStore";
 import { AgentAskUserBar } from "./AgentAskUserBar";
 import { AgentComposer } from "./AgentComposer";
 import { ActiveStreamMessage, MessageItem } from "./components/MessageItem";
@@ -32,6 +34,8 @@ export function AgentPanel() {
   const deleteSession = useAgentStore((s) => s.deleteSession);
   const returnToParent = useAgentStore((s) => s.returnToParent);
   const send = useAgentStore((s) => s.send);
+  const addBlobAttachment = useAgentStore((s) => s.addBlobAttachment);
+  const addFileAttachment = useAgentStore((s) => s.addFileAttachment);
   const setView = useSession((s) => s.setView);
 
   const [sessOpen, setSessOpen] = useState(false);
@@ -83,8 +87,63 @@ export function AgentPanel() {
   const hasConfiguredProvider = providers.some((p) => p.enabled && p.hasApiKey && p.models.length > 0);
   const title = activeSession?.title || "新对话";
 
+  const canAcceptPanelDrop = (dt: DataTransfer | null) => {
+    if (!dt || parentReturnId) return false;
+    const types = [...dt.types];
+    return (
+      hasStudioShotPayload(dt) ||
+      types.includes("Files") ||
+      types.includes("text/uri-list") ||
+      types.includes("text/html")
+    );
+  };
+
+  const onPanelDragOver = (e: DragEvent<HTMLElement>) => {
+    if (!canAcceptPanelDrop(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    useUiStore.getState().hideOverlay();
+  };
+
+  const onPanelDrop = async (e: DragEvent<HTMLElement>) => {
+    if (!canAcceptPanelDrop(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    useUiStore.getState().hideOverlay();
+    const shot = readStudioShotDrag(e.dataTransfer);
+    clearStudioShotDrag();
+    if (shot) {
+      const m = String(shot.url || "").match(/\/blobs\/([a-f0-9]{64})/i);
+      const hash = shot.blobHash || (m ? m[1].toLowerCase() : "");
+      if (hash) {
+        void addBlobAttachment(hash);
+      } else if (shot.url) {
+        const file = await fileFromShotRef(shot);
+        if (file) void addFileAttachment(file);
+      }
+      window.dispatchEvent(new CustomEvent("wb:agent-focus-composer"));
+      return;
+    }
+    for (const mime of ["text/uri-list", "text/html", "text/plain"]) {
+      const m = String(e.dataTransfer.getData(mime) || "").match(/\/blobs\/([a-f0-9]{64})/i);
+      if (m) {
+        void addBlobAttachment(m[1].toLowerCase());
+        window.dispatchEvent(new CustomEvent("wb:agent-focus-composer"));
+        return;
+      }
+    }
+    const files = Array.from(e.dataTransfer.files || []).filter((f) => f.type.startsWith("image/"));
+    for (const f of files) void addFileAttachment(f);
+    if (files.length) window.dispatchEvent(new CustomEvent("wb:agent-focus-composer"));
+  };
+
   return (
-    <aside className="ag-panel" aria-label="全局智能体面板">
+    <aside
+      className="ag-panel"
+      aria-label="全局智能体面板"
+      onDragOver={onPanelDragOver}
+      onDrop={(e) => void onPanelDrop(e)}
+    >
       <header className="ag-head" ref={popRef}>
         <span className="pane-no" aria-hidden="true">
           靈

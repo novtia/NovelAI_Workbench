@@ -24,11 +24,13 @@ use crate::contexts::comic::bubble_draw::{
 };
 use crate::contexts::comic::cleaner::clean_bubble;
 use crate::contexts::comic::detector::{detect_bubbles, draw_annotated_preview, ensure_model};
-use crate::contexts::comic::typesetter::{load_font_by_choice, render_typeset_item};
+use crate::contexts::comic::typesetter::{
+    load_font_by_choice, normalize_comic_text, render_typeset_item,
+};
 use crate::contexts::comic::{BubbleBox, TextDirection, TypesetSpec};
 use crate::contexts::gallery::application::GalleryService;
+use crate::contexts::generation::application::GenerationService;
 use crate::contexts::settings::application::SettingsService;
-use crate::kernel::blobs::Bucket;
 use crate::kernel::bus::Kernel;
 use crate::util::to_client;
 
@@ -36,6 +38,7 @@ pub const TOOL_NAME: &str = "ComicTypeset";
 
 pub struct ComicTypesetTool {
     spec: ToolSpec,
+    generation: Arc<GenerationService>,
     gallery: Arc<GalleryService>,
     settings: Arc<SettingsService>,
     kernel: Arc<Kernel>,
@@ -44,6 +47,7 @@ pub struct ComicTypesetTool {
 
 impl ComicTypesetTool {
     pub fn new(
+        generation: Arc<GenerationService>,
         gallery: Arc<GalleryService>,
         settings: Arc<SettingsService>,
         kernel: Arc<Kernel>,
@@ -234,6 +238,7 @@ impl ComicTypesetTool {
                 read_only: false,
                 concurrency_safe: false,
             },
+            generation,
             gallery,
             settings,
             kernel,
@@ -241,7 +246,7 @@ impl ComicTypesetTool {
         }
     }
 
-    fn load_source_bytes(&self, input: &Value) -> Result<Vec<u8>, String> {
+    fn load_source_bytes(&self, input: &Value) -> Result<(Vec<u8>, Option<String>), String> {
         if let Some(raw_ref) = input
             .get("blob_hash")
             .and_then(Value::as_str)
@@ -251,7 +256,7 @@ impl ComicTypesetTool {
             if let Some(hash) = extract_sha256(raw_ref) {
                 if let Some(bytes) = self.kernel.blobs.get(&hash) {
                     if !bytes.is_empty() {
-                        return Ok(bytes);
+                        return Ok((bytes, Some(hash)));
                     }
                 }
             }
@@ -274,7 +279,8 @@ impl ComicTypesetTool {
                 .unwrap_or("");
             if let Some(bytes) = self.kernel.blobs.get(hash) {
                 if !bytes.is_empty() {
-                    return Ok(bytes);
+                    let src_hash = (!hash.is_empty()).then(|| hash.to_string());
+                    return Ok((bytes, src_hash));
                 }
             }
             return Err(format!("图库作品 {artwork_id} 原图不存在"));
@@ -285,7 +291,8 @@ impl ComicTypesetTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return std::fs::read(path_str).map_err(|e| format!("读取本地图片失败：{e}"));
+            let bytes = std::fs::read(path_str).map_err(|e| format!("读取本地图片失败：{e}"))?;
+            return Ok((bytes, None));
         }
         Err("请提供图片来源（blob_hash、artwork_id 或 path）".into())
     }
@@ -332,8 +339,8 @@ impl Tool for ComicTypesetTool {
                 ));
             }
 
-            let raw_bytes = match self.load_source_bytes(&input) {
-                Ok(b) => b,
+            let (raw_bytes, source_hash) = match self.load_source_bytes(&input) {
+                Ok(v) => v,
                 Err(e) => return Ok(ToolResult::error(e)),
             };
             let img = match image::load_from_memory(&raw_bytes) {
@@ -464,6 +471,8 @@ impl Tool for ComicTypesetTool {
                     let out_png = copy_png_text_chunks(&raw_bytes, &encode_rgba_png(&rgba));
                     self.store_and_return_image(
                         &out_png,
+                        "comic_clean",
+                        source_hash.as_deref(),
                         json!({
                             "action": "clean",
                             "cleaned_count": targets.len(),
@@ -485,12 +494,12 @@ impl Tool for ComicTypesetTool {
                     let mut rendered_info = Vec::new();
 
                     for item in &items_arr {
-                        let text = item
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
+                        let text = normalize_comic_text(
+                            item.get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim(),
+                        );
                         if text.is_empty() {
                             continue;
                         }
@@ -570,6 +579,8 @@ impl Tool for ComicTypesetTool {
                     let out_png = copy_png_text_chunks(&raw_bytes, &encode_rgba_png(&rgba));
                     self.store_and_return_image(
                         &out_png,
+                        "comic_typeset",
+                        source_hash.as_deref(),
                         json!({
                             "action": "typeset",
                             "rendered_count": rendered_info.len(),
@@ -614,12 +625,12 @@ impl Tool for ComicTypesetTool {
                     let mut drawn_info = Vec::new();
 
                     for item in &bubbles_arr {
-                        let text = item
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
+                        let text = normalize_comic_text(
+                            item.get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim(),
+                        );
                         if text.is_empty() {
                             continue;
                         }
@@ -707,6 +718,8 @@ impl Tool for ComicTypesetTool {
                     let out_png = copy_png_text_chunks(&raw_bytes, &encode_rgba_png(&rgba));
                     self.store_and_return_image(
                         &out_png,
+                        "comic_draw_bubbles",
+                        source_hash.as_deref(),
                         json!({
                             "action": "draw_bubbles",
                             "drawn_count": drawn_info.len(),
@@ -721,26 +734,46 @@ impl Tool for ComicTypesetTool {
 }
 
 impl ComicTypesetTool {
-    fn store_and_return_image(&self, png: &[u8], mut extra: Value) -> AppResult<ToolResult> {
-        let (digest, thumb_hash) = match self.kernel.blobs.put_image(&Bucket::Studio, png, None) {
+    fn store_and_return_image(
+        &self,
+        png: &[u8],
+        request_type: &str,
+        source_hash: Option<&str>,
+        mut extra: Value,
+    ) -> AppResult<ToolResult> {
+        let (rec, job) = match self.generation.record_studio_derived_image(
+            png,
+            request_type,
+            source_hash,
+        ) {
             Ok(v) => v,
             Err(e) => return Ok(ToolResult::error(format!("保存成图失败：{}", e.message))),
         };
-        let url = assets::blob_path(&digest);
-        let thumb_url = assets::blob_path(if thumb_hash.is_empty() {
-            &digest
-        } else {
-            &thumb_hash
-        });
+        let digest = rec["blobHash"].as_str().unwrap_or("").to_string();
+        let url = rec["url"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| assets::blob_path(&digest));
+        let thumb_url = rec["thumbUrl"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| url.clone());
+        let job_id = job["id"].as_str().unwrap_or("").to_string();
         let mut attachments = Vec::new();
         let (w, h) = match prepare_image_bytes(png) {
             Ok((att, w, h)) => {
                 attachments.push(att);
                 (w, h)
             }
-            Err(_) => (0, 0),
+            Err(_) => (
+                rec["width"].as_u64().unwrap_or(0) as u32,
+                rec["height"].as_u64().unwrap_or(0) as u32,
+            ),
         };
         if let Some(obj) = extra.as_object_mut() {
+            if !job_id.is_empty() {
+                obj.insert("jobId".into(), json!(job_id));
+            }
             obj.insert("blobHash".into(), json!(digest));
             obj.insert("url".into(), json!(url));
             obj.insert("thumbUrl".into(), json!(thumb_url));

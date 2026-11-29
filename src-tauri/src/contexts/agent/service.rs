@@ -298,7 +298,7 @@ impl AgentService {
         tools.register_todo_list(TodoListTool::new());
         tools.register(FixToolCallTool::new());
         tools.register(NovelAITool::new(
-            generation,
+            generation.clone(),
             gallery.clone(),
             kernel.clone(),
         ));
@@ -319,6 +319,7 @@ impl AgentService {
             data_dir.to_path_buf(),
         ));
         tools.register(ComicTypesetTool::new(
+            generation,
             gallery,
             settings.clone(),
             kernel.clone(),
@@ -739,6 +740,98 @@ impl AgentService {
         })
     }
 
+    /// 把用户消息附带的图片（应用内 Blob 或本地上传文件）的路径、blob_hash、尺寸及关联生图元数据整理成结构化文本，
+    /// 随消息一并交给模型，避免模型调用 ComicTypeset / ReadImage 时找不到图片定位而去盲搜图库。
+    fn format_attachments_context(&self, atts: &[AgentAttachment]) -> String {
+        if atts.is_empty() {
+            return String::new();
+        }
+        let mut lines = vec![
+            "<attached_images>".to_string(),
+            "以下为用户本条消息附带的图片真实定位与元数据（调用 ComicTypeset / ReadImage 等工具时请直接使用此处的 blob_hash 或 path，无需再去图库或生图室搜索）：".to_string(),
+        ];
+        for (idx, att) in atts.iter().enumerate() {
+            let n = idx + 1;
+            let size_str = match (att.width, att.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w}x{h}"),
+                _ => "unknown".to_string(),
+            };
+            if let Some(hash) = att
+                .blob_hash
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let url = crate::assets::blob_path(hash);
+                let disk_path = self
+                    .kernel
+                    .blobs
+                    .find(hash)
+                    .map(|p| p.to_string_lossy().into_owned());
+                lines.push(format!("- 附图 #{n}（应用内工作台图片，{size_str}，{}）：", att.mime));
+                lines.push(format!("  - blob_hash: {hash}"));
+                lines.push(format!("  - url: {url}"));
+                if let Some(p) = disk_path {
+                    lines.push(format!("  - path: {p}"));
+                }
+                if let Ok(conn) = self.kernel.store.connect() {
+                    let pattern = format!("%{hash}%");
+                    if let Ok((job_id, raw_meta)) = conn.query_row(
+                        "SELECT id, meta_json FROM projections_jobs
+                         WHERE status='done' AND items_json LIKE ?1
+                         ORDER BY created_at DESC LIMIT 1",
+                        [pattern],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    ) {
+                        lines.push(format!("  - source_job_id: {job_id}"));
+                        if let Ok(Value::Object(meta)) = serde_json::from_str::<Value>(&raw_meta) {
+                            if let Some(req_type) =
+                                meta.get("requestType").and_then(Value::as_str).filter(|s| !s.is_empty())
+                            {
+                                lines.push(format!("  - request_type: {req_type}"));
+                            }
+                            if let Some(model) =
+                                meta.get("model").and_then(Value::as_str).filter(|s| !s.is_empty())
+                            {
+                                lines.push(format!("  - model: {model}"));
+                            }
+                            if let Some(seed) = meta.get("seed").and_then(Value::as_i64) {
+                                lines.push(format!("  - seed: {seed}"));
+                            }
+                            if let Some(prompt) =
+                                meta.get("prompt").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+                            {
+                                lines.push(format!("  - prompt: {}", prompt.trim()));
+                            }
+                            if let Some(uc) =
+                                meta.get("uc").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+                            {
+                                lines.push(format!("  - uc: {}", uc.trim()));
+                            }
+                            if let Some(chars) =
+                                meta.get("characters").and_then(Value::as_array).filter(|a| !a.is_empty())
+                            {
+                                if let Ok(s) = serde_json::to_string(chars) {
+                                    lines.push(format!("  - characters: {s}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let disk_path = self
+                    .store
+                    .media_root()
+                    .join(&att.session_id)
+                    .join(&att.rel_path);
+                lines.push(format!("- 附图 #{n}（本地上传/粘贴图片，{size_str}，{}）：", att.mime));
+                lines.push(format!("  - path: {}", disk_path.to_string_lossy()));
+            }
+        }
+        lines.push("</attached_images>".to_string());
+        lines.join("\n")
+    }
+
     fn build_history_turns(&self, session_id: &str, exclude_msg_id: &str, limit: usize) -> AppResult<Vec<HistoryTurn>> {
         let loaded = self.store.load_session(session_id)?;
         let all_msgs = loaded.messages;
@@ -824,7 +917,7 @@ impl AgentService {
             } else {
                 Vec::new()
             };
-            let text = if m.role == "user"
+            let base_text = if m.role == "user"
                 && m.params
                     .get("viaInputFile")
                     .and_then(Value::as_bool)
@@ -834,6 +927,15 @@ impl AgentService {
                 Some("用户的输入已写入 input.txt，请调用 `ReadUserInput` 工具读取。".to_string())
             } else {
                 m.text
+            };
+            let text = if m.role == "user" && !m.attachments.is_empty() {
+                let att_ctx = self.format_attachments_context(&m.attachments);
+                match base_text {
+                    Some(t) if !t.trim().is_empty() => Some(format!("{t}\n\n{att_ctx}")),
+                    _ => Some(att_ctx),
+                }
+            } else {
+                base_text
             };
             turns.push(HistoryTurn {
                 role: m.role,
@@ -1143,12 +1245,26 @@ impl AgentService {
             .map(str::to_string)
             .unwrap_or_else(|| raw_user_text.clone());
 
+        let att_ctx = self.format_attachments_context(&user_msg.attachments);
         let prompt_for_model = if via_input_file && !file_content.trim().is_empty() {
-            let _ = write_user_input(&self.input_root, session_id, &file_content)?;
-            "用户的最新输入已写入 input.txt。请先调用 `ReadUserInput` 工具读取 input.txt 中的完整内容，再根据读取到的内容进行回复或执行任务。"
-                .to_string()
-        } else {
+            let full_file_content = if att_ctx.is_empty() {
+                file_content
+            } else {
+                format!("{file_content}\n\n{att_ctx}")
+            };
+            let _ = write_user_input(&self.input_root, session_id, &full_file_content)?;
+            let base = "用户的最新输入已写入 input.txt。请先调用 `ReadUserInput` 工具读取 input.txt 中的完整内容，再根据读取到的内容进行回复或执行任务。";
+            if att_ctx.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}\n\n{att_ctx}")
+            }
+        } else if att_ctx.is_empty() {
             raw_user_text
+        } else if raw_user_text.trim().is_empty() {
+            att_ctx
+        } else {
+            format!("{raw_user_text}\n\n{att_ctx}")
         };
 
         let chat_request = router::build_chat_request(

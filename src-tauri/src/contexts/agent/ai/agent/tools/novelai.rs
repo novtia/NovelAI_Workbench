@@ -71,7 +71,7 @@ impl NovelAITool {
                     "properties": {
                         "prompt": {
                             "type": "string",
-                            "description": "主体正向提示词（固定死 Tag + 英文自然语言画面/方格行；禁含单格差分动作 Tag、台词原文或 Text:）。"
+                            "description": "主体正向提示词（固定死 Tag + 单幅英文自然语言画面，或多格漫画仅写纯几何切格布局句；多格严禁在主体写逐格剧情行，且禁含单格差分动作 Tag、台词原文或 Text:）。"
                         },
                         "uc": {
                             "type": "string",

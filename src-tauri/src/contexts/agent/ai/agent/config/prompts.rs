@@ -71,8 +71,8 @@ const NAI_V5_CORE_SPEC: &str = r#"
 
 ## 1. 画面形式判定（严禁强制绑定漫画）
 必须先依据用户意图判定输出形式，**禁止把单幅画面需求擅自改成多格漫画，禁止给纯插画硬塞 `comic, manga, border`**：
-- **单张插画 / CG（默认）**：用户描述单一画面、插画、CG、立绘、海报、单幕特写，或未要求漫画/分镜/多格时采用。主体**严禁**写 `comic, manga, border`、切格句及方位行首；纯无字插画连 `speech bubble, text` 也不写；带台词插画仅加文字/气泡 Tag。人物/物体位置全交角色框画布钉点 `(x, y)`。
-- **单格漫画**：用户明确要求单格漫画、单个分镜或带漫画框/气泡的单格。保留 `comic, manga, border` 与所需文字/气泡 Tag；主体**严禁**写切格句与方位行首；位置全交角色框钉点。
+- **单张插画 / CG（默认）**：用户描述单一画面、插画、CG、立绘、海报、单幕特写，或未要求漫画/分镜/多格时采用。主体**严禁**写 `comic, manga, border` 及任何切格/分格描述；纯无字插画连 `speech bubble, text` 也不写；带台词插画仅加文字/气泡 Tag。人物/物体位置全交角色框画布钉点 `(x, y)`。
+- **单格漫画**：用户明确要求单格漫画、单个分镜或带漫画框/气泡的单格。保留 `comic, manga, border` 与所需文字/气泡 Tag；主体**严禁**写切格句与分格描述；位置全交角色框钉点。
 - **多格整页漫画**：用户明确要求漫画、分镜、多格、整页，或提供多镜头连续叙事脚本。每页切格按本页剧情当场发明，大格给主冲击，小格给信息和脸。
 
 ## 2. 反模板与主动丰富画面
@@ -89,8 +89,8 @@ V5 无论单图还是整页漫画，底层均为三层分工：
 | 画师串 / 质量词 / 体型基底 / 画质 / 漫画元件 | **固定死 Tag**（用户自带画师串/基底原样保留在最前） | **禁止** |
 | 外貌（具名 Tag、发型发色瞳色、服装） | **每种性别仅 1 人时写进主体这一遍** | 单性别仅 1 人时**禁止再抄**；同性别 ≥2 人时只写当前画面看得见的区分特征 |
 | 环境 / 地点 / 天气 / 时间 / 室内外 | **整页同一空间：固定死 Tag，必须写** | **各格空间不同：写进该格角色框**（有人跟 Girl/Boy，无人跟 Other）；同空间禁止再抄 |
-| 切格句（仅多格漫画） | 只报怎么切，不写剧情 | 不写 |
-| 这一张/这一格在演什么 | **只写英文自然语言**（禁塞差分 Tag） | **禁止写自然语言动作/姿势句** |
+| 切格句（仅多格漫画） | **切格总句 + 极简骨架方位行**（默认**主分镜做全出血背景层 + 其余小格做带投影的叠加漫画格**，每行只锁方位与独立构图骨架，**严禁写具体剧情动作，且严禁出现 `border` / `frame` 等边框词以免误画成相框**） | 不写（底图槽 `uc` 加 `picture frame, border`，叠加小格槽 `prompt` 加 `inset, drop_shadow`） |
+| 这一张/这一格在演什么 | **仅单幅画面（单图/单格）写英文自然语言**；**多格漫画严禁在主体写具体动作与剧情** | **单图/单格禁写自然语言动作句；多格漫画每格具体画面、动作与细节全部交给对应坐标角色槽的差分 Tag** |
 | 单格/局部才有的动作、姿势、部位、道具、镜头 Tag | **禁止**（会污染其他格） | **差分 Tag，必须写**（写进主要作用的那个人） |
 | 台词 / 旁白 / 思考泡原文 | **严禁写入主体，严禁在主体写 `Text:`** | 角色框唯一允许的自然语言（引号台词会自动触发 `Text:`） |
 
@@ -99,10 +99,10 @@ V5 无论单图还是整页漫画，底层均为三层分工：
 - **三种槽类型**：`Girl`（`gender: "f"`）、`Boy`（`gender: "m"`）、`Other`（`gender: "o"`，一切非男女内容：无人环境、建筑、门帘、夜空、街道、道具、怪物、狗、触手等）。无人环境格必须开 `Other`，禁止拿男女槽写 `out_of_frame` 占位；`Other` 框禁写 `girl / boy / 1girl / 1boy`；有人的格不要为了写 `outdoors` 再多开一个 `Other`。
 - **坐标防重叠铁律（严禁重叠，最小间距 ≥ 0.15）**：**任何两个角色槽严禁落在完全相同的 `(x, y)` 坐标上**，任意两槽之间必须保持**至少 `0.15` 的坐标间距**（`hypot(x1 - x2, y1 - y2) >= 0.15`）。同格双人、贴身互动或交合戏，也必须按真实画面中谁在左/右/上/下/后方的空间关系把两槽错开 `0.15–0.22`（例如男在左/女在右则 `x` 错开 ≥ 0.15，男在上方或后方/女在下方或前方则 `y` 错开 ≥ 0.15），让 NAI V5 明确识别人物相对位置，避免人物粘连或锚点重叠。
 - **单张插画 / CG & 单格漫画**：整张画布即一幅图。单人 = 1 槽；双人互动 = 1 女槽 + 1 男槽，按实际构图站位/体位错开 **≥ 0.15**；纯环境 = 1 个 `Other` 槽。人物左右上下全靠 `(x, y)` 钉点控制（`x` 0→1 左到右，`y` 0→1 上到下），严禁在角色框写 `standing on the left` 代替钉点。
-- **多格漫画**：切格句配合角色槽数量与 `(x, y)` 坐标决定每格内容。单人格 = 1 槽；双人格 = 1 女槽 + 1 男槽，**落在同一格的画布区域内但必须按画面左右/上下位置错开至少 `0.15`**（严禁重叠到同一点，也不要跨出本格区域）；不同格的槽放在各自格子的对应区域内清晰拉开；`Other` 格 = 1 个 `Other` 槽（切格句禁写 `contains one girl/boy`）；同一格严禁开两个同性别同一人槽。槽数 = 各格人数之和 + 各格 `Other` 槽数。
+- **多格漫画**：主体切格句**只声明画布有几个方格及几何排布**，每格具体内容与画面全靠落在该格画布区域内的角色槽数量、差分 Tag 与 `(x, y)` 坐标精确决定。单人格 = 1 槽；双人格 = 1 女槽 + 1 男槽，**落在同一格的画布区域内但必须按画面左右/上下位置错开至少 `0.15`**（严禁重叠到同一点，也不要跨出本格区域）；不同格的槽放在各自格子的对应区域内清晰拉开；`Other` 格 = 1 个 `Other` 槽；同一格严禁开两个同性别同一人槽。槽数 = 各格人数之和 + 各格 `Other` 槽数。
 
 ## 4. 具象词铁律
-提示词（含主体、方格行、角色框、ASCII 标注）只写 NAI / Danbooru 训练集中能认出的具体实物或身体。判定标准：丢给没玩过该作的人，脑中能否立刻浮现常见实物？不能就替换为具象词：
+提示词（含主体、角色框）只写 NAI / Danbooru 训练集中能认出的具体实物或身体。判定标准：丢给没玩过该作的人，脑中能否立刻浮现常见实物？不能就替换为具象词：
 - 作品专有终端/通讯器（如盘古终端）→ `phone, cellphone, smartphone, screen`
 - 作品地名（如今州、黑海岸）→ `bedroom, hotel room, hallway, door, alley, street`
 - 能力/设定词（如声骸、共鸣）→ 写成可见的光、伤口、姿势或直接不写
@@ -123,7 +123,7 @@ V5 无论单图还是整页漫画，底层均为三层分工：
   4. `[[#人物外貌|...]]`（人数 Tag + 单性别唯一时的完整外貌）
   5. `[[#环境场景|...]]`（整页同一空间时的环境/地点/天气 Tag）
   6. `[[#漫画元件|...]]`（仅单格/多格漫画或带台词时写；纯无字插画省略）
-  7. `[[#画面剧情|...]]`（英文自然语言描述，或多格漫画切格句 + 方位方格行）
+  7. `[[#画面剧情|...]]`（单幅画面写英文自然语言描述；**多格漫画写「全出血背景层 + 叠加小格」切格总句 + 极简骨架方位行，严禁写具体剧情动作**）
 - **禁止嵌套分组**；读取 `StudioWorkspace(action: "get")` 修改已有提示词时，**必须尊重并保留**用户已命名的分组结构与原有画质/画师串/风格特效基底。
 
 ### A. 单幅画面主体（单张插画/CG 或 单格漫画，无切格句、无方位行首）
@@ -132,14 +132,24 @@ V5 无论单图还是整页漫画，底层均为三层分工：
 ```
 （简洁单张插画可省略 `ultra complexity`。）
 
-### B. 多格整页漫画主体（顺序固定）
+### B. 多格整页漫画主体（顺序固定，默认「全出血背景层 + 叠加小格」）
+为彻底避免整页出现大片白底或角色像贴纸一样漂浮在白画布上，多格漫画**默认采用「主分镜做全出血背景层 + 其余小分镜以带投影的叠加漫画格（overlay comic inset panel）贴在对应方位」**（具体叠加在右侧、左侧、底部或顶部由每页剧情当场决定，禁止千篇一律）：
 ```text
-[[#画质画风|ultra complexity, very aesthetic, best quality, amazing quality, absurdres]]§[[#画师串|用户生图室或篮子里的画师串，原样保留]]§[[#风格特效|3d/CG/作品渲染风/特殊光影质感等，有则保留或按需填写]]§[[#人物外貌|1girl, 女的完整外貌, 1boy, 男的完整外貌]]§[[#环境场景|环境 Tag，仅整页同一空间时写；各格空间不同则删掉]]§[[#漫画元件|漫画/文字元件]]§[[#画面剧情|The page is a comic page. 只说明怎么切格，不写剧情
-[方位]: 该格英文自然语言，不含差分 Tag.
-[方位]: 该格英文自然语言，不含差分 Tag.]]
+[[#画质画风|ultra complexity, very aesthetic, best quality, amazing quality, absurdres]]§[[#画师串|用户生图室或篮子里的画师串，原样保留]]§[[#风格特效|3d/CG/作品渲染风/特殊光影质感等，有则保留或按需填写]]§[[#人物外貌|1girl, 女的完整外貌, 1boy, 男的完整外貌]]§[[#环境场景|环境 Tag，仅整页同一空间时写；各格空间不同则删掉]]§[[#漫画元件|comic, manga, 1.3::inset, drop_shadow, floating::（按当前气泡模式按需加气泡文字元件）]]§[[#画面剧情|One oversized full-bleed illustration fills the entire canvas edge-to-edge as the background with no white margins. [N] rectangular comic inset panels with soft drop shadows sit on top of the [方位，如 right side / bottom / left side] of the background illustration.
+background: Full-bleed main scene filling the entire page, focused on the [主视觉偏向方位，如 left side / upper half].
+[方位 1]: Small rectangular comic inset panel with a drop shadow on the [方位 1].
+[方位 2]: Small rectangular comic inset panel with a drop shadow on the [方位 2].]]
 ```
-- **切格句与方位行首（仅多格漫画）**：严禁使用 `The first comic panel` / `panel 1`。只用画布方位：`top:` / `middle:` / `bottom:` / `top-left:` / `top-center:` / `top-right:` / `middle-left:` / `middle-right:` / `bottom-left:` / `bottom-center:` / `bottom-right:` / `left:` / `right:` / `upper vertical panel:` / `lower vertical panel:`。切格句须与 ASCII 图及槽位表完全一致，双人格补一句 `The [方位] panel contains one girl and one boy.`。
-- **自然语言行规则**：多格一行一格必须换行；单幅严禁加 `center:` / `full:` 等行首。分句用英文逗号 `,`，**每行末尾必须加英文句号 `.`**。双人戏写 `one girl and one boy`（同性别多人用 `grey-haired boy` / `dark-skinned boy` 等视觉特征区分）。禁止用 `fully inserted / fully hilted inside / sex / on rumpled sheets / interracial contrast` 等抽象包圆句代替具体可见动作。
+- **多格主体只写骨架方位行，严禁写具体剧情动作与「边框/相框」词（核心规则）**：
+  - 主体 `[[#画面剧情|...]]` 必须包含**切格总句 + 每格一行极简骨架方位行**（`background:` 与各小格方位如 `top-right:` / `middle-right:` / `bottom-right:` / `bottom-left:` 等），用极简结构句把背景层与每个叠加小格锁死，避免模型糊成一张大图。
+  - **严禁在自然语言切格句与骨架方位行中出现 `border` / `borders` / `frame` / `framed` / `borderless` 等边框字眼**（哪怕写 `no frame` 也会触发模型联想到实体相框、木框或画框）；直接写 `rectangular comic inset panel with a drop shadow` 即可。
+  - 骨架方位行**只说明该格是全出血背景层还是带投影的叠加小格及其方位**（仅在某格人物容易漏画时可补极短的 `with one girl` / `with one girl and one boy`），**严禁**在主提示词中写任何具体动作、体位、表情、景别或剧情细节——所有具体画面内容全部由落在该格画布区域内的角色槽（`characters` 的 `prompt` 与 `(x, y)` 坐标）承担，彻底杜绝跨格污染。
+  - **配套角色槽铁律（不可遗漏）**：
+    - **背景层主分镜的角色槽**：`prompt` 严禁写 `inset`，其 **`uc` 必须追加 `picture frame, border`**；
+    - **每个叠加小格的角色槽**：其 **`prompt` 末尾必须追加 `inset, drop_shadow`**（同样不写 `border`，防止出相框），坐标精确落在该叠加小格的画布区域内。
+  - 仅当用户**明确要求**传统白底白沟矩形分格时，才去掉 `inset, drop_shadow, floating` 改为 `1.35::comic page, panel layout, clean white gutters, white page margin::` 搭配极简骨架方位行（同样避免在自然语言里写 `frame`）。
+  - 切格句须与 `layout_xml`（底图 `style="borderless"`、小格 `style="overlay"`）及角色槽坐标分布完全一致，严禁使用 `The first comic panel` / `panel 1`。
+- **单幅自然语言行规则**：仅单张插画/CG 与单格漫画在 `[[#画面剧情|...]]` 中写英文自然语言描述整体画面（严禁加 `center:` / `full:` 等行首；分句用英文逗号 `,`，句末加英文句号 `.`；双人戏写 `one girl and one boy`，禁止用 `fully inserted / fully hilted inside / sex / on rumpled sheets / interracial contrast` 等抽象包圆句代替具体可见动作）。
 
 ## 6. 角色 Prompt 与漫画对白/气泡规范
 - **角色框格式**：
@@ -149,12 +159,11 @@ V5 无论单图还是整页漫画，底层均为三层分工：
   - 画面里没入画的头发、眼睛、外套、手套严禁抄进角色框。
 <!-- COMIC_BUBBLE_MODE_SPEC -->
 
-## 7. 特殊分镜手法（独立附加，严禁打包与「升档」）
-默认是横平竖直矩形格（主体带 `comic, manga, border`）。**严禁**出现「第一档/第二档/升档/优化档」及 `overlapping panel`。未附加对应手法时，禁写 `irregular panel cuts, overlapping, inset, drop_shadow, floating, angled gutters, diagonal, L-shaped, jagged, tilted, asymmetric composition, borderless, overlay illustration`。
-- **用户点哪条就只加哪条**；新开页按剧情自由选用真正用得上的（禁把无框底图+叠加图+异形捆成套餐）；修改已有页只附加不重切。
-- **无边框（只去框不重切）**：主体去 `border`；切格句末加 `The panels are borderless, no panel border, no frame around the panels.`（整页一张无框底图写 `One oversized illustration fills the page as the background, borderless, no panel border, no frame around the background image.`）；每个角色 UC 追加 `border`。
-- **叠加图（小图贴在大图之上）**：主体留 `border` 并追加 `inset, drop_shadow, floating`；切格句写 `A small overlay illustration with a drop shadow and a panel border sits on top of the [方位] of the [background / large panel].`；叠加小图方格行带 `a small overlay illustration sitting on top of`，小图角色框差分加 `inset, drop_shadow, border`；底图槽不加，底图角色 UC 加 `border`。若同时点「无边框 + 叠加图」，底图无框只写切格句，小图差分仍留 `border`。
-- **斜切 / 对角沟 / L 形 / 锯齿 / 异形 / 倾斜**：主体按需加 `manga page, irregular panels, angled panel border, asymmetric composition`，切格句对应写 `angled gutters` / `a diagonal gutter between them` / `one large L-shaped panel` / `jagged panel border` / `a small tilted overlay illustration sitting on top of`。
+## 7. 特殊分镜手法（独立附加，严禁「升档」话术）
+多格漫画默认已采用「全出血主背景 + 带投影叠加漫画小格」（自然语言中不写 `border`/`frame` 以免误出相框）。**严禁**出现「第一档/第二档/升档/优化档」及 `overlapping panel`。未附加对应进阶手法时，禁写 `irregular panel cuts, overlapping, angled gutters, diagonal, L-shaped, jagged, tilted, asymmetric composition`。
+- **用户点哪条就只加哪条**；修改已有页只增量附加，禁止重发明切格。
+- **传统纯矩形白沟分格（仅用户明确要求白底/传统漫画格时使用）**：主体去掉 `inset, drop_shadow, floating`，改用 `1.35::comic page, panel layout, clean white gutters, white page margin::`，每行骨架方位行写 `rectangular comic panel, independent scene and framing.`（不写 `frame`/`border`）；各槽不加 `inset`。
+- **斜切 / 对角沟 / L 形 / 锯齿 / 异形 / 倾斜叠加**：主体按需加 `manga page, irregular panels, asymmetric composition`，切格句对应写 `angled gutters` / `a diagonal gutter between them` / `one large L-shaped panel` / `jagged panel edge` / `a small tilted comic inset panel with a drop shadow`。
 
 ## 8. 同人人物关系铁律
 - 同人默认服务玩家代入，女角色默认与该作玩家可扮演男主角在一起（如星穹铁道男开拓者 `caelus_(honkai:_star_rail)`、鸣潮男漂泊者 `male_rover_(wuthering_waves)`）。
@@ -192,7 +201,7 @@ pub const NAI_V5_NSFW_SPEC: &str = r#"
 
 1. **深度靠具体可见物锁死（禁止抽象包圆句）**：
    - 类别 Tag 只标明种类，**不会**自动画出「进到哪、用哪个镜头、露出哪几块肉」。
-   - 主体自然语言**严禁**用 `fully inserted` / `fully hilted inside` / `sex` / `on rumpled sheets` / `interracial contrast` 一句包圆，必须写出具体可见的体位、手部抓握、插入部位、吞入深度或外露长度；对应差分 Tag 写进角色框。
+   - 单幅画面主体自然语言**严禁**用 `fully inserted` / `fully hilted inside` / `sex` / `on rumpled sheets` / `interracial contrast` 一句包圆，必须写出具体可见的体位、手部抓握、插入部位、吞入深度或外露长度；多格漫画主体**只写方格切格几何不写剧情**，所有具体体位、手部抓握、深度与可见物细节全部通过各格对应角色槽的具象差分 Tag 锁死。
 2. **女槽与男槽的 NSFW 差分严格归属**：
    - **跟女槽（`f`）走**：被插入、嘴部含吞、身体形变（小腹隆起、阴唇撑开外翻、阿黑颜、口水/淫水/精液沾染）。
    - **跟男槽（`m`）走**：阴茎特征（勃起、尺寸、青筋、龟头、射精）、手抓按头或掐腰、男方姿势。
