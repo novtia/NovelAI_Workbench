@@ -215,6 +215,23 @@ pub static SCHEMA: Lazy<Vec<(&'static str, Section)>> = Lazy::new(|| {
             ],
         ),
         (
+            "comic",
+            vec![
+                ("bubbleMode", strs("nai_bubble", &["nai_bubble", "post_draw"])),
+                ("model", strs("int8", &["int8", "v4s_int8"])),
+                ("autoDownload", bool_(true)),
+                ("threshold", float(json!(0.35), 0.1, 0.9)),
+                ("includeFreeText", bool_(false)),
+                (
+                    "defaultDirection",
+                    strs("auto", &["auto", "vertical", "horizontal"]),
+                ),
+                ("font", str_("", 260)),
+                ("defaultStroke", bool_(false)),
+                ("cleanOtherBubbles", bool_(false)),
+            ],
+        ),
+        (
             "artistTest",
             vec![
                 ("presetId", str_("", 64)),

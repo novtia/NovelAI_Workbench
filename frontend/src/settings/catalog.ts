@@ -29,7 +29,7 @@ export type SettingItem = {
 
 export type SettingsPageId = SectionId | "agent" | "data";
 
-export type SettingGroup = { title: string; items: SettingItem[]; custom?: "accounts" | "lotteryApply" };
+export type SettingGroup = { title: string; items: SettingItem[]; custom?: "accounts" | "lotteryApply" | "comicModels" };
 
 export type SectionMeta = {
   id: SectionId;
@@ -467,6 +467,102 @@ export const SECTIONS: SectionMeta[] = [
             key: "tokenWarn",
             label: "Prompt 超出 Token 上限时提醒",
             keywords: "1471",
+            control: { kind: "switch" },
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "comic",
+    title: "漫画",
+    desc: "本地漫画对话框检测模型（ONNX）、自动洗白与中文嵌字排版设置。",
+    groups: [
+      {
+        title: "漫画对白与提示词模式",
+        items: [
+          {
+            section: "comic",
+            key: "bubbleMode",
+            label: "气泡生成与嵌字模式",
+            hint: "「NAI 生成气泡」：提示词让 NAI 画气泡，后期可检测洗白重嵌中文；「后期直接绘气泡」：提示词剔除 NAI 气泡/文字，生图只出纯画面，后期由智能体直接绘制矢量漫画气泡并填入中文台词。",
+            keywords: "气泡 提示词 模式 嵌字 speech bubble post_draw nai_bubble",
+            control: {
+              kind: "segmented",
+              options: [
+                { value: "nai_bubble", label: "NAI 生成气泡" },
+                { value: "post_draw", label: "后期直接绘气泡" },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        title: "本地模型与字体",
+        custom: "comicModels",
+        items: [],
+      },
+      {
+        title: "气泡检测参数",
+        items: [
+          {
+            section: "comic",
+            key: "autoDownload",
+            label: "缺模型时自动下载",
+            hint: "关闭后若本地未安装所选模型，调用检测时会提示你先在此页手动下载。",
+            keywords: "comic onnx 自动下载 气泡 模型",
+            control: { kind: "switch" },
+          },
+          {
+            section: "comic",
+            key: "threshold",
+            label: "检测置信度阈值",
+            hint: "越低越不容易漏框，越高越少误检；常规漫画推荐 0.35。",
+            keywords: "threshold 置信度 阈值 气泡 检测",
+            control: { kind: "slider", min: 0.1, max: 0.9, step: 0.05, digits: 2 },
+          },
+          {
+            section: "comic",
+            key: "includeFreeText",
+            label: "默认包含气泡外散落文字",
+            hint: "开启后 detect 也会框出气泡外的拟声词/旁白文字（text_free）。",
+            keywords: "text_free 拟声词 旁白 散落文字",
+            control: { kind: "switch" },
+          },
+        ],
+      },
+      {
+        title: "洗白与嵌字默认值",
+        items: [
+          {
+            section: "comic",
+            key: "defaultDirection",
+            label: "默认排版方向",
+            hint: "「自动」会按气泡长宽比智能选择：竖长气泡用日漫竖排，扁宽气泡用横排。",
+            keywords: "竖排 横排 排版 方向 vertical horizontal",
+            control: {
+              kind: "segmented",
+              options: [
+                { value: "auto", label: "自动" },
+                { value: "vertical", label: "日漫竖排" },
+                { value: "horizontal", label: "横排" },
+              ],
+            },
+          },
+          {
+            section: "comic",
+            key: "defaultStroke",
+            label: "默认文字反色描边",
+            hint: "给嵌入的中文台词加一圈反色描边（黑字配白边、白字配黑边），在复杂底色上更清晰。",
+            keywords: "描边 stroke 边框 嵌字",
+            control: { kind: "switch" },
+          },
+          {
+            section: "comic",
+            key: "cleanOtherBubbles",
+            label: "嵌字时顺带洗白其他气泡",
+            hint: "开启后，未填台词的其他检测到气泡也会一并洗白，避免残留 NAI 乱码。",
+            keywords: "洗白 清字 乱码 气泡 clean",
             control: { kind: "switch" },
           },
         ],

@@ -905,24 +905,65 @@
 .ag-pcard-chars {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .ag-pcard-char {
   border: 1px solid var(--line);
-  border-radius: 2px;
-  padding: 6px 8px;
-  background: rgba(255, 255, 255, .45);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, .04);
+  overflow: hidden;
 }
 
 .ag-pcard-char-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  padding: 5px 7px;
   font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ag-pcard-char-head:hover {
+  background: rgba(255, 255, 255, .04);
+}
+
+.ag-pcard-char-chev {
+  display: inline-flex;
+  color: var(--ink-4);
+  flex: none;
+}
+
+.ag-pcard-char-chev svg {
+  width: 12px;
+  height: 12px;
+}
+
+.ag-pcard-char-quote {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--ink-3);
+  padding: 0 5px;
+  border-radius: 2px;
+  background: var(--paper-2);
+}
+
+.ag-pcard-char-body {
+  padding: 6px 8px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ag-pcard-char-uc-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .ag-pcard-gender {

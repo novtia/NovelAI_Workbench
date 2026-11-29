@@ -9,6 +9,7 @@ import { SECTIONS, AGENT_PAGE, DATA_PAGE, allItems, findSection, matchesQuery, t
 import { Card, SettingRow } from "./controls";
 import { AccountsPanel } from "./AccountsPanel";
 import { AgentSettingsPanel } from "./AgentSettingsPanel";
+import { ComicModelsPanel } from "./ComicModelsPanel";
 import { DataMaintenancePanel, LotteryApplyPanel } from "./panels";
 import { SystemSettingsPanel } from "./SystemSettingsPanel";
 
@@ -17,6 +18,7 @@ const PAGE_ICONS: Record<SettingsPageId, LucideIcon> = {
   appearance: NAV_ICONS.appearance,
   gallery: NAV_ICONS.gallery,
   generation: NAV_ICONS.studio,
+  comic: NAV_ICONS.comic,
   artistTest: NAV_ICONS.artistTest,
   lottery: NAV_ICONS.lottery,
   basket: NAV_ICONS.basket,
@@ -190,6 +192,8 @@ export function SettingsView() {
                 section!.groups.map((g) =>
                   g.custom === "accounts" ? (
                     <AccountsPanel key={g.title} />
+                  ) : g.custom === "comicModels" ? (
+                    <ComicModelsPanel key={g.title} />
                   ) : (
                     <Card key={g.title} title={g.title}>
                       {g.items.map((item) => (

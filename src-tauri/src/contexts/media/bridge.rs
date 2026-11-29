@@ -23,6 +23,86 @@ static BRIDGE_CHUNKS: Lazy<Mutex<HashMap<String, Vec<String>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static DOC_TITLES: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static BRIDGE_FETCH_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
+
+pub(crate) fn is_same_site_origin(current_url: &str, base_url: &str) -> bool {
+    let Ok(cur) = tauri::Url::parse(current_url) else {
+        return false;
+    };
+    let Ok(base) = tauri::Url::parse(base_url) else {
+        return false;
+    };
+    if !matches!(cur.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(cur_host) = cur.host_str() else {
+        return false;
+    };
+    let Some(base_host) = base.host_str() else {
+        return false;
+    };
+    let normalize = |h: &str| {
+        let lower = h.to_lowercase();
+        lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+    };
+    normalize(cur_host) == normalize(base_host)
+}
+
+pub(crate) fn is_cf_challenge_url(url: &str) -> bool {
+    url.contains("/cdn-cgi/challenge-platform") || url.contains("__cf_chl_")
+}
+
+pub(crate) fn is_challenge_or_error_title(title: &str, base_url: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with("__WB_RES_") || trimmed.starts_with("__WB_PART_") {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("站点安全验证")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower == "about:blank"
+    {
+        return true;
+    }
+    const BLOCKED_KEYWORDS: &[&str] = &[
+        "just a moment",
+        "请稍候",
+        "attention required",
+        "security check",
+        "cloudflare",
+        "checking your browser",
+        "verify you are human",
+        "verifying you are human",
+        "ddos-guard",
+        "无法访问此页面",
+        "无法访问",
+        "can't be reached",
+        "can’t be reached",
+        "403 forbidden",
+        "503 service",
+        "502 bad gateway",
+        "privacy error",
+        "隐私设置错误",
+    ];
+    if BLOCKED_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    if let Ok(base) = tauri::Url::parse(base_url) {
+        if let Some(host) = base.host_str() {
+            let host_lower = host.to_lowercase();
+            let host_bare = host_lower.strip_prefix("www.").unwrap_or(&host_lower);
+            if lower == host_lower || lower == host_bare {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub const DEFAULT_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 /// Danbooru REST API (`.json`) 在无 `cf_clearance` 时会对伪装成桌面浏览器的 `Mozilla/5.0` User-Agent
@@ -100,6 +180,16 @@ pub fn open_cf_verify_window(
         .map_err(|e| DomainError::bad(format!("站点地址无效 {}：{e}", site.base_url)))?;
 
     if let Some(win) = app.get_webview_window(&label) {
+        let was_visible = win.is_visible().unwrap_or(false);
+        if !was_visible {
+            // 切换 VPN 节点或会话失效后重新打开隐藏窗口时，强制重新导航以在新网络出口下触发真实检测/刷新会话
+            DOC_TITLES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&label);
+            let _ = win.eval("window.__WB_RELOADING__ = true;");
+            let _ = win.navigate(target_url);
+        }
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -271,8 +361,79 @@ pub fn harvest_user_agent(site: &MediaSite) -> String {
     }
 }
 
-/// 在验证窗口内执行一段脚本并通过窗口 Title / URL 哈希或事件回传 JSON。
-/// 注意：外部站点没有 `window.__TAURI_INTERNALS__`，因此利用 `win.url()` / `win.title()` 与 `cookies_for_url` 最可靠！
+/// 在验证窗口内执行轻量 DOM 探针，确认页面已完成加载且当前 DOM 中不存在 Cloudflare 质询元素。
+/// 用于应对“WebView2 因真实浏览器 TLS 指纹被 CF 直接放行、没有 `cf_clearance` Cookie”或“同标题重载后未再次触发 `on_document_title_changed`”的场景。
+async fn probe_dom_ready(win: &WebviewWindow) -> Option<(bool, String)> {
+    let _guard = BRIDGE_FETCH_LOCK.lock().await;
+    let req_id = next_bridge_req_id();
+    let req_id_json = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
+
+    let (tx, rx) = oneshot::channel::<Value>();
+    PENDING_BRIDGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(req_id.clone(), tx);
+
+    let js = format!(
+        r##"(function() {{
+          var rid = {req_id_json};
+          var origTitle = window.__WB_ORIG_TITLE__ || document.title || "";
+          if (origTitle.indexOf("__WB_") === 0) origTitle = "";
+          if (origTitle) window.__WB_ORIG_TITLE__ = origTitle;
+          var res;
+          if (window.__WB_RELOADING__) {{
+            res = {{ ready: false, title: "" }};
+          }} else if (typeof window.__WB_PROBE_CF__ === "function") {{
+            res = window.__WB_PROBE_CF__();
+          }} else {{
+            var ready = document.readyState === "interactive" || document.readyState === "complete";
+            var t = String(document.title || "").toLowerCase();
+            var ch = Boolean(
+              window._cf_chl_opt ||
+              document.querySelector('#challenge-running, #challenge-stage, #cf-challenge-running, .cf-browser-verification, iframe[src*="challenges.cloudflare.com"]') ||
+              t.indexOf("just a moment") !== -1 ||
+              t.indexOf("请稍候") !== -1 ||
+              t.indexOf("attention required") !== -1 ||
+              t.indexOf("security check") !== -1
+            );
+            res = {{ ready: Boolean(ready && !ch), title: String(document.title || "") }};
+          }}
+          try {{
+            var payload = JSON.stringify({{ id: rid, res: res }});
+            var b64 = btoa(unescape(encodeURIComponent(payload)));
+            document.title = "__WB_RES_" + rid + "__:" + b64;
+            setTimeout(function() {{ try {{ if (origTitle) document.title = origTitle; }} catch(e){{}} }}, 15);
+          }} catch (err) {{
+            document.title = "__WB_RES_" + rid + "__:ERR";
+          }}
+        }})();"##
+    );
+
+    if win.eval(&js).is_err() {
+        PENDING_BRIDGE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req_id);
+        return None;
+    }
+
+    let parsed = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    PENDING_BRIDGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req_id);
+
+    let val = parsed?;
+    let ready = val["ready"].as_bool().unwrap_or(false);
+    let title = val["title"].as_str().unwrap_or("").to_string();
+    Some((ready, title))
+}
+
+/// 在验证窗口内检测是否已脱离 Cloudflare 质询页。
+/// 注意：外部站点没有 `window.__TAURI_INTERNALS__`，因此结合 `win.url()`、`DOC_TITLES`、`cookies_for_url` 与 DOM 探针判断最可靠。
 pub async fn probe_cf_ready(app: &AppHandle, site: &MediaSite) -> Value {
     let label = cf_window_label(&site.id);
     let Some(win) = app.get_webview_window(&label) else {
@@ -291,7 +452,7 @@ pub async fn probe_cf_ready(app: &AppHandle, site: &MediaSite) -> Value {
         .cloned()
         .unwrap_or_default();
     let title = if !doc_title.is_empty() {
-        doc_title
+        doc_title.clone()
     } else {
         win.title().unwrap_or_default()
     };
@@ -299,28 +460,41 @@ pub async fn probe_cf_ready(app: &AppHandle, site: &MediaSite) -> Value {
     let cookie_header = harvest_cf_cookies(app, site).unwrap_or_default();
     let has_clearance = cookie_header.contains("cf_clearance=");
 
-    let title_lower = title.to_lowercase();
-    let is_bridge_title = title.starts_with("__WB_RES_") || title.starts_with("__WB_PART_");
-    let is_challenge_title = title_lower.contains("just a moment")
-        || title_lower.contains("请稍候")
-        || title_lower.contains("attention required")
-        || title_lower.contains("security check")
-        || title_lower.contains("cloudflare")
-        || title_lower.starts_with("站点安全验证");
+    let url_on_site = is_same_site_origin(&current_url, &site.base_url);
+    let not_cf_challenge_url = !is_cf_challenge_url(&current_url);
 
-    let url_on_site = current_url.starts_with("http://") || current_url.starts_with("https://");
-    let not_cf_challenge_url = !current_url.contains("/cdn-cgi/challenge-platform")
-        && !current_url.contains("__cf_chl_");
-
-    // 判断是否已在窗口内通过 Cloudflare：
-    // 只有当页面已经脱离质询页（真实站点标题已加载且无质询标题）且拥有 cf_clearance 时才算真正通过。
-    // 注意：不能因为拥有其它统计/会话 Cookie（如 _ga）就误判为已过盾！
-    let verified = url_on_site
-        && not_cf_challenge_url
-        && !title.trim().is_empty()
-        && !is_bridge_title
-        && !is_challenge_title
-        && has_clearance;
+    // 判断是否已在窗口内脱离 Cloudflare 质询页：
+    // 1) 若已有有效站点标题且持有 cf_clearance，直接判定通过；
+    // 2) 若 WebView2 因使用真实浏览器 TLS 指纹未被 CF 下发质询（无 cf_clearance Cookie），
+    //    或同标题重载后尚未触发 on_document_title_changed，则通过 DOM 探针确认页面已就绪且无 CF 质询元素。
+    let mut effective_title = title;
+    let mut verified = false;
+    if url_on_site && not_cf_challenge_url {
+        let doc_title_valid = !doc_title.trim().is_empty()
+            && !is_challenge_or_error_title(&doc_title, &site.base_url);
+        if doc_title_valid && has_clearance {
+            verified = true;
+        } else if doc_title_valid || doc_title.trim().is_empty() {
+            if let Some((dom_ready, dom_title)) = probe_dom_ready(&win).await {
+                if !dom_title.trim().is_empty()
+                    && !dom_title.starts_with("__WB_")
+                    && !is_challenge_or_error_title(&dom_title, &site.base_url)
+                {
+                    DOC_TITLES
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(label.clone(), dom_title.clone());
+                    effective_title = dom_title;
+                }
+                if dom_ready
+                    && !effective_title.trim().is_empty()
+                    && !is_challenge_or_error_title(&effective_title, &site.base_url)
+                {
+                    verified = true;
+                }
+            }
+        }
+    }
 
     json!({
         "windowOpen": visible,
@@ -328,7 +502,7 @@ pub async fn probe_cf_ready(app: &AppHandle, site: &MediaSite) -> Value {
         "hasClearance": has_clearance,
         "cookie": cookie_header,
         "userAgent": harvest_user_agent(site),
-        "title": title,
+        "title": effective_title,
         "url": current_url,
     })
 }
@@ -363,14 +537,21 @@ pub async fn webview_fetch_json(
         return None;
     };
 
-    // 检查窗口当前是否处于真实站点同源下、非 CF 质询页且已取得 cf_clearance
+    // 检查窗口当前是否处于真实站点同源下且非 CF 质询页（不再强制要求 cf_clearance，
+    // 因为 WebView2 在部分 VPN 节点上会直接放行而不下发 cf_clearance Cookie）
     let current_url = win.url().map(|u| u.to_string()).unwrap_or_default();
-    let site_origin = site.base_url.trim_end_matches('/');
-    let cookie_header = harvest_cf_cookies(app, site).unwrap_or_default();
-    if !current_url.starts_with(site_origin)
-        || current_url.contains("/cdn-cgi/challenge-platform")
-        || current_url.contains("__cf_chl_")
-        || !cookie_header.contains("cf_clearance=")
+    let doc_title = DOC_TITLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&label)
+        .cloned()
+        .unwrap_or_default();
+    let has_clearance = harvest_cf_cookies(app, site)
+        .map(|c| c.contains("cf_clearance="))
+        .unwrap_or(false);
+    if !is_same_site_origin(&current_url, &site.base_url)
+        || is_cf_challenge_url(&current_url)
+        || (!has_clearance && is_challenge_or_error_title(&doc_title, &site.base_url))
     {
         if let Some(l) = log {
             l.debug(
@@ -378,7 +559,8 @@ pub async fn webview_fetch_json(
                 json!({
                     "siteId": site.id,
                     "currentUrl": current_url,
-                    "hasClearance": cookie_header.contains("cf_clearance="),
+                    "docTitle": doc_title,
+                    "hasClearance": has_clearance,
                 }),
             );
         }
@@ -389,8 +571,6 @@ pub async fn webview_fetch_json(
     let req_id_json = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
     let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
 
-    static BRIDGE_FETCH_LOCK: Lazy<tokio::sync::Mutex<()>> =
-        Lazy::new(|| tokio::sync::Mutex::new(()));
     let _guard = BRIDGE_FETCH_LOCK.lock().await;
 
     let (tx, rx) = oneshot::channel::<Value>();

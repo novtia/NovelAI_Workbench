@@ -5,6 +5,7 @@ pub mod storage;
 
 #[cfg(test)]
 mod tests {
+    use super::bridge::{is_cf_challenge_url, is_challenge_or_error_title, is_same_site_origin};
     use super::domain::{
         is_valid_kind, KIND_AITAG, KIND_DANBOORU, KIND_WEBPAGE, SITE_AITAG_ID, SITE_DANBOORU_ID,
     };
@@ -89,6 +90,33 @@ mod tests {
             "application/json",
             r#"[{"id": 1}]"#
         ));
+    }
+
+    #[test]
+    fn validates_cf_window_origin_and_titles() {
+        let base = "https://danbooru.donmai.us";
+        assert!(is_same_site_origin("https://danbooru.donmai.us/posts", base));
+        assert!(is_same_site_origin("https://www.danbooru.donmai.us/", base));
+        assert!(!is_same_site_origin("https://danbooru.donmai.us.evil.com/", base));
+        assert!(!is_same_site_origin("about:blank", base));
+
+        assert!(is_cf_challenge_url(
+            "https://danbooru.donmai.us/cdn-cgi/challenge-platform/h/b/orchestrate"
+        ));
+        assert!(is_cf_challenge_url(
+            "https://danbooru.donmai.us/?__cf_chl_rt_tk=abc"
+        ));
+        assert!(!is_cf_challenge_url("https://danbooru.donmai.us/posts"));
+
+        assert!(is_challenge_or_error_title("", base));
+        assert!(is_challenge_or_error_title("Just a moment...", base));
+        assert!(is_challenge_or_error_title("站点安全验证 · Danbooru（通过后自动收起）", base));
+        assert!(is_challenge_or_error_title("danbooru.donmai.us", base));
+        assert!(is_challenge_or_error_title("https://danbooru.donmai.us/", base));
+        assert!(is_challenge_or_error_title("__WB_RES_mreq_1__:abc", base));
+        assert!(is_challenge_or_error_title("403 Forbidden", base));
+        assert!(!is_challenge_or_error_title("Anime Image Board | Danbooru", base));
+        assert!(!is_challenge_or_error_title("Posts - Danbooru", base));
     }
 
     #[test]

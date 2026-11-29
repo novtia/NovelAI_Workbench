@@ -124,9 +124,23 @@ export const PromptCardView = memo(function PromptCardView({ data }: { data: Pro
   const hasVisualLayout = Boolean(data.layoutXml && parseLayoutXml(data.layoutXml));
   const [showLayout, setShowLayout] = useState(Boolean(hasVisualLayout || data.asciiLayout));
   const [showUc, setShowUc] = useState(false);
+  const [expandedChars, setExpandedChars] = useState<Record<number, boolean>>({});
+  const [expandedCharUc, setExpandedCharUc] = useState<Record<number, boolean>>({});
   const [busyAction, setBusyAction] = useState<"replace" | "replace_gen" | "direct" | null>(null);
 
   const chars = data.characters ?? [];
+  const allCharsExpanded = chars.length > 0 && chars.every((_, i) => Boolean(expandedChars[i]));
+  const toggleAllChars = () => {
+    if (allCharsExpanded) {
+      setExpandedChars({});
+    } else {
+      const next: Record<number, boolean> = {};
+      chars.forEach((_, i) => {
+        next[i] = true;
+      });
+      setExpandedChars(next);
+    }
+  };
   const modeLabel = MODE_LABELS[data.mode || "illustration"] || data.mode || "提示词方案";
 
   const buildStudioPayload = () => {
@@ -312,30 +326,83 @@ export const PromptCardView = memo(function PromptCardView({ data }: { data: Pro
         <div className="ag-pcard-sec">
           <div className="ag-pcard-sec-bar">
             <span>角色槽（{chars.length}）</span>
+            <button type="button" className="ag-pcard-copy" onClick={toggleAllChars}>
+              {allCharsExpanded ? "全部收起" : "全部展开"}
+            </button>
           </div>
           <div className="ag-pcard-chars">
             {chars.map((c, idx) => {
               const g = c.gender || "f";
               const x = typeof c.x === "number" ? c.x.toFixed(2) : "0.50";
               const y = typeof c.y === "number" ? c.y.toFixed(2) : "0.50";
+              const isOpen = Boolean(expandedChars[idx]);
+              const showSlotUc = Boolean(expandedCharUc[idx]);
+              const quoteMatch = /that says\s+"([^"]+)"/i.exec(c.prompt);
+              const quote = quoteMatch ? quoteMatch[1].trim() : "";
               return (
-                <div key={idx} className="ag-pcard-char">
-                  <div className="ag-pcard-char-head">
+                <div key={idx} className={`ag-pcard-char${isOpen ? " is-open" : ""}`}>
+                  <div
+                    className="ag-pcard-char-head"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() =>
+                      setExpandedChars((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setExpandedChars((prev) => ({ ...prev, [idx]: !prev[idx] }));
+                      }
+                    }}
+                  >
+                    <span className="ag-pcard-char-chev">
+                      {isOpen ? <ChevronDown /> : <ChevronRight />}
+                    </span>
+                    <i className={`ag-lcv-dot g-${g}`}>{idx + 1}</i>
                     <span className={`ag-pcard-gender g-${g}`}>{GENDER_LABELS[g] || g}</span>
-                    <span className="ag-pcard-char-label">{c.label || `角色 ${idx + 1}`}</span>
+                    <span className="ag-pcard-char-label" title={c.label || `角色 ${idx + 1}`}>
+                      {c.label || `角色 ${idx + 1}`}
+                    </span>
+                    {quote && !isOpen ? (
+                      <span className="ag-pcard-char-quote" title={quote}>
+                        “{quote}”
+                      </span>
+                    ) : null}
                     <span className="ag-pcard-coord">
                       ({x}, {y})
                     </span>
                     <button
                       type="button"
                       className="ag-pcard-copy"
-                      onClick={() => copyText(c.prompt, c.label || `角色 ${idx + 1}`)}
+                      title="复制该槽 Prompt"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        copyText(c.prompt, c.label || `角色 ${idx + 1}`);
+                      }}
                     >
                       <Copy />
                     </button>
                   </div>
-                  <div className="ag-pcard-char-prompt">{c.prompt}</div>
-                  {c.uc ? <div className="ag-pcard-char-uc">UC: {c.uc}</div> : null}
+                  {isOpen ? (
+                    <div className="ag-pcard-char-body">
+                      <div className="ag-pcard-char-prompt">{c.prompt}</div>
+                      {c.uc ? (
+                        <div className="ag-pcard-char-uc-wrap">
+                          <button
+                            type="button"
+                            className="ag-pcard-sec-toggle"
+                            onClick={() =>
+                              setExpandedCharUc((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                            }
+                          >
+                            {showSlotUc ? <ChevronDown /> : <ChevronRight />}
+                            <span>角色 UC</span>
+                          </button>
+                          {showSlotUc ? <div className="ag-pcard-char-uc">{c.uc}</div> : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               );
             })}

@@ -53,6 +53,18 @@ export type Settings = {
     streamPreview: boolean;
     tokenWarn: boolean;
   };
+  /** 漫画气泡检测、自动洗白与中文嵌字设置 */
+  comic: {
+    bubbleMode: "nai_bubble" | "post_draw";
+    model: "int8" | "v4s_int8";
+    autoDownload: boolean;
+    threshold: number;
+    includeFreeText: boolean;
+    defaultDirection: "auto" | "vertical" | "horizontal";
+    font: string;
+    defaultStroke: boolean;
+    cleanOtherBubbles: boolean;
+  };
   /** 单画师图库里「给画师生成测试图」的参数（悬停补图；测试集没有预设时也用它） */
   artistTest: {
     /** 空串 = 用下面的自定义参数；否则直接套用这个生图预设 */
@@ -167,6 +179,17 @@ export const DEFAULT_SETTINGS: Settings = {
     autoOpenJobs: false,
     streamPreview: true,
     tokenWarn: true,
+  },
+  comic: {
+    bubbleMode: "nai_bubble",
+    model: "int8",
+    autoDownload: true,
+    threshold: 0.35,
+    includeFreeText: false,
+    defaultDirection: "auto",
+    font: "",
+    defaultStroke: false,
+    cleanOtherBubbles: false,
   },
   artistTest: {
     presetId: "",

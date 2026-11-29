@@ -36,6 +36,8 @@ thiserror = "1"
 ulid = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto", "use_pem"] }
+ort = { version = "=2.0.0-rc.15", features = ["download-binaries", "copy-dylibs"] }
+ab_glyph = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

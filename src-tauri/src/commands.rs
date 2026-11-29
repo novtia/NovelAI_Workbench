@@ -896,3 +896,76 @@ pub fn open_external_url(url: String) -> R {
     }
     Ok(json!({ "opened": true }))
 }
+
+// ---------- 漫画气泡检测模型与字体管理 ----------
+
+#[tauri::command]
+pub fn comic_models_status(s: S<'_>) -> R {
+    let models = crate::contexts::comic::detector::list_models_status(&s.data_dir);
+    let fonts = crate::contexts::comic::typesetter::list_available_fonts(&s.data_dir);
+    let models_dir = crate::contexts::comic::detector::models_dir(&s.data_dir);
+    let fonts_dir = crate::contexts::comic::typesetter::fonts_dir(&s.data_dir);
+    Ok(json!({
+        "models": models,
+        "fonts": fonts,
+        "modelsDir": models_dir.to_string_lossy(),
+        "fontsDir": fonts_dir.to_string_lossy(),
+    }))
+}
+
+#[tauri::command]
+pub async fn comic_model_download(s: S<'_>, model_id: String) -> R {
+    let mode = s.settings.value("network", "proxyMode");
+    let (proxy_url, no_proxy) = match mode.as_str().unwrap_or("system") {
+        "none" => (None, true),
+        "custom" => (
+            s.settings
+                .value("network", "proxyUrl")
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(String::from),
+            false,
+        ),
+        _ => (None, false),
+    };
+    crate::contexts::comic::detector::download_model(
+        &s.data_dir,
+        &model_id,
+        proxy_url.as_deref(),
+        no_proxy,
+    )
+    .await
+    .map_err(DomainError::internal)?;
+    comic_models_status(s)
+}
+
+#[tauri::command]
+pub fn comic_model_delete(s: S<'_>, model_id: String) -> R {
+    crate::contexts::comic::detector::delete_model(&s.data_dir, &model_id)
+        .map_err(DomainError::internal)?;
+    comic_models_status(s)
+}
+
+#[tauri::command]
+pub fn comic_open_dir(s: S<'_>, kind: String) -> R {
+    let dir = match kind.as_str() {
+        "models" => crate::contexts::comic::detector::models_dir(&s.data_dir),
+        "fonts" => crate::contexts::comic::typesetter::fonts_dir(&s.data_dir),
+        _ => return Err(DomainError::bad("仅支持打开 models 或 fonts 目录")),
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| DomainError::internal(format!("创建目录失败：{e}")))?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+    Ok(json!({ "opened": true, "path": dir.to_string_lossy() }))
+}

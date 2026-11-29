@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod comic;
 pub mod gallery;
 pub mod generation;
 pub mod identity;

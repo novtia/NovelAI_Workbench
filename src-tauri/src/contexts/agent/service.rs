@@ -27,6 +27,7 @@ use super::ai::agent::tools::media::MediaDanbooruTool;
 use super::ai::agent::tools::novelai::NovelAITool;
 use super::ai::agent::tools::prompt_card::PromptCardTool;
 use super::ai::agent::tools::prompt_registry::{PromptAnswer, PromptAnswerItem, PromptRegistry};
+use super::ai::agent::tools::comic_typeset::ComicTypesetTool;
 use super::ai::agent::tools::read_image::ReadImageTool;
 use super::ai::agent::tools::read_user_input::{write_user_input, ReadUserInputTool};
 use super::ai::agent::tools::studio_bridge::{StudioRpcRegistry, StudioWorkspaceTool};
@@ -311,10 +312,16 @@ impl AgentService {
         tools.register(GallerySearchTool::new(gallery.clone(), settings.clone()));
         tools.register(MediaDanbooruTool::new(media.clone(), app.clone()));
         tools.register(ReadImageTool::new(
-            gallery,
+            gallery.clone(),
             settings.clone(),
             kernel.clone(),
             media,
+            data_dir.to_path_buf(),
+        ));
+        tools.register(ComicTypesetTool::new(
+            gallery,
+            settings.clone(),
+            kernel.clone(),
             data_dir.to_path_buf(),
         ));
 
@@ -1154,11 +1161,34 @@ impl AgentService {
             gen_params,
         )?;
 
-        let definition = self
+        let mut definition = self
             .registry
             .get(&session.agent_type)
             .or_else(|| self.registry.get("general-purpose"))
             .ok_or_else(|| AppError::Config("未找到可用的内置 Agent 定义".into()))?;
+
+        // 按「设置 → 漫画 → 气泡生成与嵌字模式」实时切换内置 Agent 提示词版本
+        let bubble_mode = super::ai::agent::config::prompts::BubblePromptMode::from_setting(
+            self.settings
+                .value("comic", "bubbleMode")
+                .as_str()
+                .unwrap_or("nai_bubble"),
+        );
+        match definition.agent_type.as_str() {
+            "general-purpose" => {
+                definition.system_prompt =
+                    super::ai::agent::config::prompts::general_purpose_prompt_for(bubble_mode);
+            }
+            "chat" => {
+                definition.system_prompt =
+                    super::ai::agent::config::prompts::chat_prompt_for(bubble_mode);
+            }
+            "Plan" => {
+                definition.system_prompt =
+                    super::ai::agent::config::prompts::plan_prompt_for(bubble_mode);
+            }
+            _ => {}
+        }
 
         // 构造过滤后的工具池（保留 TodoList 句柄）
         let worker_pool = Arc::new(ToolPool::new());

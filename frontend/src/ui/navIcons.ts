@@ -9,6 +9,7 @@ import {
   History,
   Images,
   LayoutDashboard,
+  MessageSquareText,
   Moon,
   Palette,
   Settings,
@@ -40,6 +41,8 @@ export const NAV_ICONS = {
   themeToLight: Sun,
   /** 设置分区：外观 */
   appearance: Palette,
+  /** 设置分区：生图 / 漫画 */
+  comic: MessageSquareText,
   /** 设置分区：画师测试 */
   artistTest: FlaskConical,
   /** 设置分区：布局 */

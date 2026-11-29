@@ -20,6 +20,7 @@
 pub mod agent_tool;
 pub mod ask_user;
 pub mod basket;
+pub mod comic_typeset;
 pub mod fix_tool_call;
 pub mod gallery;
 pub mod media;

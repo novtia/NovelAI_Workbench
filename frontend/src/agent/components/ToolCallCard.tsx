@@ -31,6 +31,7 @@ const TOOL_LABELS: Record<string, string> = {
   GallerySearch: "本地图库检索",
   MediaDanbooru: "Danbooru / 媒体",
   ReadImage: "读取图片",
+  ComicTypeset: "漫画气泡嵌字",
   ReadUserInput: "读取用户输入",
   WritePromptCard: "提示词卡片",
   AskUser: "向你确认",
@@ -53,6 +54,8 @@ function toolIcon(tool: string) {
       return <Compass />;
     case "ReadImage":
       return <Eye />;
+    case "ComicTypeset":
+      return <Images />;
     case "ReadUserInput":
       return <FileText />;
     case "WritePromptCard":
@@ -95,6 +98,21 @@ function summarize(block: ToolBlock): string {
         String(inp.artwork_id || inp.artist || inp.path || inp.url || inp.blob_hash || "").slice(0, 40);
       return detail ? `${src} · ${detail}` : src;
     }
+    case "ComicTypeset": {
+      const act = String(inp.action || "");
+      if (act === "detect") return "检测漫画对话框";
+      if (act === "clean") return "洗白气泡乱码";
+      if (act === "grid") return "生成坐标定位网格";
+      if (act === "draw_bubbles") {
+        const count = Array.isArray(inp.bubbles) ? inp.bubbles.length : 0;
+        return count ? `绘制 ${count} 个气泡并嵌字` : "绘制气泡并嵌字";
+      }
+      if (act === "typeset") {
+        const count = Array.isArray(inp.items) ? inp.items.length : 0;
+        return count ? `洗白并填入 ${count} 处中文台词` : "洗白并嵌字";
+      }
+      return act;
+    }
     case "ReadUserInput":
       return String(inp.file || "input.txt");
     case "WritePromptCard":
@@ -113,6 +131,7 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
     block.tool === "WritePromptCard" ||
     block.tool === "NovelAI" ||
     block.tool === "ReadImage" ||
+    block.tool === "ComicTypeset" ||
     block.tool === "TodoList" ||
     block.status === "error",
   );
@@ -134,7 +153,7 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
       : null;
 
   const novelAiImages =
-    (block.tool === "NovelAI" || block.tool === "ReadImage") && Array.isArray(outObj?.images)
+    (block.tool === "NovelAI" || block.tool === "ReadImage" || block.tool === "ComicTypeset") && Array.isArray(outObj?.images)
       ? (outObj!.images as Array<{ url?: string; width?: number; height?: number }>).filter((i) => i.url)
       : [];
 

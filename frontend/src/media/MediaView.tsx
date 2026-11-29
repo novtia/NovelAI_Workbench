@@ -332,6 +332,7 @@ export function MediaView() {
   const isCfError = Boolean(activeError && isCfChallengeError(activeError));
   const autoOpenedKeyRef = useRef<string>("");
   const cfRetryCountRef = useRef<number>(0);
+  const [cfPollNonce, setCfPollNonce] = useState(0);
 
   // 遇到 CF_CHALLENGE 时自动弹出内置验证窗口，并轮询 checkCfStatus；一旦验证完成自动收起并刷新
   useEffect(() => {
@@ -407,6 +408,7 @@ export function MediaView() {
     sort,
     rating,
     qc,
+    cfPollNonce,
   ]);
 
   const posts = feedQ.data?.posts || [];
@@ -472,7 +474,9 @@ export function MediaView() {
 
   async function handleManualOpenVerify() {
     try {
+      cfRetryCountRef.current = 0;
       await mediaApi.openCfVerify(siteId);
+      setCfPollNonce((n) => n + 1);
       pushToast("已打开站点验证窗口，验证完成后将自动同步");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "无法打开验证窗口", "error");
@@ -480,6 +484,7 @@ export function MediaView() {
   }
 
   function handleRefreshCurrent() {
+    cfRetryCountRef.current = 0;
     if (mode === "artists") {
       void artistsQ.refetch();
     } else {

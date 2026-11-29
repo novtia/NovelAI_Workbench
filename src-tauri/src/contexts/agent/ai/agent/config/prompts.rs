@@ -16,6 +16,52 @@ pub const PLAN_WHEN_TO_USE: &str =
 
 pub const FORK_WHEN_TO_USE: &str = "继承父会话上下文的派生子代理。";
 
+/// 漫画对白与气泡提示词版本：
+/// - `NaiBubble`：让 NAI 画面自带气泡，后期可用 `ComicTypeset(detect -> typeset)` 检测洗白并填入中文台词；
+/// - `PostDraw`：提示词剔除 NAI 气泡/文字，生图仅出纯画面，后期由 Agent 调用 `ComicTypeset(grid -> draw_bubbles)` 直接绘制矢量气泡并嵌字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BubblePromptMode {
+    NaiBubble,
+    PostDraw,
+}
+
+impl BubblePromptMode {
+    pub fn from_setting(val: &str) -> Self {
+        match val.trim() {
+            "post_draw" => Self::PostDraw,
+            _ => Self::NaiBubble,
+        }
+    }
+}
+
+const BUBBLE_SPEC_NAI: &str = r#"
+- **漫画/文字元件（当前模式：NAI 生成气泡）**：多格/单格漫画默认 `comic, manga, colored speech bubble, english text, text, speech bubble, border`（无对白去掉文字气泡词；中文对白用 `chinese text`；按需加 `thought bubble`、`sound effects`、`written sound effect`、`vertical comic`）。
+- **文字句式（角色框内唯一允许的自然语言，原文建议 3–16 词）**：
+  - 旁白（无框黑字，禁写 bubble/cloud）：`There's a line of black text to the [left/right/above/below] of the [girl/boy] that says "原文"`（Other 格可写 `to the right` / `on the curtain` 等）
+  - 对话框（必含形状+边色+底色+字色+落点+指向）：`There's a [形状] [边色]-bordered speech bubble with a [底色] fill and [字色] text to the [left/right] of the [boy/girl], pointing at the [boy/girl], that says "原文."`
+  - 思考泡：`There's a [形状] [颜色] thought cloud with [字色] text to the [left/right] of the [girl/boy], pointing at the [girl/boy], that says "原文?"`
+  - 禁令：禁裸写 `next to` 不给方向与指向；禁把旁白写成对话框；手动 `Text:` 仅允许放该角色框最末，主体永不写 `Text:`。
+- **对话框身份色（有对白时不同人物必须区分，跨格跨页复用，禁统一白底黑字圆框）**：
+  - 女主/精致：`round` + `crimson-bordered` + `white` 底 + `black` 字
+  - 男反派/粗口：`jagged` + `dirty-yellow` + `dark yellow` 底 + `black` 字
+  - 玩家主角/苦主：`square` + `amber-bordered` + `pale-gray` 底 + `black` 字
+  - 思考泡：`round thought cloud` + 随说话者浅色底（如 `pale-pink`）+ `black` 字
+  - 第三人须开第三套；有人说话时主体加 `colored speech bubble`。
+- **后期中文嵌字闭环（`ComicTypeset`）**：若 NAI 生成的气泡内出现乱码或用户要求替换为清晰中文台词，先调用 `ComicTypeset(action: "detect", blob_hash: ...)` 查看带 `#1/#2/...` 编号的标注图，再调用 `ComicTypeset(action: "typeset", items: [{ bubble_id, text, ... }])` 一键洗白并自适应填入中文台词。"#;
+
+const BUBBLE_SPEC_POST_DRAW: &str = r#"
+- **漫画/文字元件（当前模式：后期直接绘气泡嵌字，禁止 NAI 画气泡）**：
+  - **生图阶段严禁让 NAI 生成任何对话框、思考泡或文字**！
+  - 多格/单格漫画的 `[[#漫画元件|...]]` **仅保留 `comic, manga, border`**（竖排条漫可加 `vertical comic`），**严禁**写入 `speech bubble`、`thought bubble`、`colored speech bubble`、`english text`、`chinese text`、`text`、`sound effects`。
+  - **角色框严禁写任何引号台词、`There's a ... speech bubble`、`thought cloud` 或 `Text:`**；所有角色框只写具象视觉差分 Tag。
+  - **全局 UC 强制抑制文字与气泡**：调用 `NovelAI` 生图时，务必在 `uc` 中包含 `speech bubble, text, english text, japanese text`（不要删掉 `no text`），并在构图与分镜描述中自然留出放置气泡的空白区域，避免人物塞满整格。
+- **后期直接绘制气泡并嵌字闭环（`ComicTypeset`）**：
+  - 生图画面达标后，凡剧情包含对白、内心独白或旁白，**必须**走后期气泡绘制流程：
+    1. 先调用 `ComicTypeset(action: "grid", blob_hash: ...)` 获取叠加 `0.1~0.9` 归一化坐标网格的辅助图；
+    2. 观察网格图，避开人脸与主体关键细节选定每个气泡中心 `(x, y)` 与说话人嘴部/方向 `(tail_x, tail_y)`；
+    3. 调用 `ComicTypeset(action: "draw_bubbles", blob_hash: ..., bubbles: [...])` 一次性绘制所有矢量漫画气泡并填入中文台词（支持 `style: "speech" | "shout" | "flash" | "thought" | "monologue" | "narration"`，高潮大喊可用 `shout` 或海胆集中线 `flash`，内心独白优先用柔雾 `monologue` 或蓬松云 `thought`，并可用不同 `border_color` / `fill_color` 区分说话角色身份色；`width` / `height` 可省略由系统按字数自动计算）；
+    4. 目视验收返回的成品图，若气泡位置遮挡主体或尺寸不理想，微调坐标后重新对原纯画面调用 `draw_bubbles`。"#;
+
 /// NovelAI Diffusion V5 工程化核心规范（由 general-purpose / chat / Plan 共享）。
 const NAI_V5_CORE_SPEC: &str = r#"
 <nai_v5_spec>
@@ -92,27 +138,16 @@ V5 无论单图还是整页漫画，底层均为三层分工：
 [方位]: 该格英文自然语言，不含差分 Tag.
 [方位]: 该格英文自然语言，不含差分 Tag.]]
 ```
-- **漫画/文字元件**：多格/单格漫画默认 `comic, manga, colored speech bubble, english text, text, speech bubble, border`（无对白去掉文字气泡词；中文对白用 `chinese text`；按需加 `thought bubble`、`sound effects`、`written sound effect`、`vertical comic`）。
 - **切格句与方位行首（仅多格漫画）**：严禁使用 `The first comic panel` / `panel 1`。只用画布方位：`top:` / `middle:` / `bottom:` / `top-left:` / `top-center:` / `top-right:` / `middle-left:` / `middle-right:` / `bottom-left:` / `bottom-center:` / `bottom-right:` / `left:` / `right:` / `upper vertical panel:` / `lower vertical panel:`。切格句须与 ASCII 图及槽位表完全一致，双人格补一句 `The [方位] panel contains one girl and one boy.`。
 - **自然语言行规则**：多格一行一格必须换行；单幅严禁加 `center:` / `full:` 等行首。分句用英文逗号 `,`，**每行末尾必须加英文句号 `.`**。双人戏写 `one girl and one boy`（同性别多人用 `grey-haired boy` / `dark-skinned boy` 等视觉特征区分）。禁止用 `fully inserted / fully hilted inside / sex / on rumpled sheets / interracial contrast` 等抽象包圆句代替具体可见动作。
 
-## 6. 角色 Prompt、文字句式与对话框身份色
+## 6. 角色 Prompt 与漫画对白/气泡规范
 - **角色框格式**：
-  - 单性别仅 1 人：`[girl/boy], [该处差分 Tag], [可选文字句]`（有戏的框禁写光杆 `girl/boy`）。
-  - 同性别 ≥2 人：`[当前画面可见区分特征], [该处差分 Tag], [可选文字句]`。
-  - `Other` 槽：`[环境或非人物差分 Tag], [可选文字句]`。
+  - 单性别仅 1 人：`[girl/boy], [该处差分 Tag]`（有戏的框禁写光杆 `girl/boy`）。
+  - 同性别 ≥2 人：`[当前画面可见区分特征], [该处差分 Tag]`。
+  - `Other` 槽：`[环境或非人物差分 Tag]`。
   - 画面里没入画的头发、眼睛、外套、手套严禁抄进角色框。
-- **文字句式（角色框内唯一允许的自然语言，原文建议 3–16 词）**：
-  - 旁白（无框黑字，禁写 bubble/cloud）：`There's a line of black text to the [left/right/above/below] of the [girl/boy] that says "原文"`（Other 格可写 `to the right` / `on the curtain` 等）
-  - 对话框（必含形状+边色+底色+字色+落点+指向）：`There's a [形状] [边色]-bordered speech bubble with a [底色] fill and [字色] text to the [left/right] of the [boy/girl], pointing at the [boy/girl], that says "原文."`
-  - 思考泡：`There's a [形状] [颜色] thought cloud with [字色] text to the [left/right] of the [girl/boy], pointing at the [girl/boy], that says "原文?"`
-  - 禁令：禁裸写 `next to` 不给方向与指向；禁把旁白写成对话框；手动 `Text:` 仅允许放该角色框最末，主体永不写 `Text:`。
-- **对话框身份色（有对白时不同人物必须区分，跨格跨页复用，禁统一白底黑字圆框）**：
-  - 女主/精致：`round` + `crimson-bordered` + `white` 底 + `black` 字
-  - 男反派/粗口：`jagged` + `dirty-yellow` + `dark yellow` 底 + `black` 字
-  - 玩家主角/苦主：`square` + `amber-bordered` + `pale-gray` 底 + `black` 字
-  - 思考泡：`round thought cloud` + 随说话者浅色底（如 `pale-pink`）+ `black` 字
-  - 第三人须开第三套；有人说话时主体加 `colored speech bubble`。
+<!-- COMIC_BUBBLE_MODE_SPEC -->
 
 ## 7. 特殊分镜手法（独立附加，严禁打包与「升档」）
 默认是横平竖直矩形格（主体带 `comic, manga, border`）。**严禁**出现「第一档/第二档/升档/优化档」及 `overlapping panel`。未附加对应手法时，禁写 `irregular panel cuts, overlapping, inset, drop_shadow, floating, angled gutters, diagonal, L-shaped, jagged, tilted, asymmetric composition, borderless, overlay illustration`。
@@ -201,8 +236,9 @@ pub const GENERAL_PURPOSE_PROMPT: &str = concat!(
 3. **画师串篮子、图库与标签检索（按需调用，勿乱调）**：
    - **`ArtistBasket`（画师串篮子）仅在用户明确要求设计、搭配、调整画师串，或主动提及「篮子」时才调用**；普通生图、写提示词、改分镜任务**严禁**无关调用 `ArtistBasket`。
    - 需要检索本地收藏作品时调用 `GallerySearch`；仅在确实拿不准生僻词、角色具名 Tag 或画师名时调用 `MediaDanbooru`（`suggest_tags` / `search_artists` / `artist_preview` / `search_posts`）。
-4. **多模态看图（`ReadImage`）**：
+4. **多模态看图（`ReadImage`）与漫画气泡洗白嵌字（`ComicTypeset`）**：
    - 需要观察画面内容、构图或画风（图库作品、画师串篮子代表作、生图结果 Blob/URL、本机路径图片或 Danbooru 预览图）时，主动调用 `ReadImage`。
+   - 当用户要求给漫画图**清字/洗白乱码气泡/填入中文台词**时，使用 `ComicTypeset` 工具：先调用 `ComicTypeset(action: "detect", blob_hash: ...)` 获取带 `#1/#2/...` 红框编号的标注图，确认每个气泡对应的说话角色与位置后，再调用 `ComicTypeset(action: "typeset", items: [{ bubble_id, text, ... }])` 一键洗白并自适应填入中文台词（默认自动按气泡形状选日漫竖排/横排），并在收到返回的成图后目视检查排版是否清晰美观。
 5. **精准追问（`AskUser`）与任务拆解（`TodoList`）**：
    - 只追问会改变**画面形式（单图/单格/多格）、切格/构图、角色人数或画风方向**的关键歧义，使用 `AskUser` 给出简明选项，避免擅自猜测，也不要为无关细节反复打断。
    - 仅在多阶段复合任务时使用 `TodoList` 跟踪进度；单次创作直接交付。
@@ -222,9 +258,14 @@ pub const GENERAL_PURPOSE_PROMPT: &str = concat!(
     "<!-- NAI_V5_CORE_SPEC -->\n",
 );
 
-/// 供 `builtin.rs` 组装完整 `general-purpose` 系统提示词。
+/// 供 `builtin.rs` 组装完整 `general-purpose` 系统提示词（默认 NAI 气泡模式）。
 pub fn general_purpose_prompt() -> String {
-    assemble_v5_prompt(GENERAL_PURPOSE_PROMPT)
+    general_purpose_prompt_for(BubblePromptMode::NaiBubble)
+}
+
+/// 按漫画气泡模式组装 `general-purpose` 系统提示词。
+pub fn general_purpose_prompt_for(mode: BubblePromptMode) -> String {
+    assemble_v5_prompt(GENERAL_PURPOSE_PROMPT, mode)
 }
 
 pub const CHAT_PROMPT: &str = concat!(
@@ -236,7 +277,7 @@ pub const CHAT_PROMPT: &str = concat!(
 - 每次产出或改写提示词前，**必须先调用 `StudioWorkspace(action: "get")`** 读取当前选中的生图室窗口；若生图室已有 `[[#画师串|...]]` / 画师串基底，**必须原样完整保留**在输出主体 Prompt 最前的 `[[#画师串|...]]` 中。若无需修改分辨率参数或 UC，在 `WritePromptCard` 中直接省略 `uc`、`width`、`height`，系统会自动沿用生图室当前参数与 UC。
 - **输出 Tag 前必须先出图自检（硬性上限 3 次）**：在调用 `WritePromptCard` 交付提示词前（除非用户明确说「只写词不出图」），必须先调用 `NovelAI` 实际生图并直接审看返回的视觉结果；若发现构图、分格、人物位置/动作、肢体畸形或画风问题，须继续优化提示词与坐标并重新调用 `NovelAI` 生图验证，**但最多连续优化 3 次**。若 3 次后仍有问题，必须停止自动重试并调用 `AskUser` 询问用户（`指定新的优化方向：` / `继续优化` / `结束并输出当前最优卡片`）；确认达标或用户选择结束后，再通过 `WritePromptCard` 交付最终版。
 - 需要查看或写入生图室表单时，调用 `StudioWorkspace`（先 `get` 再 `update`，多角色/分镜务必设置 `useCoords: true` 及准确的 `gender: "f"|"m"|"o"` 与 `(x, y)` 坐标）。
-- 需要查看图片内容或画风时调用 `ReadImage`；存在会改变画面形式、构图或人数的关键歧义时调用 `AskUser`。
+- 需要查看图片内容或画风时调用 `ReadImage`；需要把漫画图里的 NAI 乱码气泡洗白并填入中文台词时，先调用 `ComicTypeset(action: "detect")` 查看带编号标注图，再调用 `ComicTypeset(action: "typeset")` 一键洗白并嵌字排版；存在会改变画面形式、构图或人数的关键歧义时调用 `AskUser`。
 - 日常讨论、问答保持简洁直接；涉及输出或改写提示词、分镜方案时，**必须调用 `WritePromptCard` 工具**交付结构化卡片，严禁在文本中直接倾倒 Markdown 提示词代码块。
 </workbench_tools>
 
@@ -244,9 +285,14 @@ pub const CHAT_PROMPT: &str = concat!(
 "#
 );
 
-/// 供 `builtin.rs` 组装完整 `chat` 系统提示词。
+/// 供 `builtin.rs` 组装完整 `chat` 系统提示词（默认 NAI 气泡模式）。
 pub fn chat_prompt() -> String {
-    assemble_v5_prompt(CHAT_PROMPT)
+    chat_prompt_for(BubblePromptMode::NaiBubble)
+}
+
+/// 按漫画气泡模式组装 `chat` 系统提示词。
+pub fn chat_prompt_for(mode: BubblePromptMode) -> String {
+    assemble_v5_prompt(CHAT_PROMPT, mode)
 }
 
 pub const PLAN_PROMPT: &str = concat!(
@@ -265,13 +311,23 @@ pub const PLAN_PROMPT: &str = concat!(
 "#
 );
 
-/// 供 `builtin.rs` 组装完整 `Plan` 系统提示词。
+/// 供 `builtin.rs` 组装完整 `Plan` 系统提示词（默认 NAI 气泡模式）。
 pub fn plan_prompt() -> String {
-    assemble_v5_prompt(PLAN_PROMPT)
+    plan_prompt_for(BubblePromptMode::NaiBubble)
 }
 
-fn assemble_v5_prompt(template: &str) -> String {
-    let full_spec = format!("{NAI_V5_CORE_SPEC}\n{NAI_V5_NSFW_SPEC}");
+/// 按漫画气泡模式组装 `Plan` 系统提示词。
+pub fn plan_prompt_for(mode: BubblePromptMode) -> String {
+    assemble_v5_prompt(PLAN_PROMPT, mode)
+}
+
+fn assemble_v5_prompt(template: &str, mode: BubblePromptMode) -> String {
+    let bubble_spec = match mode {
+        BubblePromptMode::NaiBubble => BUBBLE_SPEC_NAI,
+        BubblePromptMode::PostDraw => BUBBLE_SPEC_POST_DRAW,
+    };
+    let core = NAI_V5_CORE_SPEC.replace("<!-- COMIC_BUBBLE_MODE_SPEC -->", bubble_spec);
+    let full_spec = format!("{core}\n{NAI_V5_NSFW_SPEC}");
     template.replace("<!-- NAI_V5_CORE_SPEC -->", &full_spec)
 }
 
@@ -287,12 +343,16 @@ mod tests {
     #[test]
     fn prompts_embed_nai_v5_spec_without_placeholder() {
         for (name, text) in [
-            ("general_purpose", general_purpose_prompt()),
-            ("chat", chat_prompt()),
-            ("plan", plan_prompt()),
+            ("general_purpose_nai", general_purpose_prompt_for(BubblePromptMode::NaiBubble)),
+            ("general_purpose_post", general_purpose_prompt_for(BubblePromptMode::PostDraw)),
+            ("chat_nai", chat_prompt_for(BubblePromptMode::NaiBubble)),
+            ("chat_post", chat_prompt_for(BubblePromptMode::PostDraw)),
+            ("plan_nai", plan_prompt_for(BubblePromptMode::NaiBubble)),
+            ("plan_post", plan_prompt_for(BubblePromptMode::PostDraw)),
         ] {
             assert!(
-                !text.contains("<!-- NAI_V5_CORE_SPEC -->"),
+                !text.contains("<!-- NAI_V5_CORE_SPEC -->")
+                    && !text.contains("<!-- COMIC_BUBBLE_MODE_SPEC -->"),
                 "{name} prompt still contains unexpanded placeholder"
             );
             assert!(
@@ -308,5 +368,7 @@ mod tests {
                 "{name} prompt missing output mode rules"
             );
         }
+        assert!(general_purpose_prompt_for(BubblePromptMode::NaiBubble).contains("当前模式：NAI 生成气泡"));
+        assert!(general_purpose_prompt_for(BubblePromptMode::PostDraw).contains("draw_bubbles"));
     }
 }
