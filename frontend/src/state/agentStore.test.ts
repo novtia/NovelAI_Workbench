@@ -4,7 +4,14 @@ import { DEFAULT_SETTINGS } from "@/data/settings";
 vi.mock("./toast", () => ({ pushToast: vi.fn() }));
 vi.mock("./settingsStore", () => ({ getSettings: () => DEFAULT_SETTINGS }));
 
-import { applyStreamDelta, applyToolEvent, clampAgentWidth } from "./agentStore";
+import {
+  AGENT_TAB_STATE_PREFIX,
+  applyStreamDelta,
+  applyToolEvent,
+  clampAgentWidth,
+  useAgentSharedStore,
+  useAgentStore,
+} from "./agentStore";
 import { handleStudioRpc } from "./agentBridge";
 import { useStudioStore } from "./studioStore";
 import { useTabs } from "./tabs";
@@ -96,5 +103,76 @@ describe("StudioWorkspace RPC bridge", () => {
     expect(readA.tabId).toBe(tabA);
     expect(readA.isActiveTabStudio).toBe(true);
     expect((readA.form as { prompt: string }).prompt).toBe("prompt A");
+  });
+
+  it("routes StudioWorkspace RPC by sessionId to the owning studio tab without stealing focus", async () => {
+    const { openTab, activateTab } = useTabs.getState();
+    const tabA = openTab("studio");
+    const tabB = openTab("studio");
+
+    // 模拟 sess-A 归属 tabA，但当前用户已切换到 tabB
+    useAgentSharedStore.getState().bindSessionTab("sess-A", tabA);
+    activateTab(tabB);
+
+    await handleStudioRpc({
+      requestId: "sess-upd",
+      action: "update",
+      sessionId: "sess-A",
+      open_studio: true,
+      prompt: "from session A",
+    });
+
+    // 精准写入 tabA，不覆盖 tabB，且不强行切走当前激活的 tabB
+    expect(useTabs.getState().activeId).toBe(tabB);
+    expect(useStudioStore.forTab(tabA).getState().form.prompt).toBe("from session A");
+    expect(useStudioStore.forTab(tabB).getState().form.prompt).not.toBe("from session A");
+
+    const readA = await handleStudioRpc({
+      requestId: "sess-get",
+      action: "get",
+      sessionId: "sess-A",
+    });
+    expect(readA.tabId).toBe(tabA);
+    expect(readA.isActiveTabStudio).toBe(false);
+    expect((readA.form as { prompt: string }).prompt).toBe("from session A");
+  });
+});
+
+describe("per-tab AgentPanel store isolation", () => {
+  it("isolates panelOpen, panelWidth, and draftText per tab and cleans up on closeTab", () => {
+    const { openTab, activateTab, closeTab } = useTabs.getState();
+    const tab1 = openTab("gallery");
+    const tab2 = openTab("studio");
+
+    activateTab(tab1);
+    useAgentStore.getState().setPanelOpen(true);
+    useAgentStore.getState().setPanelWidth(520);
+    useAgentStore.getState().setDraftText("draft in tab 1");
+    useAgentSharedStore.getState().bindSessionTab("sess-tab1", tab1);
+
+    activateTab(tab2);
+    expect(useAgentStore.getState().panelOpen).toBe(false);
+    expect(useAgentStore.getState().draftText).toBe("");
+
+    useAgentStore.getState().setPanelOpen(true);
+    useAgentStore.getState().setPanelWidth(360);
+    useAgentStore.getState().setDraftText("draft in tab 2");
+
+    // 切回 tab1，状态完全独立保留
+    activateTab(tab1);
+    expect(useAgentStore.getState().panelOpen).toBe(true);
+    expect(useAgentStore.getState().panelWidth).toBe(520);
+    expect(useAgentStore.getState().draftText).toBe("draft in tab 1");
+
+    // 关闭 tab1 后清理对应 localStorage 与 sessionTabMap
+    const key1 = `${AGENT_TAB_STATE_PREFIX}:${tab1}`;
+    if (typeof localStorage !== "undefined") {
+      expect(localStorage.getItem(key1)).not.toBeNull();
+    }
+    closeTab(tab1);
+    if (typeof localStorage !== "undefined") {
+      expect(localStorage.getItem(key1)).toBeNull();
+    }
+    expect(useAgentSharedStore.getState().sessionTabMap["sess-tab1"]).toBeUndefined();
   });
 });

@@ -62,6 +62,14 @@ export function bindToTab<A extends unknown[], R>(fn: (...args: A) => R): (...ar
   return (...args) => runInTab(tabId, () => fn(...args));
 }
 
+/** 注册标签关闭时的清理回调。 */
+export function onTabDispose(fn: (id: string) => void) {
+  disposers.add(fn);
+  return () => {
+    disposers.delete(fn);
+  };
+}
+
 /** 销毁某个标签下所有的 store。 */
 export function disposeTab(id: string) {
   dead.add(id);

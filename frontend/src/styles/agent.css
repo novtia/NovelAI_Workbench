@@ -1260,49 +1260,97 @@
   color: var(--ink-4);
 }
 
-/* 超 256K 自动总结换窗卡片 */
-.ag-compact {
-  margin: 4px 0;
-  border: 1px dashed var(--ochre);
-  border-radius: 4px;
-  background: rgba(196, 132, 42, 0.08);
-  overflow: hidden;
+/* 手动上下文压缩换窗分隔线与摘要卡片 */
+.ag-compact-wrap {
+  margin: 10px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
-.ag-compact-head {
-  width: 100%;
+.ag-compact-divider {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  font-size: 11.5px;
-  color: var(--ink-2);
-  text-align: left;
+  gap: 8px;
+  width: 100%;
 }
 
-.ag-compact-head svg {
-  width: 13px;
-  height: 13px;
+.ag-compact-line {
+  flex: 1;
+  min-width: 16px;
+  height: 0;
+  border-top: 1px dashed color-mix(in srgb, var(--ochre) 65%, var(--line));
+}
+
+.ag-compact-pill {
+  flex: none;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px dashed color-mix(in srgb, var(--ochre) 75%, var(--line));
+  background: rgba(196, 132, 42, 0.08);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background .16s, border-color .16s, color .16s;
+}
+
+.ag-compact-pill:hover,
+.ag-compact-pill.open {
+  background: rgba(196, 132, 42, 0.15);
+  border-color: var(--ochre);
+  color: var(--ink);
+}
+
+.ag-compact-pill svg {
+  width: 12px;
+  height: 12px;
   color: var(--ochre);
   flex: none;
 }
 
 .ag-compact-title {
-  flex: 1;
-  min-width: 0;
   font-weight: 600;
+  white-space: nowrap;
 }
 
-.ag-compact-toggle {
-  flex: none;
+.ag-compact-meta {
   font-size: 10.5px;
   color: var(--ink-4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 140px;
+}
+
+.ag-compact {
+  border: 1px dashed color-mix(in srgb, var(--ochre) 60%, var(--line));
+  border-radius: 4px;
+  background: rgba(196, 132, 42, 0.06);
+  overflow: hidden;
 }
 
 .ag-compact-body {
   padding: 8px 12px;
-  border-top: 1px dashed var(--line);
   font-size: 12px;
+}
+
+.ag-icon-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.ag-spin {
+  animation: ag-spin 1s linear infinite;
+}
+
+@keyframes ag-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }
 
 /* 图片大图预览弹层（Portal 挂载于 body，三套主题均保持原色） */

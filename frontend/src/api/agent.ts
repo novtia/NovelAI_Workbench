@@ -144,6 +144,7 @@ export type AgentMessage = {
       tps?: number | null;
     };
     compaction?: boolean;
+    manual?: boolean;
     triggerTokens?: number;
     compactedMessages?: number;
     interrupted?: boolean;
@@ -350,6 +351,8 @@ export const agentApi = {
       userMessageId,
     }),
   cancel: (sessionId: string) => call<{ ok: boolean }>("agent_cancel", { sessionId }),
+  compactSession: (sessionId: string) =>
+    call<{ message: AgentMessage }>("agent_compact_session", { sessionId }).then((r) => r.message),
   answerAskUser: (args: {
     sessionId?: string | null;
     promptId: string;

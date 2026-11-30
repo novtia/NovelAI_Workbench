@@ -11,7 +11,7 @@ import {
   queryKeys,
 } from "@/data";
 import type { Character, GenderId, StudioForm } from "@/data/types";
-import { useAgentStore } from "./agentStore";
+import { useAgentSharedStore, useAgentStore } from "./agentStore";
 import { getSettings } from "./settingsStore";
 import { useStudioStore } from "./studioStore";
 import { useTabs } from "./tabs";
@@ -24,6 +24,7 @@ type StudioRpcPayload = {
   action: "get" | "update" | "generate";
   open_studio?: boolean;
   tab_id?: string;
+  sessionId?: string;
   prompt?: string;
   uc?: string;
   characters?: Array<{
@@ -51,10 +52,23 @@ type StudioRpcPayload = {
   useCoords?: boolean;
 };
 
+function findSessionOwnerTabId(sessionId?: string): string | null {
+  if (!sessionId) return null;
+  const mapped = useAgentSharedStore.getState().sessionTabMap[sessionId];
+  if (mapped) return mapped;
+  for (const tid of useAgentStore.tabIds()) {
+    if (useAgentStore.forTab(tid).getState().activeId === sessionId) {
+      return tid;
+    }
+  }
+  return null;
+}
+
 function resolveStudioTabId(
   openIfMissing: boolean,
   focusTab: boolean,
   explicitTabId?: string,
+  sessionId?: string,
 ): string | null {
   const { tabs, activeId, lastStudioTabId, activateTab, openTab } = useTabs.getState();
 
@@ -63,6 +77,15 @@ function resolveStudioTabId(
     if (targeted) {
       if (focusTab && targeted.id !== activeId) activateTab(targeted.id);
       return targeted.id;
+    }
+  }
+
+  // 若 RPC 来自某个特定标签页的 Agent 会话，且该标签本身就是生图室，优先精准路由到该标签（后台不抢焦点）
+  const ownerTabId = findSessionOwnerTabId(sessionId);
+  if (ownerTabId) {
+    const ownerStudio = tabs.find((t) => t.id === ownerTabId && t.view === "studio");
+    if (ownerStudio) {
+      return ownerStudio.id;
     }
   }
 
@@ -99,7 +122,7 @@ export function getSelectedStudioForm(): StudioForm | null {
 export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record<string, unknown>> {
   const openStudio = payload.open_studio !== false;
   if (payload.action === "get") {
-    const tabId = resolveStudioTabId(false, false, payload.tab_id);
+    const tabId = resolveStudioTabId(false, false, payload.tab_id, payload.sessionId);
     if (!tabId) {
       return {
         hasOpenStudioTab: false,
@@ -110,11 +133,12 @@ export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record
     return {
       hasOpenStudioTab: true,
       tabId,
+      isActiveTabStudio: tabId === useTabs.getState().activeId,
       form,
     };
   }
 
-  const tabId = resolveStudioTabId(true, openStudio, payload.tab_id);
+  const tabId = resolveStudioTabId(true, openStudio, payload.tab_id, payload.sessionId);
   if (!tabId) throw new Error("无法定位或创建生图室标签页");
 
   if (payload.action === "update") {
@@ -183,9 +207,9 @@ export function useAgentBridge() {
   const qc = useQueryClient();
 
   useEffect(() => {
-    const store = useAgentStore.getState();
-    if (store.panelOpen && !store.ready) {
-      void store.hydrate();
+    const tabStore = useAgentStore.getState();
+    if (tabStore.panelOpen) {
+      void tabStore.hydrate();
     }
 
     const unsubs: Array<() => void> = [];
@@ -197,7 +221,7 @@ export function useAgentBridge() {
         textDelta?: string | null;
         thinkingDelta?: string | null;
       }>("agent://stream", (e) => {
-        useAgentStore.getState().onStreamEvent(e.payload);
+        useAgentSharedStore.getState().onStreamEvent(e.payload);
       });
       const u2 = await listen<{
         sessionId: string;
@@ -208,7 +232,7 @@ export function useAgentBridge() {
         output?: unknown;
         isError?: boolean;
       }>("agent://tool", (e) => {
-        useAgentStore.getState().onToolEvent(e.payload);
+        useAgentSharedStore.getState().onToolEvent(e.payload);
       });
       const u3 = await listen<{
         sessionId: string;
@@ -216,7 +240,7 @@ export function useAgentBridge() {
         attempt?: number;
         max?: number;
       }>("agent://status", (e) => {
-        useAgentStore.getState().onStatusEvent(e.payload);
+        useAgentSharedStore.getState().onStatusEvent(e.payload);
       });
       const u4 = await listen<StudioRpcPayload>("agent://studio-rpc", async (e) => {
         const reqId = e.payload?.requestId;

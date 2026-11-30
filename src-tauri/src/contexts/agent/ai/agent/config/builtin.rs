@@ -41,6 +41,7 @@ fn chat() -> AgentDefinition {
         "StudioWorkspace".into(),
         "ReadImage".into(),
         "ComicTypeset".into(),
+        "ImageOverlay".into(),
         "FixToolCall".into(),
     ];
     d

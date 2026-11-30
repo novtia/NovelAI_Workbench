@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
-import { Brain, FileText, ImagePlus, Send, Square } from "lucide-react";
+import { Brain, FileText, ImagePlus, Loader2, Scissors, Send, Square } from "lucide-react";
 import { clearStudioShotDrag, fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
-import { useAgentStore } from "@/state/agentStore";
+import { useAgentSharedStore, useAgentStore } from "@/state/agentStore";
 import { useUiStore } from "@/state/uiStore";
 import { getThinkingControlSpec, resolveEffortForSpec } from "./thinkingCapabilities";
 
@@ -38,11 +38,13 @@ function parseDraftNsfwCommand(raw: string): DraftNsfwCmd {
 }
 
 export function AgentComposer() {
-  const providers = useAgentStore((s) => s.providers);
-  const settings = useAgentStore((s) => s.settings);
+  const providers = useAgentSharedStore((s) => s.providers);
+  const settings = useAgentSharedStore((s) => s.settings);
   const activeSession = useAgentStore((s) => s.activeSession);
   const activeId = useAgentStore((s) => s.activeId);
-  const busy = useAgentStore((s) => (s.activeId ? Boolean(s.busyBySession[s.activeId]) : false));
+  const messages = useAgentStore((s) => s.messages);
+  const busy = useAgentSharedStore((s) => (activeId ? Boolean(s.busyBySession[activeId]) : false));
+  const compacting = useAgentSharedStore((s) => (activeId ? Boolean(s.compactingBySession[activeId]) : false));
   const draftText = useAgentStore((s) => s.draftText);
   const draftAttachments = useAgentStore((s) => s.draftAttachments);
   const setDraftText = useAgentStore((s) => s.setDraftText);
@@ -52,6 +54,25 @@ export function AgentComposer() {
   const updateModel = useAgentStore((s) => s.updateModel);
   const send = useAgentStore((s) => s.send);
   const cancel = useAgentStore((s) => s.cancel);
+  const compactSession = useAgentStore((s) => s.compactSession);
+
+  const canCompact = useMemo(() => {
+    if (!activeId || busy || compacting || messages.length === 0) return false;
+    let lastCompactIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].params?.compaction) {
+        lastCompactIdx = i;
+        break;
+      }
+    }
+    for (let i = lastCompactIdx + 1; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m.params?.compaction && (m.role === "user" || m.role === "assistant")) {
+        return true;
+      }
+    }
+    return false;
+  }, [activeId, busy, compacting, messages]);
 
   const [dragOver, setDragOver] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -443,6 +464,16 @@ export function AgentComposer() {
           ) : null}
 
           <div className="ag-composer-right">
+            <button
+              type="button"
+              className={`ag-icon-btn${compacting ? " is-busy" : ""}`}
+              title={compacting ? "正在压缩上下文并开启新窗口…" : "压缩上下文并开启新窗口"}
+              disabled={!canCompact}
+              onClick={() => void compactSession()}
+            >
+              {compacting ? <Loader2 className="ag-spin" /> : <Scissors />}
+            </button>
+
             <button
               type="button"
               className="ag-icon-btn"

@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { Brain, ChevronDown, ChevronRight, Copy, Pencil, RotateCcw, Trash2, Undo2 } from "lucide-react";
+import { Brain, ChevronDown, ChevronRight, Copy, Pencil, RotateCcw, Scissors, Trash2, Undo2 } from "lucide-react";
 import type { AgentMessage } from "@/api/agent";
-import { useAgentStore } from "@/state/agentStore";
+import { useAgentSharedStore, useAgentStore } from "@/state/agentStore";
 import { pushToast } from "@/state/toast";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ImageLightbox } from "./ImageLightbox";
@@ -44,21 +44,37 @@ const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { text: stri
 
 function CompactionCard({ msg }: { msg: AgentMessage }) {
   const [open, setOpen] = useState(false);
-  const tokens =
-    typeof msg.params?.triggerTokens === "number"
-      ? `${Math.round(msg.params.triggerTokens / 1000)}K`
-      : "256K+";
+  const rawTokens = typeof msg.params?.triggerTokens === "number" ? msg.params.triggerTokens : 0;
+  const tokens = rawTokens >= 1000 ? `${Math.round(rawTokens / 1000)}K` : rawTokens > 0 ? `${rawTokens}` : "";
+  const count = typeof msg.params?.compactedMessages === "number" ? msg.params.compactedMessages : 0;
   const model = msg.params?.model || "快速模型";
+  const metaParts: string[] = [];
+  if (count > 0) metaParts.push(`${count} 条`);
+  if (tokens) metaParts.push(`${tokens} tok`);
+  metaParts.push(model);
+
   return (
-    <div className="ag-compact">
-      <button type="button" className="ag-compact-head" onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronDown /> : <ChevronRight />}
-        <span className="ag-compact-title">输入已超 256K（{tokens}），已由 {model} 总结并切换新上下文窗口</span>
-        <span className="ag-compact-toggle">{open ? "收起摘要" : "查看摘要"}</span>
-      </button>
+    <div className="ag-compact-wrap" role="separator" aria-label="上下文已压缩换窗分隔线">
+      <div className="ag-compact-divider">
+        <span className="ag-compact-line" aria-hidden="true" />
+        <button
+          type="button"
+          className={`ag-compact-pill${open ? " open" : ""}`}
+          title="点击展开或收起上下文交接摘要"
+          onClick={() => setOpen((v) => !v)}
+        >
+          <Scissors />
+          <span className="ag-compact-title">上下文已压缩 · 新窗口起点</span>
+          <span className="ag-compact-meta">{metaParts.join(" · ")}</span>
+          {open ? <ChevronDown /> : <ChevronRight />}
+        </button>
+        <span className="ag-compact-line" aria-hidden="true" />
+      </div>
       {open && msg.text ? (
-        <div className="ag-compact-body">
-          <ChatMarkdown text={msg.text} />
+        <div className="ag-compact">
+          <div className="ag-compact-body">
+            <ChatMarkdown text={msg.text} />
+          </div>
         </div>
       ) : null}
     </div>
@@ -89,7 +105,7 @@ export const ActiveStreamMessage = memo(function ActiveStreamMessage({
   sessionId: string;
   onTick?: () => void;
 }) {
-  const blocks = useAgentStore((s) => s.streamingBySession[sessionId] ?? null);
+  const blocks = useAgentSharedStore((s) => s.streamingBySession[sessionId] ?? null);
 
   useEffect(() => {
     if (onTick && blocks) onTick();
@@ -132,7 +148,8 @@ export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessag
   const deleteMessage = useAgentStore((s) => s.deleteMessage);
   const editMessage = useAgentStore((s) => s.editMessage);
   const withdrawMessage = useAgentStore((s) => s.withdrawMessage);
-  const busy = useAgentStore((s) => (s.activeId ? Boolean(s.busyBySession[s.activeId]) : false));
+  const activeId = useAgentStore((s) => s.activeId);
+  const busy = useAgentSharedStore((s) => (activeId ? Boolean(s.busyBySession[activeId]) : false));
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState("");

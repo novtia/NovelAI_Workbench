@@ -280,6 +280,16 @@ pub fn agent_cancel(s: S<'_>, session_id: String) -> R {
     Ok(json!({ "ok": true }))
 }
 
+#[tauri::command]
+pub async fn agent_compact_session(s: S<'_>, session_id: String) -> R {
+    let message = s
+        .agent
+        .compact_session(&session_id)
+        .await
+        .map_err(DomainError::from)?;
+    Ok(json!({ "message": message }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerAskUserItem {

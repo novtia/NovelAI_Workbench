@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { ArrowLeft, BarChart3, ChevronDown, PanelRightClose, Plus, Settings, Trash2 } from "lucide-react";
 import { clearStudioShotDrag, fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
-import { useAgentStore } from "@/state/agentStore";
+import { useAgentSharedStore, useAgentStore } from "@/state/agentStore";
 import { useSession } from "@/state/session";
 import { useUiStore } from "@/state/uiStore";
 import { AgentAskUserBar } from "./AgentAskUserBar";
@@ -18,17 +18,18 @@ const QUICK_PROMPTS = [
 export function AgentPanel() {
   const open = useAgentStore((s) => s.panelOpen);
   const width = useAgentStore((s) => s.panelWidth);
-  const providers = useAgentStore((s) => s.providers);
-  const sessions = useAgentStore((s) => s.sessions);
+  const providers = useAgentSharedStore((s) => s.providers);
+  const sessions = useAgentSharedStore((s) => s.sessions);
   const activeId = useAgentStore((s) => s.activeId);
   const activeSession = useAgentStore((s) => s.activeSession);
   const messages = useAgentStore((s) => s.messages);
   const parentReturnId = useAgentStore((s) => s.parentReturnId);
-  const busy = useAgentStore((s) => (s.activeId ? Boolean(s.busyBySession[s.activeId]) : false));
-  const pendingAsk = useAgentStore((s) =>
-    s.activeId ? s.pendingAskBySession[s.activeId] ?? null : null,
+  const busy = useAgentSharedStore((s) => (activeId ? Boolean(s.busyBySession[activeId]) : false));
+  const pendingAsk = useAgentSharedStore((s) =>
+    activeId ? s.pendingAskBySession[activeId] ?? null : null,
   );
 
+  const hydrate = useAgentStore((s) => s.hydrate);
   const setPanelOpen = useAgentStore((s) => s.setPanelOpen);
   const createSession = useAgentStore((s) => s.createSession);
   const selectSession = useAgentStore((s) => s.selectSession);
@@ -63,10 +64,15 @@ export function AgentPanel() {
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const app = document.getElementById("app");
     if (app) app.style.setProperty("--wb-agent-w", `${width}px`);
   }, [width]);
+
+  useEffect(() => {
+    if (!open) return;
+    void hydrate();
+  }, [open, hydrate]);
 
   useEffect(() => {
     if (!sessOpen) return;
@@ -142,7 +148,7 @@ export function AgentPanel() {
   return (
     <aside
       className="ag-panel"
-      aria-label="全局智能体面板"
+      aria-label="当前标签页智能体面板"
       onDragOver={onPanelDragOver}
       onDrop={(e) => void onPanelDrop(e)}
     >

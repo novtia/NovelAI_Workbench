@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   Bot,
   Brush,
@@ -10,6 +10,7 @@ import {
   FileText,
   HelpCircle,
   Images,
+  Layers,
   LayoutTemplate,
   ListTodo,
   ShoppingBasket,
@@ -32,6 +33,7 @@ const TOOL_LABELS: Record<string, string> = {
   MediaDanbooru: "Danbooru / 媒体",
   ReadImage: "读取图片",
   ComicTypeset: "漫画气泡嵌字",
+  ImageOverlay: "图像遮盖合成",
   ReadUserInput: "读取用户输入",
   WritePromptCard: "提示词卡片",
   AskUser: "向你确认",
@@ -56,6 +58,8 @@ function toolIcon(tool: string) {
       return <Eye />;
     case "ComicTypeset":
       return <Images />;
+    case "ImageOverlay":
+      return <Layers />;
     case "ReadUserInput":
       return <FileText />;
     case "WritePromptCard":
@@ -71,11 +75,23 @@ function toolIcon(tool: string) {
   }
 }
 
-function summarize(block: ToolBlock): string {
-  const inp = block.input || {};
-  switch (block.tool) {
+const AUTO_OPEN_TOOLS = new Set([
+  "WritePromptCard",
+  "NovelAI",
+  "ReadImage",
+  "ComicTypeset",
+  "ImageOverlay",
+  "TodoList",
+]);
+
+function summarize(
+  tool: string,
+  inp: Record<string, unknown>,
+  outObj: Record<string, unknown> | null,
+): string {
+  switch (tool) {
     case "StudioWorkspace": {
-      const act = String(inp.action || "get");
+      const act = String(inp.action || outObj?.action || "get");
       if (act === "get") return "读取当前生图室表单";
       if (act === "generate") return "提交生图室任务";
       const parts: string[] = [];
@@ -112,12 +128,16 @@ function summarize(block: ToolBlock): string {
       return detail ? `${src} · ${detail}` : src;
     }
     case "ComicTypeset": {
-      const act = String(inp.action || "");
+      const act = String(inp.action || outObj?.action || "");
       if (act === "detect") return "检测漫画对话框";
       if (act === "clean") return "洗白气泡乱码";
       if (act === "grid") return "生成坐标定位网格";
       if (act === "draw_bubbles") {
-        const count = Array.isArray(inp.bubbles) ? inp.bubbles.length : 0;
+        const count = Array.isArray(inp.bubbles)
+          ? inp.bubbles.length
+          : typeof outObj?.drawn_count === "number"
+            ? outObj.drawn_count
+            : 0;
         return count ? `绘制 ${count} 个气泡并嵌字` : "绘制气泡并嵌字";
       }
       if (act === "typeset") {
@@ -126,10 +146,27 @@ function summarize(block: ToolBlock): string {
       }
       return act;
     }
+    case "ImageOverlay": {
+      const act = String(inp.action || outObj?.action || "composite");
+      if (act === "grid") return "生成坐标定位网格";
+      const count = Array.isArray(inp.patches)
+        ? inp.patches.length
+        : typeof outObj?.patchCount === "number"
+          ? outObj.patchCount
+          : 0;
+      const rawScale =
+        typeof inp.canvas_scale === "number"
+          ? inp.canvas_scale
+          : typeof outObj?.canvasScale === "number"
+            ? outObj.canvasScale
+            : 1;
+      const scale = rawScale > 1 ? ` · ${rawScale}x` : "";
+      return count ? `遮盖合成 ${count} 张贴图${scale}` : `图像遮盖合成${scale}`;
+    }
     case "ReadUserInput":
       return String(inp.file || "input.txt");
     case "WritePromptCard":
-      return String(inp.title || "结构化提示词方案");
+      return String(inp.title || outObj?.title || "结构化提示词方案");
     case "Agent":
       return String(inp.description || inp.subagent_type || "执行子任务");
     case "TodoList":
@@ -140,19 +177,35 @@ function summarize(block: ToolBlock): string {
 }
 
 export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolBlock }) {
+  const outObj =
+    block.output && typeof block.output === "object"
+      ? (block.output as Record<string, unknown>)
+      : null;
+
+  const amendedTool =
+    block.tool === "FixToolCall" && typeof outObj?.amended_tool === "string" && outObj.amended_tool
+      ? outObj.amended_tool
+      : null;
+  const effectiveTool = amendedTool ?? block.tool;
+  const effectiveInput =
+    amendedTool && block.input?.set && typeof block.input.set === "object" && !Array.isArray(block.input.set)
+      ? (block.input.set as Record<string, unknown>)
+      : block.input || {};
+
   const [open, setOpen] = useState(
-    block.tool === "WritePromptCard" ||
-    block.tool === "NovelAI" ||
-    block.tool === "ReadImage" ||
-    block.tool === "ComicTypeset" ||
-    block.tool === "TodoList" ||
-    block.status === "error",
+    AUTO_OPEN_TOOLS.has(effectiveTool) || block.status === "error",
   );
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const selectSession = useAgentStore((s) => s.selectSession);
   const activeId = useAgentStore((s) => s.activeId);
 
-  const label = TOOL_LABELS[block.tool] || block.tool;
+  useEffect(() => {
+    if (amendedTool && AUTO_OPEN_TOOLS.has(amendedTool)) {
+      setOpen(true);
+    }
+  }, [amendedTool]);
+
+  const label = TOOL_LABELS[effectiveTool] || effectiveTool;
   const statusText =
     block.status === "pending" || block.status === "running"
       ? "执行中…"
@@ -160,39 +213,38 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
         ? "失败"
         : "完成";
 
-  const outObj =
-    block.output && typeof block.output === "object"
-      ? (block.output as Record<string, unknown>)
-      : null;
-
   const novelAiImages =
-    (block.tool === "NovelAI" || block.tool === "ReadImage" || block.tool === "ComicTypeset") && Array.isArray(outObj?.images)
+    (effectiveTool === "NovelAI" ||
+      effectiveTool === "ReadImage" ||
+      effectiveTool === "ComicTypeset" ||
+      effectiveTool === "ImageOverlay") &&
+    Array.isArray(outObj?.images)
       ? (outObj!.images as Array<{ url?: string; width?: number; height?: number }>).filter((i) => i.url)
       : [];
 
   const todoItems =
-    block.tool === "TodoList" && Array.isArray(outObj?.items)
+    effectiveTool === "TodoList" && Array.isArray(outObj?.items)
       ? (outObj!.items as Array<{ id?: number; title?: string; status?: string }>)
       : [];
 
   const childSessionId =
-    block.tool === "Agent" && typeof outObj?.child_session_id === "string"
+    effectiveTool === "Agent" && typeof outObj?.child_session_id === "string"
       ? outObj.child_session_id
       : null;
 
   const studioTabId =
-    block.tool === "StudioWorkspace" && typeof outObj?.tabId === "string" ? outObj.tabId : null;
+    effectiveTool === "StudioWorkspace" && typeof outObj?.tabId === "string" ? outObj.tabId : null;
 
   const promptCard =
-    block.tool === "WritePromptCard" ? parsePromptCard(block.output, block.input) : null;
+    effectiveTool === "WritePromptCard" ? parsePromptCard(block.output, effectiveInput) : null;
 
   return (
     <div className={`ag-tool ${block.status}`}>
       <button type="button" className="ag-tool-head" onClick={() => setOpen((v) => !v)}>
         {open ? <ChevronDown /> : <ChevronRight />}
-        {toolIcon(block.tool)}
+        {toolIcon(effectiveTool)}
         <span className="ag-tool-name">{label}</span>
-        <span className="ag-tool-summary">{summarize(block)}</span>
+        <span className="ag-tool-summary">{summarize(effectiveTool, effectiveInput, outObj)}</span>
         <span className="ag-tool-badge">{statusText}</span>
       </button>
 

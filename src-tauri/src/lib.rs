@@ -228,6 +228,7 @@ pub fn run() {
             agent_commands::agent_send_message,
             agent_commands::agent_regenerate,
             agent_commands::agent_cancel,
+            agent_commands::agent_compact_session,
             agent_commands::agent_answer_ask_user,
             agent_commands::agent_reply_studio_rpc,
         ])

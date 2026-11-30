@@ -2,7 +2,7 @@ import { Fragment, lazy, Suspense, useEffect, useRef, useSyncExternalStore, type
 import { flushSync } from "react-dom";
 import { JobsDock, QuotaBattery } from "../generation";
 import { AgentPanel, AgentSplitHandle } from "../agent";
-import { getToasts, subscribeToasts, useAgentStore, useBasketQuery, useJobsQuery, useSession, useSettings, useSettingsStore, useTabs } from "@/state";
+import { getToasts, subscribeToasts, useAgentSharedStore, useAgentStore, useBasketQuery, useJobsQuery, useSession, useSettings, useSettingsStore, useTabs } from "@/state";
 import { jobIsActive } from "@/data";
 import { WorkbenchHosts } from "./hosts";
 import { TabBar } from "./TabBar";
@@ -36,7 +36,8 @@ export function Workbench() {
   const toggleBasket = useSession((s) => s.toggleBasket);
   const agentOpen = useAgentStore((s) => s.panelOpen);
   const toggleAgent = useAgentStore((s) => s.togglePanel);
-  const agentBusy = useAgentStore((s) => Object.values(s.busyBySession).some(Boolean));
+  const agentActiveId = useAgentStore((s) => s.activeId);
+  const agentBusy = useAgentSharedStore((s) => (agentActiveId ? Boolean(s.busyBySession[agentActiveId]) : false));
   const basketCount = useBasketQuery((l) => l.length).data ?? 0;
   const toasts = useSyncExternalStore(subscribeToasts, getToasts, getToasts);
   const jobsQ = useJobsQuery();
@@ -204,8 +205,8 @@ export function Workbench() {
               </Suspense>
             </Fragment>
           </main>
-          <AgentSplitHandle />
-          <AgentPanel />
+          <AgentSplitHandle key={`ag-split-${activeTabId}`} />
+          <AgentPanel key={activeTabId} />
         </div>
         <WorkbenchHosts />
         <div className="toasts">

@@ -3,7 +3,7 @@ import { useStore } from "zustand";
 import type { LucideIcon } from "lucide-react";
 import { NAV_ICONS } from "@/ui/navIcons";
 import { WindowControls } from "./WindowControls";
-import { useAgentStore, useAlbumsQuery, useSession, useStudioStore, useTabs, type Tab, type ViewId } from "@/state";
+import { useAgentSharedStore, useAgentStore, useAlbumsQuery, useSession, useStudioStore, useTabs, type Tab, type ViewId } from "@/state";
 
 export const VIEW_META: Record<ViewId, { label: string; Icon: LucideIcon }> = {
   gallery: { label: "图库", Icon: NAV_ICONS.gallery },
@@ -31,6 +31,10 @@ function TabItem({
   const close = useTabs((s) => s.closeTab);
   const albumId = useStore(useSession.forTab(tab.id), (s) => s.albumId);
   const busy = useStore(useStudioStore.forTab(tab.id), (s) => s.busy);
+  const tabAgentSessionId = useStore(useAgentStore.forTab(tab.id), (s) => s.activeId);
+  const agentBusy = useAgentSharedStore((s) =>
+    tabAgentSessionId ? Boolean(s.busyBySession[tabAgentSessionId]) : false,
+  );
   const albums = useAlbumsQuery().data;
   const meta = VIEW_META[tab.view];
   const title =
@@ -73,7 +77,11 @@ function TabItem({
         <meta.Icon />
       </span>
       <span className="wb-tab-title">{title}</span>
-      {tab.view === "studio" && busy ? <span className="wb-tab-dot" title="生成中" /> : null}
+      {tab.view === "studio" && busy ? (
+        <span className="wb-tab-dot" title="生成中" />
+      ) : agentBusy ? (
+        <span className="wb-tab-dot" title="智能体执行中" />
+      ) : null}
       <button
         type="button"
         className="wb-tab-close"
@@ -102,7 +110,8 @@ export function TabBar() {
   const moveTab = useTabs((s) => s.moveTab);
   const agentOpen = useAgentStore((s) => s.panelOpen);
   const toggleAgent = useAgentStore((s) => s.togglePanel);
-  const agentBusy = useAgentStore((s) => Object.values(s.busyBySession).some(Boolean));
+  const agentActiveId = useAgentStore((s) => s.activeId);
+  const agentBusy = useAgentSharedStore((s) => (agentActiveId ? Boolean(s.busyBySession[agentActiveId]) : false));
   const dragId = useRef<string | null>(null);
   const [drop, setDrop] = useState<{ id: string; side: "before" | "after" } | null>(null);
 
@@ -191,7 +200,7 @@ export function TabBar() {
       <button
         type="button"
         className={`wb-agent-toggle${agentOpen ? " active" : ""}`}
-        title="开关全局智能体面板 (Ctrl+J)"
+        title="开关当前标签页智能体面板 (Ctrl+J)"
         aria-pressed={agentOpen}
         onClick={toggleAgent}
       >

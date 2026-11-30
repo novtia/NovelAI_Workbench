@@ -23,6 +23,7 @@ pub mod basket;
 pub mod comic_typeset;
 pub mod fix_tool_call;
 pub mod gallery;
+pub mod image_overlay;
 pub mod media;
 pub mod novelai;
 pub mod prompt_card;

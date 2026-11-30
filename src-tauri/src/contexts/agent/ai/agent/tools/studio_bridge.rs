@@ -187,7 +187,14 @@ impl Tool for StudioWorkspaceTool {
 
     fn execute<'a>(&'a self, invocation: ToolInvocation<'a>) -> ToolFuture<'a> {
         Box::pin(async move {
-            match self.rpc.call(invocation.input.clone()).await {
+            let mut payload = invocation.input.clone();
+            if let (Some(obj), Some(sid)) = (
+                payload.as_object_mut(),
+                invocation.context.session_id.as_deref(),
+            ) {
+                obj.insert("sessionId".into(), json!(sid));
+            }
+            match self.rpc.call(payload).await {
                 Ok(val) => {
                     let mut res = ToolResult::ok(val);
                     res.metadata = Some(json!({

@@ -37,7 +37,7 @@ import {
   type PublicModelProvider,
   type RemoteModelInfo,
 } from "@/api/agent";
-import { useAgentStore } from "@/state/agentStore";
+import { useAgentSharedStore } from "@/state/agentStore";
 import { confirmDialog } from "@/state/confirm";
 import { pushToast } from "@/state/toast";
 import { Card, Switch } from "./controls";
@@ -262,8 +262,8 @@ export function AgentSettingsPanel() {
         const cur = provs.find((p) => p.id === selectedId);
         if (cur) selectProvider(cur);
       }
-      await useAgentStore.getState().refreshProviders();
-      await useAgentStore.getState().refreshSettings();
+      await useAgentSharedStore.getState().refreshProviders();
+      await useAgentSharedStore.getState().refreshSettings();
     } catch (e) {
       pushToast(`读取智能体配置失败：${(e as Error).message}`, "error");
     }
@@ -404,7 +404,7 @@ export function AgentSettingsPanel() {
       });
       setProviders(res.providers);
       selectProvider(res.provider);
-      await useAgentStore.getState().refreshProviders();
+      await useAgentSharedStore.getState().refreshProviders();
       pushToast(`已保存供应商「${res.provider.name}」`);
     } catch (e) {
       pushToast(`保存失败：${(e as Error).message}`, "error");
@@ -443,7 +443,7 @@ export function AgentSettingsPanel() {
       setProviders(list);
       if (list.length > 0) selectProvider(list[0]);
       else addCustomProvider();
-      await useAgentStore.getState().refreshProviders();
+      await useAgentSharedStore.getState().refreshProviders();
       pushToast("已删除供应商");
     } catch (e) {
       pushToast(`删除失败：${(e as Error).message}`, "error");
@@ -563,7 +563,7 @@ export function AgentSettingsPanel() {
       setSavedSettings(next);
       const tls = await agentApi.listTools();
       setTools(tls);
-      await useAgentStore.getState().refreshSettings();
+      await useAgentSharedStore.getState().refreshSettings();
       if (!quiet) pushToast("智能体设置已保存");
     } catch (e) {
       pushToast(`保存失败：${(e as Error).message}`, "error");
@@ -1322,9 +1322,9 @@ export function AgentSettingsPanel() {
 
               <div className="s-row">
                 <div className="s-row-text">
-                  <div className="s-row-label">快速总结模型（超 256K 自动换窗）</div>
+                  <div className="s-row-label">快速总结模型（手动压缩换窗）</div>
                   <div className="s-row-hint">
-                    当单轮输入 Token 超过 256K 时，自动使用该快速模型总结历史并开启新上下文窗口继续对话；留空则沿用当前对话模型。
+                    点击对话输入框右侧「压缩换窗」按钮时，使用该快速模型总结历史并开启新上下文窗口继续对话；留空则沿用当前对话模型。
                   </div>
                 </div>
                 <div className="s-row-ctl">
