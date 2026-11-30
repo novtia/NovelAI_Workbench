@@ -155,15 +155,20 @@ impl Tool for GallerySearchTool {
                                 continue;
                             }
                         }
+                        let raw_prompt = it["params"]["prompt"].as_str().unwrap_or("");
+                        let prompt_preview: String = raw_prompt.chars().take(220).collect();
+                        let prompt_trimmed = if raw_prompt.chars().count() > 220 {
+                            format!("{prompt_preview}…")
+                        } else {
+                            prompt_preview
+                        };
                         matched.push(json!({
                             "id": it["id"],
                             "name": it["name"],
-                            "artists": it["artists"],
                             "artistLine": it["artistLine"],
-                            "thumbUrl": it["thumbUrl"],
                             "width": it["width"],
                             "height": it["height"],
-                            "prompt": it["params"]["prompt"],
+                            "promptPreview": prompt_trimmed,
                         }));
                         if matched.len() >= limit {
                             break;

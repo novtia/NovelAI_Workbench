@@ -202,6 +202,59 @@ export type PendingAskUser = {
   questions: AskUserQuestion[];
 };
 
+export type AgentUsageTotals = {
+  messages: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  avgTtftMs?: number | null;
+  avgTps?: number | null;
+};
+
+export type AgentModelUsageStat = {
+  model: string;
+  provider: string;
+  messages: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  avgTtftMs?: number | null;
+  avgTps?: number | null;
+};
+
+export type AgentDailyUsageStat = {
+  date: string;
+  messages: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheReadTokens: number;
+};
+
+export type AgentSessionUsageStat = {
+  sessionId: string;
+  title: string;
+  messages: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheReadTokens: number;
+  lastActiveAt: number;
+};
+
+export type AgentUsageStats = {
+  days?: number | null;
+  totals: AgentUsageTotals;
+  currentSession?: AgentSessionUsageStat | null;
+  byModel: AgentModelUsageStat[];
+  byDay: AgentDailyUsageStat[];
+  bySession: AgentSessionUsageStat[];
+};
+
 export const agentApi = {
   getSettings: () => call<{ settings: AgentSettings }>("agent_get_settings").then((r) => r.settings),
   putSettings: (patch: Record<string, unknown>) =>
@@ -241,6 +294,11 @@ export const agentApi = {
   deleteCustomAgent: (agentType: string) => call<{ ok: boolean }>("agent_delete_custom_agent", { agentType }),
 
   listSessions: () => call<{ sessions: AgentSessionSummary[] }>("agent_list_sessions").then((r) => r.sessions),
+  usageStats: (args?: { days?: number | null; sessionId?: string | null }) =>
+    call<AgentUsageStats>("agent_usage_stats", {
+      days: args?.days ?? null,
+      sessionId: args?.sessionId ?? null,
+    }),
   createSession: (args?: { title?: string; providerId?: string; model?: string; agentType?: string }) =>
     call<{ session: AgentSession }>("agent_create_session", {
       title: args?.title ?? null,

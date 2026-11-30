@@ -9,8 +9,9 @@ use serde_json::Value;
 
 use super::error::{AppError, AppResult};
 use super::types::{
-    AgentAttachment, AgentMessage, AgentSession, AgentSessionSummary, AgentSettings, CustomAgent,
-    ModelParamSettings, SessionWithMessages, DEFAULT_HISTORY_TURNS,
+    AgentAttachment, AgentDailyUsageStat, AgentMessage, AgentModelUsageStat, AgentSession,
+    AgentSessionSummary, AgentSessionUsageStat, AgentSettings, AgentUsageStats, AgentUsageTotals,
+    CustomAgent, ModelParamSettings, SessionWithMessages, DEFAULT_HISTORY_TURNS,
 };
 use crate::assets;
 
@@ -792,6 +793,285 @@ impl AgentStore {
             params![agent_type],
         )?;
         Ok(())
+    }
+
+    // ─── Usage Stats ───────────────────────────────────────────────────────
+
+    pub fn get_usage_stats(
+        &self,
+        days: Option<i64>,
+        current_session_id: Option<&str>,
+    ) -> AppResult<AgentUsageStats> {
+        use chrono::{Local, TimeZone};
+        use std::collections::{BTreeMap, HashMap};
+
+        let cutoff_ms: Option<i64> = match days {
+            Some(d) if d <= 0 => None,
+            Some(1) => {
+                // 今日 00:00:00（本地时间）
+                let today = Local::now().date_naive();
+                today
+                    .and_hms_opt(0, 0, 0)
+                    .and_then(|dt| Local.from_local_datetime(&dt).earliest())
+                    .map(|dt| dt.timestamp_millis())
+            }
+            Some(d) => {
+                let start_date = Local::now().date_naive() - chrono::Duration::days(d - 1);
+                start_date
+                    .and_hms_opt(0, 0, 0)
+                    .and_then(|dt| Local.from_local_datetime(&dt).earliest())
+                    .map(|dt| dt.timestamp_millis())
+            }
+            None => None,
+        };
+
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.session_id, COALESCE(s.title, '未命名对话'), m.params_json, m.created_at
+             FROM agent_messages m
+             LEFT JOIN agent_sessions s ON s.id = m.session_id
+             WHERE m.role = 'assistant'
+               AND m.params_json IS NOT NULL
+               AND (?1 IS NULL OR m.created_at >= ?1)
+             ORDER BY m.created_at ASC",
+        )?;
+
+        struct ModelAcc {
+            model: String,
+            provider: String,
+            messages: i64,
+            prompt_tokens: i64,
+            completion_tokens: i64,
+            total_tokens: i64,
+            cache_read_tokens: i64,
+            cache_write_tokens: i64,
+            ttft_sum: f64,
+            ttft_cnt: i64,
+            tps_sum: f64,
+            tps_cnt: i64,
+        }
+
+        let mut totals = AgentUsageTotals::default();
+        let mut total_ttft_sum = 0.0f64;
+        let mut total_ttft_cnt = 0i64;
+        let mut total_tps_sum = 0.0f64;
+        let mut total_tps_cnt = 0i64;
+
+        let mut model_map: HashMap<(String, String), ModelAcc> = HashMap::new();
+        let mut day_map: BTreeMap<String, AgentDailyUsageStat> = BTreeMap::new();
+        let mut session_map: HashMap<String, AgentSessionUsageStat> = HashMap::new();
+
+        let rows = stmt.query_map(params![cutoff_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (session_id, title, params_raw, created_at) = row?;
+            let Ok(params_val) = serde_json::from_str::<Value>(&params_raw) else {
+                continue;
+            };
+            let usage = params_val.get("usage");
+            let prompt_tokens = usage
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let completion_tokens = usage
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let raw_total = usage
+                .and_then(|u| u.get("total_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let total_tokens = if raw_total > 0 {
+                raw_total
+            } else {
+                prompt_tokens + completion_tokens
+            };
+            let cache_read_tokens = usage
+                .and_then(|u| u.get("cache_read_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let cache_write_tokens = usage
+                .and_then(|u| u.get("cache_write_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+
+            if prompt_tokens == 0 && completion_tokens == 0 && total_tokens == 0 {
+                continue;
+            }
+
+            let model = params_val
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未知模型")
+                .to_string();
+            let provider = params_val
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未知提供商")
+                .to_string();
+
+            let timing = params_val.get("timing");
+            let ttft_ms = timing
+                .and_then(|t| t.get("ttft_ms"))
+                .and_then(Value::as_f64)
+                .filter(|v| *v >= 0.0);
+            let tps = timing
+                .and_then(|t| t.get("tps"))
+                .and_then(Value::as_f64)
+                .filter(|v| *v > 0.0);
+
+            totals.messages += 1;
+            totals.prompt_tokens += prompt_tokens;
+            totals.completion_tokens += completion_tokens;
+            totals.total_tokens += total_tokens;
+            totals.cache_read_tokens += cache_read_tokens;
+            totals.cache_write_tokens += cache_write_tokens;
+            if let Some(v) = ttft_ms {
+                total_ttft_sum += v;
+                total_ttft_cnt += 1;
+            }
+            if let Some(v) = tps {
+                total_tps_sum += v;
+                total_tps_cnt += 1;
+            }
+
+            let m_entry = model_map
+                .entry((model.clone(), provider.clone()))
+                .or_insert_with(|| ModelAcc {
+                    model,
+                    provider,
+                    messages: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    ttft_sum: 0.0,
+                    ttft_cnt: 0,
+                    tps_sum: 0.0,
+                    tps_cnt: 0,
+                });
+            m_entry.messages += 1;
+            m_entry.prompt_tokens += prompt_tokens;
+            m_entry.completion_tokens += completion_tokens;
+            m_entry.total_tokens += total_tokens;
+            m_entry.cache_read_tokens += cache_read_tokens;
+            m_entry.cache_write_tokens += cache_write_tokens;
+            if let Some(v) = ttft_ms {
+                m_entry.ttft_sum += v;
+                m_entry.ttft_cnt += 1;
+            }
+            if let Some(v) = tps {
+                m_entry.tps_sum += v;
+                m_entry.tps_cnt += 1;
+            }
+
+            let date_key = Local
+                .timestamp_millis_opt(created_at)
+                .single()
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let d_entry = day_map
+                .entry(date_key.clone())
+                .or_insert_with(|| AgentDailyUsageStat {
+                    date: date_key,
+                    messages: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    cache_read_tokens: 0,
+                });
+            d_entry.messages += 1;
+            d_entry.prompt_tokens += prompt_tokens;
+            d_entry.completion_tokens += completion_tokens;
+            d_entry.total_tokens += total_tokens;
+            d_entry.cache_read_tokens += cache_read_tokens;
+
+            let s_entry = session_map
+                .entry(session_id.clone())
+                .or_insert_with(|| AgentSessionUsageStat {
+                    session_id,
+                    title,
+                    messages: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    cache_read_tokens: 0,
+                    last_active_at: created_at,
+                });
+            s_entry.messages += 1;
+            s_entry.prompt_tokens += prompt_tokens;
+            s_entry.completion_tokens += completion_tokens;
+            s_entry.total_tokens += total_tokens;
+            s_entry.cache_read_tokens += cache_read_tokens;
+            if created_at > s_entry.last_active_at {
+                s_entry.last_active_at = created_at;
+            }
+        }
+
+        totals.avg_ttft_ms = (total_ttft_cnt > 0)
+            .then(|| ((total_ttft_sum / total_ttft_cnt as f64) * 10.0).round() / 10.0);
+        totals.avg_tps = (total_tps_cnt > 0)
+            .then(|| ((total_tps_sum / total_tps_cnt as f64) * 10.0).round() / 10.0);
+
+        let mut by_model: Vec<AgentModelUsageStat> = model_map
+            .into_values()
+            .map(|m| AgentModelUsageStat {
+                model: m.model,
+                provider: m.provider,
+                messages: m.messages,
+                prompt_tokens: m.prompt_tokens,
+                completion_tokens: m.completion_tokens,
+                total_tokens: m.total_tokens,
+                cache_read_tokens: m.cache_read_tokens,
+                cache_write_tokens: m.cache_write_tokens,
+                avg_ttft_ms: (m.ttft_cnt > 0)
+                    .then(|| ((m.ttft_sum / m.ttft_cnt as f64) * 10.0).round() / 10.0),
+                avg_tps: (m.tps_cnt > 0)
+                    .then(|| ((m.tps_sum / m.tps_cnt as f64) * 10.0).round() / 10.0),
+            })
+            .collect();
+        by_model.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+
+        let by_day: Vec<AgentDailyUsageStat> = day_map.into_values().collect();
+
+        let current_session = current_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|sid| session_map.get(sid).cloned());
+
+        let mut by_session: Vec<AgentSessionUsageStat> = session_map.into_values().collect();
+        by_session.sort_by(|a, b| {
+            b.total_tokens
+                .cmp(&a.total_tokens)
+                .then_with(|| b.last_active_at.cmp(&a.last_active_at))
+        });
+        by_session.truncate(30);
+
+        Ok(AgentUsageStats {
+            days,
+            totals,
+            current_session,
+            by_model,
+            by_day,
+            by_session,
+        })
     }
 }
 

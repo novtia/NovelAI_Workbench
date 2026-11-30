@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
-import { ArrowLeft, ChevronDown, PanelRightClose, Plus, Settings, Trash2 } from "lucide-react";
+import { ArrowLeft, BarChart3, ChevronDown, PanelRightClose, Plus, Settings, Trash2 } from "lucide-react";
 import { clearStudioShotDrag, fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
 import { useAgentStore } from "@/state/agentStore";
 import { useSession } from "@/state/session";
 import { useUiStore } from "@/state/uiStore";
 import { AgentAskUserBar } from "./AgentAskUserBar";
 import { AgentComposer } from "./AgentComposer";
+import { AgentStatsView } from "./AgentStatsView";
 import { ActiveStreamMessage, MessageItem } from "./components/MessageItem";
 
 const QUICK_PROMPTS = [
@@ -39,6 +40,7 @@ export function AgentPanel() {
   const setView = useSession((s) => s.setView);
 
   const [sessOpen, setSessOpen] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(false);
   const popRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickBottomRef = useRef(true);
@@ -166,10 +168,22 @@ export function AgentPanel() {
             title="新建对话"
             onClick={() => {
               setSessOpen(false);
+              setStatsOpen(false);
               void createSession();
             }}
           >
             <Plus />
+          </button>
+          <button
+            type="button"
+            className={`icon-btn${statsOpen ? " active" : ""}`}
+            title={statsOpen ? "返回对话" : "Token 消耗统计"}
+            onClick={() => {
+              setSessOpen(false);
+              setStatsOpen((v) => !v);
+            }}
+          >
+            <BarChart3 />
           </button>
           <button
             type="button"
@@ -203,6 +217,7 @@ export function AgentPanel() {
                     className={`ag-sess-item${s.id === activeId ? " active" : ""}`}
                     onClick={() => {
                       setSessOpen(false);
+                      setStatsOpen(false);
                       void selectSession(s.id, null);
                     }}
                   >
@@ -227,74 +242,87 @@ export function AgentPanel() {
         ) : null}
       </header>
 
-      {parentReturnId ? (
-        <div className="ag-sub-banner">
-          <button type="button" className="mini" onClick={() => void returnToParent()}>
-            <ArrowLeft style={{ width: 12, height: 12, verticalAlign: "middle", marginRight: 4 }} />
-            返回主会话
-          </button>
-          <span>正在查看子代理执行记录</span>
-        </div>
-      ) : null}
+      {statsOpen ? (
+        <AgentStatsView
+          activeSessionId={activeId}
+          onBack={() => setStatsOpen(false)}
+          onOpenSession={(sid) => {
+            setStatsOpen(false);
+            void selectSession(sid, null);
+          }}
+        />
+      ) : (
+        <>
+          {parentReturnId ? (
+            <div className="ag-sub-banner">
+              <button type="button" className="mini" onClick={() => void returnToParent()}>
+                <ArrowLeft style={{ width: 12, height: 12, verticalAlign: "middle", marginRight: 4 }} />
+                返回主会话
+              </button>
+              <span>正在查看子代理执行记录</span>
+            </div>
+          ) : null}
 
-      <div
-        className="ag-body"
-        ref={scrollRef}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
-        }}
-      >
-        {messages.length === 0 && !busy ? (
-          <div className="ag-empty">
-            <div className="ag-empty-seal">靈</div>
-            <h3>灵枢创作助手</h3>
-            {hasConfiguredProvider ? (
-              <>
-                <p>
-                  可直接读写生图室提示词与角色卡、管理画师串篮子、检索本地图库与 Danbooru 标签，或通过多账号队列出图。
-                </p>
-                <div className="ag-prompts">
-                  {QUICK_PROMPTS.map((q) => (
+          <div
+            className="ag-body"
+            ref={scrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+            }}
+          >
+            {messages.length === 0 && !busy ? (
+              <div className="ag-empty">
+                <div className="ag-empty-seal">靈</div>
+                <h3>灵枢创作助手</h3>
+                {hasConfiguredProvider ? (
+                  <>
+                    <p>
+                      可直接读写生图室提示词与角色卡、管理画师串篮子、检索本地图库与 Danbooru 标签，或通过多账号队列出图。
+                    </p>
+                    <div className="ag-prompts">
+                      {QUICK_PROMPTS.map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          className="ag-prompt-chip"
+                          onClick={() => void send(q)}
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <p>尚未配置可用的大语言模型供应商。请先前往设置页填写 API Key 并启用至少一个模型。</p>
                     <button
-                      key={q}
                       type="button"
-                      className="ag-prompt-chip"
-                      onClick={() => void send(q)}
+                      className="btn btn-primary"
+                      onClick={() => setView("settings")}
                     >
-                      {q}
+                      前往配置模型服务
                     </button>
-                  ))}
-                </div>
-              </>
+                  </>
+                )}
+              </div>
             ) : (
               <>
-                <p>尚未配置可用的大语言模型供应商。请先前往设置页填写 API Key 并启用至少一个模型。</p>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setView("settings")}
-                >
-                  前往配置模型服务
-                </button>
+                {messages.map((m) => (
+                  <MessageItem key={m.id} msg={m} />
+                ))}
+                {busy && activeId ? (
+                  <ActiveStreamMessage sessionId={activeId} onTick={scheduleStickBottom} />
+                ) : null}
               </>
             )}
           </div>
-        ) : (
-          <>
-            {messages.map((m) => (
-              <MessageItem key={m.id} msg={m} />
-            ))}
-            {busy && activeId ? (
-              <ActiveStreamMessage sessionId={activeId} onTick={scheduleStickBottom} />
-            ) : null}
-          </>
-        )}
-      </div>
 
-      {pendingAsk ? <AgentAskUserBar pending={pendingAsk} /> : null}
+          {pendingAsk ? <AgentAskUserBar pending={pendingAsk} /> : null}
 
-      {!parentReturnId ? <AgentComposer /> : null}
+          {!parentReturnId ? <AgentComposer /> : null}
+        </>
+      )}
     </aside>
   );
 }

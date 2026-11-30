@@ -328,3 +328,66 @@ pub struct AgentSummaryDto {
     pub builtin: bool,
     pub tools: Vec<String>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageTotals {
+    pub messages: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub avg_ttft_ms: Option<f64>,
+    pub avg_tps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelUsageStat {
+    pub model: String,
+    pub provider: String,
+    pub messages: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub avg_ttft_ms: Option<f64>,
+    pub avg_tps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDailyUsageStat {
+    pub date: String,
+    pub messages: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cache_read_tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionUsageStat {
+    pub session_id: String,
+    pub title: String,
+    pub messages: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub last_active_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageStats {
+    pub days: Option<i64>,
+    pub totals: AgentUsageTotals,
+    pub current_session: Option<AgentSessionUsageStat>,
+    pub by_model: Vec<AgentModelUsageStat>,
+    pub by_day: Vec<AgentDailyUsageStat>,
+    pub by_session: Vec<AgentSessionUsageStat>,
+}

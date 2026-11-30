@@ -6,7 +6,6 @@ import { generationApi } from "@/api";
 import {
   applySizeToForm,
   defaultChar,
-  extractArtistGroup,
   formToPayload,
   persistDraft,
   queryKeys,
@@ -100,31 +99,17 @@ export function getSelectedStudioForm(): StudioForm | null {
 export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record<string, unknown>> {
   const openStudio = payload.open_studio !== false;
   if (payload.action === "get") {
-    const { tabs, activeId } = useTabs.getState();
-    const active = tabs.find((t) => t.id === activeId);
-    const studioTabCount = tabs.filter((t) => t.view === "studio").length;
     const tabId = resolveStudioTabId(false, false, payload.tab_id);
     if (!tabId) {
       return {
         hasOpenStudioTab: false,
-        isActiveTabStudio: false,
-        activeTabId: activeId,
-        activeTabView: active?.view ?? "gallery",
-        studioTabCount,
         note: "当前没有打开「生图室」标签页；调用 update 时可自动新建并填入。",
       };
     }
     const form = useStudioStore.forTab(tabId).getState().form;
-    const artistGroup = extractArtistGroup(form.prompt);
     return {
       hasOpenStudioTab: true,
       tabId,
-      isActiveTabStudio: tabId === activeId,
-      activeTabId: activeId,
-      activeTabView: active?.view ?? "gallery",
-      studioTabCount,
-      artistGroup,
-      currentUc: form.uc,
       form,
     };
   }
@@ -172,7 +157,13 @@ export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record
       return next;
     });
     pushToast("智能体已更新生图室参数");
-    return { tabId, updated: true, form: updatedForm };
+    return {
+      tabId,
+      updated: true,
+      characterCount: updatedForm.characters.length,
+      width: updatedForm.width,
+      height: updatedForm.height,
+    };
   }
 
   if (payload.action === "generate") {

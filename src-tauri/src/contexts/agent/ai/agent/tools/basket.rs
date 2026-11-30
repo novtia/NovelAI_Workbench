@@ -166,9 +166,13 @@ impl Tool for ArtistBasketTool {
             match artists {
                 Ok(list) => {
                     let formatted = self.format_chain(&list);
+                    let keys: Vec<&str> = list
+                        .iter()
+                        .filter_map(|a| a.get("key").and_then(Value::as_str))
+                        .collect();
                     Ok(ToolResult::ok(json!({
                         "count": list.len(),
-                        "artists": list,
+                        "keys": keys,
                         "formatted": formatted,
                     })))
                 }

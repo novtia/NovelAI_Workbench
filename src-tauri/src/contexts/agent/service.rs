@@ -78,6 +78,7 @@ pub struct AgentService {
     pub settings: Arc<SettingsService>,
     input_root: PathBuf,
     aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    compacting_sessions: Mutex<std::collections::HashSet<String>>,
 }
 
 struct WorkbenchChatFactory {
@@ -367,6 +368,7 @@ impl AgentService {
             settings,
             input_root,
             aborts: Mutex::new(HashMap::new()),
+            compacting_sessions: Mutex::new(std::collections::HashSet::new()),
         };
         svc.sync_runtime_config();
         Ok(svc)
@@ -602,6 +604,14 @@ impl AgentService {
 
     pub fn list_sessions(&self) -> AppResult<Vec<AgentSessionSummary>> {
         self.store.list_sessions()
+    }
+
+    pub fn get_usage_stats(
+        &self,
+        days: Option<i64>,
+        session_id: Option<&str>,
+    ) -> AppResult<super::types::AgentUsageStats> {
+        self.store.get_usage_stats(days, session_id)
     }
 
     pub fn create_session(
@@ -948,7 +958,39 @@ impl AgentService {
         Ok(turns)
     }
 
-    /// 当当前上下文窗口中最近一轮助手输入的 Token 数超过 256K 时，
+    /// 在单轮 Agent 回复落库、主循环完全结束后，在循环之外的独立后台任务中检查并执行 256K 自动总结换窗。
+    /// 绝不在用户发送新消息后、Agent 运行前偷袭式切窗，避免割裂当前指令与上下文。
+    fn spawn_post_turn_compaction(self: &Arc<Self>, session_id: &str) {
+        let sid = session_id.to_string();
+        {
+            let mut guard = self
+                .compacting_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !guard.insert(sid.clone()) {
+                return;
+            }
+        }
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let res = svc.maybe_auto_compact_session(&sid).await;
+            {
+                let mut guard = svc
+                    .compacting_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.remove(&sid);
+            }
+            if let Ok(true) = res {
+                svc.emit(
+                    "agent://status",
+                    json!({ "sessionId": sid, "phase": "compacted" }),
+                );
+            }
+        });
+    }
+
+    /// 当当前上下文窗口中最近一轮助手单次实际输入的 Token 数超过 256K 时，
     /// 使用设置页配置的「快速模型」自动总结先前对话并写入换窗检查点。
     async fn maybe_auto_compact_session(&self, session_id: &str) -> AppResult<bool> {
         const AUTO_COMPACT_INPUT_THRESHOLD: i64 = 256_000;
@@ -966,6 +1008,8 @@ impl AgentService {
             .unwrap_or(0);
         let active_slice = &msgs[start_idx..];
 
+        // 使用 `last_prompt_tokens`（单次 API 请求真实上下文窗口占用），
+        // 避免把单轮多次工具调用累加的 `prompt_tokens` 误判成超过 256K。
         let latest_input_tokens = active_slice
             .iter()
             .rev()
@@ -979,12 +1023,15 @@ impl AgentService {
             })
             .and_then(|m| m.params.get("usage"))
             .map(|u| {
-                let p = u.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0);
                 let lp = u
                     .get("last_prompt_tokens")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                p.max(lp)
+                if lp > 0 {
+                    lp
+                } else {
+                    u.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0)
+                }
             })
             .unwrap_or(0);
 
@@ -1001,12 +1048,17 @@ impl AgentService {
             return Ok(false);
         }
 
+        self.emit(
+            "agent://status",
+            json!({ "sessionId": session_id, "phase": "compacting" }),
+        );
+
         let compact_sys = "\
-你是上下文压缩与交接专家。当前对话输入 Token 已超过 256K，需要压缩历史以便主模型在新上下文窗口中无缝继续。\n\
+你是上下文压缩与交接专家。当前对话真实上下文窗口输入 Token 已超过 256K，需要压缩历史以便主模型在新上下文窗口中无缝继续。\n\
 请用精炼、结构化的中文输出交接摘要，必须完整保留：\n\
 1. 当前创作主题、角色外貌/身份设定、题材与风格要求；\n\
 2. 用户已明确确认的偏好、规则、修改意见与画师串/UC 约定；\n\
-3. 已完成的提示词卡片、分镜页进度与关键结论；\n\
+3. 已完成的提示词卡片、分镜页进度、最近生成的图片 blobHash / jobId 与关键结论；\n\
 4. 当前正在推进或待继续的下一步任务。\n\
 禁止寒暄与客套，直接输出高密度摘要。";
 
@@ -1057,7 +1109,7 @@ impl AgentService {
 
         match turn_res {
             Ok(turn) => {
-                let summary = turn
+                let mut summary = turn
                     .response
                     .text
                     .as_deref()
@@ -1066,6 +1118,11 @@ impl AgentService {
                     .to_string();
                 if summary.is_empty() {
                     return Ok(false);
+                }
+                let media_handoff = build_recent_media_handoff(active_slice);
+                if !media_handoff.is_empty() {
+                    summary.push_str("\n\n");
+                    summary.push_str(&media_handoff);
                 }
                 let params = json!({
                     "compaction": true,
@@ -1130,7 +1187,6 @@ impl AgentService {
                 return Ok((user_msg, assistant_msg));
             }
             NsfwCommand::EnableWithContent(content) => {
-                let _ = self.maybe_auto_compact_session(session_id).await;
                 if !session.llm_params.nsfw_input_mode {
                     let mut next = session.llm_params.clone();
                     next.nsfw_input_mode = true;
@@ -1167,8 +1223,6 @@ impl AgentService {
             }
             NsfwCommand::None => {}
         }
-
-        let _ = self.maybe_auto_compact_session(session_id).await;
 
         let via_input_file = session.llm_params.nsfw_input_mode && !prompt.trim().is_empty();
         let user_params = via_input_file.then(|| json!({ "viaInputFile": true }));
@@ -1472,6 +1526,16 @@ impl AgentService {
                     Some(&params),
                 )?;
                 let fresh_user = self.store.get_message(user_message_id)?;
+                // 单轮回复已完整落库并退出 Agent 循环：在循环外异步检查是否超 256K 自动总结换窗
+                let real_ctx_tokens = run_res
+                    .usage
+                    .last_prompt_tokens
+                    .filter(|v| *v > 0)
+                    .or(run_res.usage.prompt_tokens)
+                    .unwrap_or(0);
+                if real_ctx_tokens >= 256_000 {
+                    self.spawn_post_turn_compaction(session_id);
+                }
                 Ok((fresh_user, assistant_msg))
             }
             Ok(Err(err)) => {
@@ -1616,8 +1680,48 @@ fn build_compaction_transcript(msgs: &[AgentMessage]) -> String {
                                 entry.push_str(&format!("\n[提示词卡片：{title}] {notes}"));
                             }
                         }
+                    } else if tool == "NovelAI" {
+                        if let Some(out) = b.get("output") {
+                            let jid = out.get("jobId").and_then(Value::as_str).unwrap_or("");
+                            let hashes: Vec<&str> = out
+                                .get("images")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|i| i.get("blobHash").and_then(Value::as_str))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !hashes.is_empty() {
+                                entry.push_str(&format!(
+                                    "\n[NovelAI 生图 jobId={jid} blobHash={}]",
+                                    hashes.join(", ")
+                                ));
+                            }
+                        }
+                    } else if tool == "ComicTypeset" {
+                        if let Some(out) = b.get("output") {
+                            let act = out.get("action").and_then(Value::as_str).unwrap_or("");
+                            let hash = out.get("blobHash").and_then(Value::as_str).unwrap_or("");
+                            let jid = out.get("jobId").and_then(Value::as_str).unwrap_or("");
+                            if !hash.is_empty() {
+                                entry.push_str(&format!(
+                                    "\n[ComicTypeset({act}) jobId={jid} blobHash={hash}]"
+                                ));
+                            }
+                        }
                     }
                 }
+            }
+        } else if m.role == "user" && !m.attachments.is_empty() {
+            let hashes: Vec<&str> = m
+                .attachments
+                .iter()
+                .filter_map(|a| a.blob_hash.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if !hashes.is_empty() {
+                entry.push_str(&format!("\n[用户附图 blobHash={}]", hashes.join(", ")));
             }
         }
         if !entry.trim().is_empty() {
@@ -1632,6 +1736,70 @@ fn build_compaction_transcript(msgs: &[AgentMessage]) -> String {
     let tail_skip = full.chars().count().saturating_sub((MAX_CHARS * 2) / 3);
     let tail: String = full.chars().skip(tail_skip).collect();
     format!("{head}\n\n...（中间较早内容已省略）...\n\n{tail}")
+}
+
+/// 从待压缩的历史消息中确定性提取最近生成的图片/附图 `blobHash` 与 `jobId`，
+/// 直接追加到换窗摘要末尾，避免总结模型遗漏哈希导致新窗口找不到上一轮图片。
+fn build_recent_media_handoff(msgs: &[AgentMessage]) -> String {
+    let mut items: Vec<String> = Vec::new();
+    for m in msgs {
+        if m.role == "user" {
+            for att in &m.attachments {
+                if let Some(h) = att
+                    .blob_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    items.push(format!("- 用户附图：`blob_hash={h}`"));
+                }
+            }
+        } else if m.role == "assistant" {
+            if let Some(blocks) = m.params.get("blocks").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let tool = b.get("tool").and_then(Value::as_str).unwrap_or("");
+                    let Some(out) = b.get("output") else {
+                        continue;
+                    };
+                    if tool == "NovelAI" {
+                        let jid = out.get("jobId").and_then(Value::as_str).unwrap_or("");
+                        if let Some(imgs) = out.get("images").and_then(Value::as_array) {
+                            for img in imgs {
+                                if let Some(h) = img.get("blobHash").and_then(Value::as_str) {
+                                    items.push(format!(
+                                        "- NovelAI 生图：`blob_hash={h}`（`jobId={jid}`）"
+                                    ));
+                                }
+                            }
+                        }
+                    } else if tool == "ComicTypeset" {
+                        let act = out.get("action").and_then(Value::as_str).unwrap_or("");
+                        let jid = out.get("jobId").and_then(Value::as_str).unwrap_or("");
+                        if let Some(h) = out.get("blobHash").and_then(Value::as_str) {
+                            items.push(format!(
+                                "- ComicTypeset({act}) 成图：`blob_hash={h}`（`jobId={jid}`）"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        return String::new();
+    }
+    let keep = if items.len() > 8 {
+        &items[items.len() - 8..]
+    } else {
+        &items[..]
+    };
+    format!(
+        "### 最近图片与任务索引（按时间顺序，可直接传给 ComicTypeset / NovelAI / ReadImage）\n{}",
+        keep.join("\n")
+    )
 }
 
 fn resolve_provider_and_model(

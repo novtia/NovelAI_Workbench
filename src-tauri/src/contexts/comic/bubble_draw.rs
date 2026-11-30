@@ -1,11 +1,10 @@
 //! 手绘日漫级矢量抗锯齿漫画气泡绘制引擎（纯 Rust 渲染）与归一化坐标网格辅助图。
 //!
-//! 支持 6 种漫画气泡样式：
+//! 支持 5 种漫画气泡样式：
 //! - `speech`：微有机手绘超椭圆对话气泡 + 平滑弯曲尖尾 + 柔和投影
 //! - `shout`：日漫内凹弧线锋利爆炸气泡（22 个宽窄长短错落尖刺 + 向内深凹贝塞尔弧线）
 //! - `flash`：日漫海胆闪光集中线喊叫泡（`ウニフラッシュ`，56 根放射针刺 + 亮白核心）
-//! - `thought`：非对称 16 瓣手绘蓬松云 + 弯曲渐变小圆泡链
-//! - `monologue`：日漫柔雾羽化内心独白泡（无硬边多层有机羽化白雾）
+//! - `monologue`：日漫柔雾羽化内心独白/思考泡（无硬边多层有机羽化白雾）
 //! - `narration`：微圆角黑边旁白方框 + 柔和投影
 
 use std::f32::consts::PI;
@@ -23,7 +22,6 @@ pub enum BubbleStyle {
     Speech,
     Shout,
     Flash,
-    Thought,
     Monologue,
     Narration,
 }
@@ -113,10 +111,7 @@ fn auto_bubble_size(
         }
     };
 
-    if matches!(
-        style,
-        BubbleStyle::Shout | BubbleStyle::Flash | BubbleStyle::Thought
-    ) {
+    if matches!(style, BubbleStyle::Shout | BubbleStyle::Flash) {
         bw *= 1.10;
         bh *= 1.10;
     }
@@ -207,20 +202,6 @@ pub fn draw_bubble_and_typeset(
                 seed,
             );
         }
-        BubbleStyle::Thought => {
-            render_fluffy_thought(
-                img,
-                cx,
-                cy,
-                rx,
-                ry,
-                tail_px,
-                border_px * 0.88,
-                spec.fill_color,
-                spec.border_color,
-                seed,
-            );
-        }
         BubbleStyle::Monologue => {
             render_soft_monologue(img, cx, cy, rx, ry, spec.fill_color, seed);
         }
@@ -241,7 +222,6 @@ pub fn draw_bubble_and_typeset(
     let (pad_x, pad_y) = match spec.style {
         BubbleStyle::Narration => (0.08, 0.10),
         BubbleStyle::Speech | BubbleStyle::Monologue => (0.11, 0.12),
-        BubbleStyle::Thought => (0.15, 0.16),
         BubbleStyle::Shout | BubbleStyle::Flash => (0.15, 0.16),
     };
     let x1 = (cx - rx).round().clamp(0.0, img_w.saturating_sub(1) as f32) as u32;
@@ -417,26 +397,6 @@ fn sample_quad_bezier(
         out.push((
             u * u * p0.0 + 2.0 * u * t * ctrl.0 + t * t * p1.0,
             u * u * p0.1 + 2.0 * u * t * ctrl.1 + t * t * p1.1,
-        ));
-    }
-}
-
-fn sample_cubic_bezier(
-    out: &mut Vec<(f32, f32)>,
-    p0: (f32, f32),
-    c1: (f32, f32),
-    c2: (f32, f32),
-    p1: (f32, f32),
-    segs: usize,
-) {
-    for k in 1..=segs {
-        let t = k as f32 / segs as f32;
-        let u = 1.0 - t;
-        let u2 = u * u;
-        let t2 = t * t;
-        out.push((
-            u2 * u * p0.0 + 3.0 * u2 * t * c1.0 + 3.0 * u * t2 * c2.0 + t2 * t * p1.0,
-            u2 * u * p0.1 + 3.0 * u2 * t * c1.1 + 3.0 * u * t2 * c2.1 + t2 * t * p1.1,
         ));
     }
 }
@@ -662,100 +622,7 @@ fn render_uni_flash(
     });
 }
 
-/// 4. 非对称 16 瓣手绘蓬松云思考泡 + 弯曲渐变小圆泡链
-#[allow(clippy::too_many_arguments)]
-fn render_fluffy_thought(
-    img: &mut RgbaImage,
-    cx: f32,
-    cy: f32,
-    rx: f32,
-    ry: f32,
-    tail: Option<(f32, f32)>,
-    border_px: f32,
-    fill: [u8; 3],
-    border: [u8; 3],
-    seed: f32,
-) {
-    let count = 16usize;
-    let mut weights = Vec::with_capacity(count);
-    let mut sum = 0.0f32;
-    for i in 0..count {
-        let w = 0.55 + pseudo_rng(i * 31 + 2, seed) * 0.95;
-        weights.push(w);
-        sum += w;
-    }
-    let mut angles = Vec::with_capacity(count);
-    let mut acc = 0.0f32;
-    for w in weights {
-        angles.push((acc / sum) * 2.0 * PI);
-        acc += w;
-    }
-
-    let valleys: Vec<(f32, f32)> = angles
-        .iter()
-        .enumerate()
-        .map(|(i, &a)| {
-            let inward = 0.87 + pseudo_rng(i * 37, seed) * 0.08;
-            (cx + rx * inward * a.cos(), cy + ry * inward * a.sin())
-        })
-        .collect();
-
-    let mut poly: Vec<(f32, f32)> = Vec::with_capacity(count * 8);
-    for i in 0..count {
-        let v0 = valleys[i];
-        let v1 = valleys[(i + 1) % count];
-        let chord = (v1.0 - v0.0).hypot(v1.1 - v0.1);
-        let mx = (v0.0 + v1.0) * 0.5;
-        let my = (v0.1 + v1.1) * 0.5;
-        let ox = mx - cx;
-        let oy = my - cy;
-        let ol = ox.hypot(oy).max(1.0);
-        let ux = ox / ol;
-        let uy = oy / ol;
-        let puff = chord * (0.46 + pseudo_rng(i * 41, seed) * 0.22);
-        let c1 = (v0.0 + (v1.0 - v0.0) * 0.2 + ux * puff, v0.1 + (v1.1 - v0.1) * 0.2 + uy * puff);
-        let c2 = (v0.0 + (v1.0 - v0.0) * 0.8 + ux * puff, v0.1 + (v1.1 - v0.1) * 0.8 + uy * puff);
-        sample_cubic_bezier(&mut poly, v0, c1, c2, v1, 7);
-    }
-
-    let (min_x, min_y, max_x, max_y) = poly_bounds(&poly, border_px + 4.0);
-    paint_sdf(img, min_x, min_y, max_x, max_y, border_px, fill, border, true, |px, py| {
-        sd_polygon(px, py, &poly)
-    });
-
-    if let Some((tx, ty)) = tail {
-        let vx = tx - cx;
-        let vy = ty - cy;
-        let dist = vx.hypot(vy);
-        if dist > rx.min(ry) * 0.9 {
-            let ux = vx / dist;
-            let uy = vy / dist;
-            let px = -uy;
-            let py = ux;
-            let start = (rx * ux).hypot(ry * uy) + 12.0;
-            let span = (dist - start).clamp(28.0, 76.0);
-            for (t, r_ratio, bend) in [(0.18f32, 0.11f32, 6.0f32), (0.54, 0.075, 9.0), (0.90, 0.048, 5.0)] {
-                let bx = cx + ux * (start + span * t) + px * bend;
-                let by = cy + uy * (start + span * t) + py * bend;
-                let r = (rx.min(ry) * r_ratio).clamp(4.0, 11.5);
-                paint_sdf(
-                    img,
-                    (bx - r - border_px - 2.0) as i32,
-                    (by - r - border_px - 2.0) as i32,
-                    (bx + r + border_px + 2.0) as i32,
-                    (by + r + border_px + 2.0) as i32,
-                    border_px * 0.85,
-                    fill,
-                    border,
-                    true,
-                    |qx, qy| (qx - bx).hypot(qy - by) - r,
-                );
-            }
-        }
-    }
-}
-
-/// 5. 日漫柔雾羽化内心独白泡（无硬边，多层有机柔光白雾）
+/// 4. 日漫柔雾羽化内心独白/思考泡（无硬边，多层有机柔光白雾）
 fn render_soft_monologue(
     img: &mut RgbaImage,
     cx: f32,
@@ -914,7 +781,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn draw_all_six_manga_bubble_styles_cleanly() {
+    fn draw_all_five_manga_bubble_styles_cleanly() {
         let Ok(font) = super::super::typesetter::load_font(Path::new(".")) else {
             return;
         };
@@ -923,7 +790,6 @@ mod tests {
             (BubbleStyle::Speech, 0.25, 0.18, "别过来！"),
             (BubbleStyle::Shout, 0.72, 0.20, "给我站住！"),
             (BubbleStyle::Flash, 0.28, 0.50, "不可能！！"),
-            (BubbleStyle::Thought, 0.72, 0.52, "糟了……"),
             (BubbleStyle::Monologue, 0.28, 0.80, "那一刻空气凝固了。"),
             (BubbleStyle::Narration, 0.72, 0.82, "次日清晨。"),
         ] {
@@ -949,5 +815,57 @@ mod tests {
             assert!(info.font_size >= 12.0, "style {:?} font size too small", style);
         }
         assert_eq!(*img.get_pixel(2, 2), Rgba([110, 125, 145, 255]));
+
+        if let Ok(out_dir) = std::env::var("WB_EXPORT_BUBBLE_PREVIEW_DIR") {
+            let out_path = Path::new(&out_dir);
+            let _ = std::fs::create_dir_all(out_path);
+            let make_bg = |w: u32, h: u32| -> RgbaImage {
+                let mut bg = RgbaImage::new(w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        let fx = x as f32 / w as f32;
+                        let fy = y as f32 / h as f32;
+                        let wave = ((fx * 7.0 + fy * 4.0).sin() * 0.5 + 0.5) * 14.0
+                            + ((fx * 17.0 - fy * 13.0).cos() * 0.5 + 0.5) * 8.0;
+                        let r = (26.0 + fx * 14.0 + wave) as u8;
+                        let g = (34.0 + fy * 16.0 + wave) as u8;
+                        let b = (40.0 + (1.0 - fx) * 18.0 + wave) as u8;
+                        bg.put_pixel(x, y, Rgba([r, g, b, 255]));
+                    }
+                }
+                bg
+            };
+            let samples: &[(&str, BubbleStyle, &str, TextDirection, [u8; 3], [u8; 3], Option<[u8; 3]>, Option<(f32, f32)>)] = &[
+                ("speech", BubbleStyle::Speech, "哈啊…灵力\n提不起来了…", TextDirection::Vertical, [252, 253, 255], [70, 155, 225], Some([18, 18, 22]), Some((0.86, 0.78))),
+                ("speech_dark", BubbleStyle::Speech, "桀桀…好香的\n人类女人味…", TextDirection::Vertical, [30, 58, 22], [78, 142, 34], Some([248, 250, 245]), Some((0.88, 0.52))),
+                ("shout", BubbleStyle::Shout, "搜！她中了蚀\n灵散\n逃不远的！", TextDirection::Vertical, [42, 32, 26], [195, 110, 42], Some([248, 246, 242]), None),
+                ("flash", BubbleStyle::Flash, "不可能！！\n怎么会？！", TextDirection::Vertical, [255, 255, 255], [20, 20, 22], Some([18, 18, 20]), None),
+                ("monologue", BubbleStyle::Monologue, "先在这荒洞撑过\n今夜…绝不能\n落在他们手里…", TextDirection::Vertical, [255, 255, 255], [20, 20, 20], Some([18, 18, 20]), None),
+                ("narration", BubbleStyle::Narration, "洞外暴雨倾盆，\n杀机四伏。", TextDirection::Horizontal, [250, 248, 244], [24, 24, 26], Some([18, 18, 20]), None),
+            ];
+            for (name, style, text, direction, fill_color, border_color, text_color, tail) in samples {
+                let mut canvas = make_bg(420, 460);
+                draw_bubble_and_typeset(
+                    &mut canvas,
+                    &font,
+                    &DrawBubbleSpec {
+                        cx: 0.48,
+                        cy: 0.48,
+                        width: None,
+                        height: None,
+                        tail: *tail,
+                        style: *style,
+                        text: (*text).into(),
+                        direction: *direction,
+                        fill_color: *fill_color,
+                        border_color: *border_color,
+                        text_color: *text_color,
+                        font_size: None,
+                        stroke: false,
+                    },
+                );
+                let _ = canvas.save(out_path.join(format!("bubble_real_{name}.png")));
+            }
+        }
     }
 }

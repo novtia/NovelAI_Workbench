@@ -714,5 +714,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set((s) => ({
       phaseBySession: { ...s.phaseBySession, [sessionId]: label },
     }));
+    if (phase === "compacted") {
+      const st = get();
+      if (st.activeId === sessionId && !st.busyBySession[sessionId]) {
+        void agentApi
+          .loadSession(sessionId)
+          .then((data) => {
+            if (get().activeId === sessionId) {
+              set({ activeSession: data.session, messages: data.messages });
+            }
+          })
+          .catch(() => {});
+      }
+    }
   },
 }));

@@ -196,8 +196,8 @@ impl ComicTypesetTool {
                                     },
                                     "style": {
                                         "type": "string",
-                                        "enum": ["speech", "shout", "flash", "thought", "monologue", "narration"],
-                                        "description": "气泡样式：speech=手绘超椭圆对话气泡（默认），shout=日漫内凹弧线爆炸喊叫泡，flash=日漫海胆闪光集中线（高潮/震惊大喊），thought=非对称手绘蓬松云思考泡，monologue=日漫柔雾羽化内心独白（无硬边，推荐用于内心戏），narration=黑边旁白方框。"
+                                        "enum": ["speech", "shout", "flash", "monologue", "narration"],
+                                        "description": "气泡样式：speech=手绘超椭圆对话气泡（默认），shout=日漫内凹弧线爆炸喊叫泡，flash=日漫海胆闪光集中线（高潮/震惊大喊），monologue=日漫柔雾羽化内心独白/思考泡（无硬边，所有内心戏统一使用此样式），narration=黑边旁白方框。"
                                     },
                                     "text": {
                                         "type": "string",
@@ -253,6 +253,32 @@ impl ComicTypesetTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if raw_ref.eq_ignore_ascii_case("latest") || raw_ref.eq_ignore_ascii_case("last") {
+                if let Ok(conn) = self.kernel.store.connect() {
+                    if let Ok(items_raw) = conn.query_row(
+                        "SELECT items_json FROM projections_jobs
+                         WHERE status='done' AND items_json IS NOT NULL AND items_json != '[]'
+                         ORDER BY created_at DESC, id DESC LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    ) {
+                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&items_raw) {
+                            if let Some(hash) = arr
+                                .last()
+                                .and_then(|it| it.get("blobHash"))
+                                .and_then(Value::as_str)
+                            {
+                                if let Some(bytes) = self.kernel.blobs.get(hash) {
+                                    if !bytes.is_empty() {
+                                        return Ok((bytes, Some(hash.to_string())));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Err("找不到最近一张生图室成图，请提供具体的 blob_hash".into());
+            }
             if let Some(hash) = extract_sha256(raw_ref) {
                 if let Some(bytes) = self.kernel.blobs.get(&hash) {
                     if !bytes.is_empty() {
@@ -648,8 +674,7 @@ impl Tool for ComicTypesetTool {
                         };
 
                         let style = match item.get("style").and_then(Value::as_str) {
-                            Some("thought") => BubbleStyle::Thought,
-                            Some("monologue") => BubbleStyle::Monologue,
+                            Some("monologue") | Some("thought") => BubbleStyle::Monologue,
                             Some("shout") => BubbleStyle::Shout,
                             Some("flash") => BubbleStyle::Flash,
                             Some("narration") => BubbleStyle::Narration,
@@ -754,10 +779,6 @@ impl ComicTypesetTool {
             .as_str()
             .map(String::from)
             .unwrap_or_else(|| assets::blob_path(&digest));
-        let thumb_url = rec["thumbUrl"]
-            .as_str()
-            .map(String::from)
-            .unwrap_or_else(|| url.clone());
         let job_id = job["id"].as_str().unwrap_or("").to_string();
         let mut attachments = Vec::new();
         let (w, h) = match prepare_image_bytes(png) {
@@ -776,9 +797,6 @@ impl ComicTypesetTool {
             }
             obj.insert("blobHash".into(), json!(digest));
             obj.insert("url".into(), json!(url));
-            obj.insert("thumbUrl".into(), json!(thumb_url));
-            obj.insert("width".into(), json!(w));
-            obj.insert("height".into(), json!(h));
             obj.insert(
                 "images".into(),
                 json!([{ "url": url, "width": w, "height": h }]),

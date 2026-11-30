@@ -75,6 +75,11 @@ pub(crate) fn is_retryable_upstream_message(msg: &str) -> bool {
         || m.contains("too many requests")
         || m.contains("temporarily unavailable")
         || m.contains("overloaded")
+        || m.contains("malformed response")
+        || m.contains("malformed function call")
+        || m.contains("malformed_function_call")
+        || m.contains("please retry")
+        || m.contains("internal server error")
     {
         return true;
     }

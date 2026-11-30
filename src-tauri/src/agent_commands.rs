@@ -122,6 +122,19 @@ pub fn agent_list_sessions(s: S<'_>) -> R {
 }
 
 #[tauri::command(async)]
+pub fn agent_usage_stats(
+    s: S<'_>,
+    days: Option<i64>,
+    session_id: Option<String>,
+) -> R {
+    let stats = s
+        .agent
+        .get_usage_stats(days, session_id.as_deref())
+        .map_err(DomainError::from)?;
+    Ok(json!(stats))
+}
+
+#[tauri::command(async)]
 pub fn agent_create_session(
     s: S<'_>,
     title: Option<String>,

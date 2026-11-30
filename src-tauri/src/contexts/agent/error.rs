@@ -238,3 +238,34 @@ pub fn error_is_rate_limited(err: &AppError) -> bool {
     }
     msg_indicates_rate_limit(&err.to_string())
 }
+
+const TRANSIENT_UPSTREAM_MARKERS: &[&str] = &[
+    "malformed response",
+    "malformed function call",
+    "malformed_function_call",
+    "please retry",
+    "internal server error",
+    "bad gateway",
+    "gateway timeout",
+    "service unavailable",
+    "temporarily unavailable",
+    "overloaded",
+    "idle timeout",
+];
+
+pub fn msg_indicates_transient_upstream_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    TRANSIENT_UPSTREAM_MARKERS
+        .iter()
+        .any(|marker| m.contains(marker))
+}
+
+pub fn error_is_retryable_transient(err: &AppError) -> bool {
+    if !matches!(
+        err,
+        AppError::Upstream(_) | AppError::Http(_) | AppError::Other(_)
+    ) {
+        return false;
+    }
+    msg_indicates_transient_upstream_error(&err.to_string())
+}

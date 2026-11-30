@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
-import { Brain, ImagePlus, Send, Square } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { Brain, FileText, ImagePlus, Send, Square } from "lucide-react";
 import { clearStudioShotDrag, fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
 import { useAgentStore } from "@/state/agentStore";
 import { useUiStore } from "@/state/uiStore";
@@ -10,6 +10,32 @@ const AGENT_MODES = [
   { id: "chat", label: "对话" },
   { id: "Plan", label: "规划" },
 ];
+
+type DraftNsfwCmd =
+  | { kind: "none" }
+  | { kind: "enable" }
+  | { kind: "enable_with_content"; content: string }
+  | { kind: "disable" };
+
+function parseDraftNsfwCommand(raw: string): DraftNsfwCmd {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: "none" };
+  const lower = trimmed.toLowerCase();
+  if (lower === "/normal") return { kind: "disable" };
+  if (lower === "/nsfw") return { kind: "enable" };
+  if (lower.startsWith("/nsfw") && /\s/.test(trimmed.charAt(5))) {
+    const arg = trimmed.slice(5).trim();
+    const argLower = arg.toLowerCase();
+    if (!arg || argLower === "on" || arg === "开" || arg === "开启") {
+      return { kind: "enable" };
+    }
+    if (argLower === "off" || arg === "关" || arg === "关闭") {
+      return { kind: "disable" };
+    }
+    return { kind: "enable_with_content", content: arg };
+  }
+  return { kind: "none" };
+}
 
 export function AgentComposer() {
   const providers = useAgentStore((s) => s.providers);
@@ -198,6 +224,41 @@ export function AgentComposer() {
     if (files.length) textareaRef.current?.focus();
   };
 
+  const draftNsfwCmd = useMemo(() => parseDraftNsfwCommand(draftText), [draftText]);
+  const sessionNsfwOn = Boolean(activeSession?.llmParams?.nsfwInputMode);
+  const effectiveNsfwOn =
+    draftNsfwCmd.kind === "enable" ||
+    draftNsfwCmd.kind === "enable_with_content" ||
+    (sessionNsfwOn && draftNsfwCmd.kind !== "disable");
+  const isDraftEnablingNsfw =
+    !sessionNsfwOn &&
+    (draftNsfwCmd.kind === "enable" || draftNsfwCmd.kind === "enable_with_content");
+  const isDraftDisablingNsfw = draftNsfwCmd.kind === "disable";
+
+  const lockNsfwModeNow = () => {
+    if (!activeSession) return;
+    const nextText = draftNsfwCmd.kind === "enable_with_content" ? draftNsfwCmd.content : "";
+    setDraftText(nextText);
+    void updateModel({
+      llmParams: { ...(activeSession.llmParams || {}), nsfwInputMode: true },
+    });
+    textareaRef.current?.focus();
+  };
+
+  const exitNsfwMode = () => {
+    if (sessionNsfwOn && activeSession) {
+      void updateModel({
+        llmParams: { ...(activeSession.llmParams || {}), nsfwInputMode: false },
+      });
+    }
+    if (draftNsfwCmd.kind === "enable_with_content") {
+      setDraftText(draftNsfwCmd.content);
+    } else if (draftNsfwCmd.kind === "enable") {
+      setDraftText("");
+    }
+    textareaRef.current?.focus();
+  };
+
   return (
     <div
       className={`ag-composer${dragOver ? " drag-over" : ""}`}
@@ -236,7 +297,47 @@ export function AgentComposer() {
         </div>
       ) : null}
 
-      <div className="ag-input-box">
+      <div className={`ag-input-box${effectiveNsfwOn ? " is-nsfw" : ""}`}>
+        {effectiveNsfwOn ? (
+          <div className="ag-nsfw-banner" role="status" aria-live="polite">
+            <span className="ag-nsfw-dot" aria-hidden="true" />
+            <FileText className="ag-nsfw-ico" />
+            <span className="ag-nsfw-pill">/NSFW</span>
+            <span className="ag-nsfw-desc">
+              {isDraftEnablingNsfw
+                ? draftNsfwCmd.kind === "enable_with_content"
+                  ? "文件阅读模式已识别 · 发送即启用并通过 input.txt 读取"
+                  : "文件阅读模式已识别 · 发送后开启 input.txt 读取"
+                : "文件阅读模式已开启 · 输入将通过 input.txt 传给模型"}
+            </span>
+            <div className="ag-nsfw-ops">
+              {isDraftEnablingNsfw && activeSession ? (
+                <button
+                  type="button"
+                  className="ag-nsfw-act"
+                  title="立即开启会话 /NSFW 模式并去掉前缀"
+                  onClick={lockNsfwModeNow}
+                >
+                  锁定
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="ag-nsfw-act"
+                title={sessionNsfwOn ? "退出 /NSFW 文件阅读模式" : "取消 /NSFW 前缀"}
+                onClick={exitNsfwMode}
+              >
+                {sessionNsfwOn ? "退出" : "取消"}
+              </button>
+            </div>
+          </div>
+        ) : isDraftDisablingNsfw ? (
+          <div className="ag-nsfw-banner is-exit" role="status" aria-live="polite">
+            <span className="ag-nsfw-pill">/normal</span>
+            <span className="ag-nsfw-desc">发送后将退出 /NSFW 模式，恢复普通直接对话</span>
+          </div>
+        ) : null}
+
         <textarea
           ref={textareaRef}
           rows={1}
@@ -244,7 +345,9 @@ export function AgentComposer() {
           placeholder={
             activeId && busy
               ? "智能体正在执行中…"
-              : "输入创作想法、改词指令或拖入参考图… (Enter 发送，Shift+Enter 换行)"
+              : effectiveNsfwOn
+                ? "当前为 /NSFW 文件阅读模式，输入将通过 input.txt 传给模型… (Enter 发送)"
+                : "输入创作想法、改词指令或拖入参考图… (Enter 发送，Shift+Enter 换行)"
           }
           value={draftText}
           onChange={(e) => setDraftText(e.target.value)}
@@ -292,23 +395,16 @@ export function AgentComposer() {
             ))}
           </select>
 
-          {activeSession?.llmParams?.nsfwInputMode ? (
+          {effectiveNsfwOn ? (
             <button
               type="button"
-              className="mini"
-              style={{
-                borderColor: "var(--zhu)",
-                color: "var(--zhu)",
-                fontFamily: "var(--mono)",
-                fontSize: 10.5,
-                padding: "2px 6px",
-              }}
-              title="已开启 /NSFW 文件阅读模式（点击退出）"
-              onClick={() =>
-                void updateModel({
-                  llmParams: { ...(activeSession.llmParams || {}), nsfwInputMode: false },
-                })
+              className="mini ag-nsfw-chip"
+              title={
+                sessionNsfwOn
+                  ? "已开启 /NSFW 文件阅读模式（点击退出）"
+                  : "已识别 /NSFW 指令（点击取消）"
               }
+              onClick={exitNsfwMode}
             >
               /NSFW ×
             </button>

@@ -921,6 +921,86 @@ impl GenerationService {
         }
     }
 
+    /// 按 job_id、图片 blobHash（或前 6+ 位前缀）或 `"latest"` 查找可复用的生图参数载荷。
+    pub fn resolve_reusable_payload(&self, ref_key: &str) -> Res<Option<(String, Value)>> {
+        let key = ref_key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.k.store.connect()?;
+
+        let mut candidates: Vec<String> = Vec::new();
+        if key.eq_ignore_ascii_case("latest") || key.eq_ignore_ascii_case("last") {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM projections_jobs
+                 WHERE source = 'studio'
+                 ORDER BY created_at DESC, id DESC LIMIT 12",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                if let Ok(id) = r {
+                    candidates.push(id);
+                }
+            }
+        } else {
+            // 1) 精确匹配 job_id
+            if let Ok(id) = conn.query_row(
+                "SELECT id FROM projections_jobs WHERE id = ?1",
+                [key],
+                |r| r.get::<_, String>(0),
+            ) {
+                candidates.push(id);
+            }
+            // 2) 按 job_id 前缀或 items_json 中的 blobHash（支持 /blobs/<hash> 或前缀）匹配
+            if candidates.is_empty() {
+                let needle = key
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(key)
+                    .trim();
+                let id_prefix = format!("{needle}%");
+                let blob_like = format!("%{needle}%");
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM projections_jobs
+                     WHERE id LIKE ?1 OR items_json LIKE ?2
+                     ORDER BY created_at DESC, id DESC LIMIT 8",
+                )?;
+                let rows = stmt.query_map([id_prefix, blob_like], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(id) = r {
+                        candidates.push(id);
+                    }
+                }
+            }
+        }
+
+        for id in candidates {
+            let job = match self.k.load::<GenerationJob>(&id) {
+                Ok(j) if j.version() > 0 => j,
+                _ => continue,
+            };
+            let payload_prompt = job
+                .payload
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !payload_prompt.is_empty() {
+                return Ok(Some((id, Value::Object(job.payload))));
+            }
+            let meta_prompt = job
+                .meta
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !meta_prompt.is_empty() {
+                return Ok(Some((id, Value::Object(job.meta))));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn cancel(&self, job_id: &str) -> Res<Value> {
         let cancel_len = {
             let mut guard = self.cancel.lock().unwrap_or_else(|e| e.into_inner());

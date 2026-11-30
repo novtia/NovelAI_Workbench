@@ -321,24 +321,48 @@ impl QueryEngine for ProviderQueryEngine {
                     match turn_result {
                         Ok(t) => break (t, tracker, llm_started_at, llm_timer),
                         Err(e) => {
-                            let streamed_any = tracker.as_ref().is_some_and(|t| {
-                                t.text_chars.load(Ordering::Relaxed) > 0
-                                    || t.thinking_chars.load(Ordering::Relaxed) > 0
-                            });
-                            if !streamed_any
-                                && retry_attempt < retry_limit
-                                && crate::contexts::agent::error::error_is_rate_limited(&e)
-                            {
+                            let streamed_text = tracker
+                                .as_ref()
+                                .is_some_and(|t| t.text_chars.load(Ordering::Relaxed) > 0);
+                            let streamed_any = streamed_text
+                                || tracker
+                                    .as_ref()
+                                    .is_some_and(|t| t.thinking_chars.load(Ordering::Relaxed) > 0);
+                            let is_rate_limit =
+                                crate::contexts::agent::error::error_is_rate_limited(&e);
+                            let is_transient = !is_rate_limit
+                                && crate::contexts::agent::error::error_is_retryable_transient(&e);
+                            let effective_limit = if is_transient {
+                                retry_limit.clamp(1, 3)
+                            } else {
+                                retry_limit
+                            };
+                            let can_retry = retry_attempt < effective_limit
+                                && ((is_rate_limit && !streamed_any)
+                                    || (is_transient && !streamed_text));
+                            if can_retry {
                                 retry_attempt += 1;
-                                let delay = rate_limit_retry_delay(retry_attempt);
+                                let delay = if is_transient {
+                                    let exp = retry_attempt.saturating_sub(1).min(3);
+                                    std::time::Duration::from_millis(
+                                        (1_500u64.saturating_mul(1u64 << exp)).min(10_000),
+                                    )
+                                } else {
+                                    rate_limit_retry_delay(retry_attempt)
+                                };
+                                let kind = if is_transient {
+                                    "transient upstream error"
+                                } else {
+                                    "429/rate-limit"
+                                };
                                 eprintln!(
-                                    "[agent-loop] turn {turn_count} hit 429/rate-limit, retrying {retry_attempt}/{retry_limit} in {}ms: {e}",
+                                    "[agent-loop] turn {turn_count} hit {kind}, retrying {retry_attempt}/{effective_limit} in {}ms: {e}",
                                     delay.as_millis()
                                 );
                                 let retry_event = MessageEvent::Retry {
                                     id: MessageId::new(),
                                     attempt: retry_attempt,
-                                    max_retries: retry_limit,
+                                    max_retries: effective_limit,
                                     delay_ms: delay.as_millis() as u64,
                                     reason: e.to_string(),
                                 };

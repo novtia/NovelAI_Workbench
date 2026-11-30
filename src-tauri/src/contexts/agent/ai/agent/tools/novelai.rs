@@ -65,13 +65,17 @@ impl NovelAITool {
         Self {
             spec: ToolSpec {
                 name: TOOL_NAME.into(),
-                description: "使用工作台现有的 NovelAI V5 多账号队列生成图片。任务会自动进入工作台后台队列与历史记录，并直接将生成结果图以多模态视觉附件形式返回给模型查看（无需再调用 ReadImage 重复读取刚生成的图）。支持主提示词、负面词、多角色卡（含坐标）、尺寸、步数、引导、采样器、种子，以及可选自动拼接当前「画师串篮子」。".into(),
+                description: "使用工作台现有的 NovelAI V5 多账号队列生成图片。任务会自动进入工作台后台队列与历史记录，并直接将生成结果图以多模态视觉附件形式返回给模型查看（无需再调用 ReadImage 重复读取刚生成的图）。支持主提示词、负面词、多角色卡（含坐标）、尺寸、步数、引导、采样器、种子，以及可选自动拼接当前「画师串篮子」。【重要】重复 roll 图 / 抽卡 / 仅微调局部参数时，请直接传 `reuse_job_id`（可填上次返回的 `jobId`、图片 `blobHash` 或 `\"latest\"`）复用整套参数，禁止重复输出相同的长 prompt/uc/characters；连抽多张（1-4 张）时优先单次调用并设置 `n_samples`。".into(),
                 schema: json!({
                     "type": "object",
                     "properties": {
+                        "reuse_job_id": {
+                            "type": "string",
+                            "description": "复用历史生图任务的完整参数（prompt、uc、characters、尺寸、步数、引导、采样器等）。可填上次 NovelAI 返回的 jobId、图片 blobHash（或前 6+ 位前缀）或 \"latest\"（复用最近一次生图）。传入后无需重复提供 prompt/uc/characters，本次显式传入的字段会覆盖原参数；默认自动使用新随机种子（seed=-1）以便 roll 新图。"
+                        },
                         "prompt": {
                             "type": "string",
-                            "description": "主体正向提示词（固定死 Tag + 单幅英文自然语言画面，或多格漫画仅写纯几何切格布局句；多格严禁在主体写逐格剧情行，且禁含单格差分动作 Tag、台词原文或 Text:）。"
+                            "description": "主体正向提示词（未传 reuse_job_id 时必填；固定死 Tag + 单幅英文自然语言画面，或多格漫画仅写纯几何切格布局句；多格严禁在主体写逐格剧情行，且禁含单格差分动作 Tag、台词原文或 Text:）。"
                         },
                         "uc": {
                             "type": "string",
@@ -140,7 +144,7 @@ impl NovelAITool {
                             }
                         }
                     },
-                    "required": ["prompt"]
+                    "required": []
                 }),
                 read_only: false,
                 concurrency_safe: true,
@@ -163,8 +167,15 @@ impl Tool for NovelAITool {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if prompt.is_empty() {
-            return Err(AppError::Invalid("NovelAI: `prompt` 不能为空".into()));
+        let reuse = input
+            .get("reuse_job_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if prompt.is_empty() && reuse.is_empty() {
+            return Err(AppError::Invalid(
+                "NovelAI: `prompt` 与 `reuse_job_id` 不能同时为空".into(),
+            ));
         }
         if let Some(n) = input.get("n_samples").and_then(Value::as_i64) {
             if !(1..=4).contains(&n) {
@@ -178,14 +189,53 @@ impl Tool for NovelAITool {
 
     fn execute<'a>(&'a self, invocation: ToolInvocation<'a>) -> ToolFuture<'a> {
         Box::pin(async move {
-            let mut prompt = strip_prompt_groups(
-                invocation
-                    .input
-                    .get("prompt")
+            let reuse_ref = invocation
+                .input
+                .get("reuse_job_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let (reused_from_job_id, base_payload): (Option<String>, Option<Value>) =
+                if let Some(ref_key) = reuse_ref {
+                    match self.generation.resolve_reusable_payload(ref_key) {
+                        Ok(Some((resolved_id, base))) => (Some(resolved_id), Some(base)),
+                        Ok(None) => {
+                            return Ok(ToolResult::error(format!(
+                                "未找到可复用的历史生图任务：{ref_key}"
+                            )));
+                        }
+                        Err(e) => {
+                            return Ok(ToolResult::error(format!(
+                                "读取历史生图参数失败：{e}"
+                            )));
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
+
+            let explicit_prompt = invocation
+                .input
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut prompt = if let Some(p) = explicit_prompt {
+                strip_prompt_groups(p)
+            } else {
+                base_payload
+                    .as_ref()
+                    .and_then(|b| b.get("prompt"))
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim(),
-            );
+                    .map(|s| strip_prompt_groups(s.trim()))
+                    .unwrap_or_default()
+            };
+
+            if prompt.trim().is_empty() {
+                return Ok(ToolResult::error("NovelAI: 复用或传入的 `prompt` 为空"));
+            }
 
             if invocation
                 .input
@@ -206,66 +256,99 @@ impl Tool for NovelAITool {
             }
 
             let cfg = &self.generation.settings;
-            let model = cfg
-                .value("generation", "model")
-                .as_str()
-                .unwrap_or("nai-diffusion-5-full")
-                .to_string();
-            let effort = cfg
-                .value("generation", "effort")
-                .as_str()
-                .unwrap_or("high")
-                .to_string();
-            let v5_mode = cfg
-                .value("generation", "v5Mode")
-                .as_str()
-                .unwrap_or("anime")
-                .to_string();
-            let quality = cfg
-                .value("generation", "quality")
-                .as_str()
-                .unwrap_or("gallery")
-                .to_string();
+            let base_str = |key: &str| -> Option<String> {
+                base_payload
+                    .as_ref()
+                    .and_then(|b| b.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let base_i64 = |key: &str| -> Option<i64> {
+                base_payload
+                    .as_ref()
+                    .and_then(|b| b.get(key))
+                    .and_then(Value::as_i64)
+            };
+            let base_f64 = |key: &str| -> Option<f64> {
+                base_payload
+                    .as_ref()
+                    .and_then(|b| b.get(key))
+                    .and_then(Value::as_f64)
+            };
+
+            let model = base_str("model").unwrap_or_else(|| {
+                cfg.value("generation", "model")
+                    .as_str()
+                    .unwrap_or("nai-diffusion-5-full")
+                    .to_string()
+            });
+            let effort = base_str("effort").unwrap_or_else(|| {
+                cfg.value("generation", "effort")
+                    .as_str()
+                    .unwrap_or("high")
+                    .to_string()
+            });
+            let v5_mode = base_str("v5Mode").unwrap_or_else(|| {
+                cfg.value("generation", "v5Mode")
+                    .as_str()
+                    .unwrap_or("anime")
+                    .to_string()
+            });
+            let quality = base_str("quality").unwrap_or_else(|| {
+                cfg.value("generation", "quality")
+                    .as_str()
+                    .unwrap_or("gallery")
+                    .to_string()
+            });
             let sampler = invocation
                 .input
                 .get("sampler")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
+                .or_else(|| base_str("sampler"))
                 .unwrap_or_else(|| {
                     cfg.value("generation", "sampler")
                         .as_str()
                         .unwrap_or("k_euler_ancestral")
                         .to_string()
                 });
-            let noise_schedule = cfg
-                .value("generation", "noiseSchedule")
-                .as_str()
-                .unwrap_or("karras")
-                .to_string();
+            let noise_schedule = base_str("noiseSchedule").unwrap_or_else(|| {
+                cfg.value("generation", "noiseSchedule")
+                    .as_str()
+                    .unwrap_or("karras")
+                    .to_string()
+            });
             let steps = invocation
                 .input
                 .get("steps")
                 .and_then(Value::as_i64)
+                .or_else(|| base_i64("steps"))
                 .unwrap_or_else(|| cfg.value_i64("generation", "steps", 28))
                 .clamp(1, 50);
             let scale = invocation
                 .input
                 .get("scale")
                 .and_then(Value::as_f64)
+                .or_else(|| base_f64("scale"))
                 .unwrap_or_else(|| cfg.value_f64("generation", "scale", 5.0))
                 .clamp(0.0, 30.0);
-            let cfg_rescale = cfg.value_f64("generation", "cfgRescale", 0.0);
+            let cfg_rescale = base_f64("cfgRescale")
+                .unwrap_or_else(|| cfg.value_f64("generation", "cfgRescale", 0.0));
             let width = invocation
                 .input
                 .get("width")
                 .and_then(Value::as_i64)
+                .or_else(|| base_i64("width"))
                 .unwrap_or(832)
                 .clamp(64, 2048);
             let height = invocation
                 .input
                 .get("height")
                 .and_then(Value::as_i64)
+                .or_else(|| base_i64("height"))
                 .unwrap_or(1216)
                 .clamp(64, 2048);
             let n_samples = invocation
@@ -274,27 +357,41 @@ impl Tool for NovelAITool {
                 .and_then(Value::as_i64)
                 .unwrap_or(1)
                 .clamp(1, 4);
+            // 复用时默认随机新种子 (-1)，除非本次显式传入 seed
             let seed = invocation
                 .input
                 .get("seed")
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let uc = strip_prompt_groups(
-                invocation
-                    .input
-                    .get("uc")
+            let uc = if let Some(u) = invocation.input.get("uc").and_then(Value::as_str) {
+                strip_prompt_groups(u)
+            } else {
+                base_payload
+                    .as_ref()
+                    .and_then(|b| b.get("uc"))
                     .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
+                    .map(strip_prompt_groups)
+                    .unwrap_or_default()
+            };
 
-            let characters: Vec<Value> = invocation
+            let raw_chars = invocation
                 .input
                 .get("characters")
                 .and_then(Value::as_array)
+                .or_else(|| {
+                    base_payload
+                        .as_ref()
+                        .and_then(|b| b.get("characters"))
+                        .and_then(Value::as_array)
+                });
+
+            let characters: Vec<Value> = raw_chars
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|c| {
-                            let p = strip_prompt_groups(c.get("prompt").and_then(Value::as_str)?.trim());
+                            let p = strip_prompt_groups(
+                                c.get("prompt").and_then(Value::as_str)?.trim(),
+                            );
                             if p.trim().is_empty() {
                                 return None;
                             }
@@ -377,7 +474,7 @@ impl Tool for NovelAITool {
                                 }
                             }
                         }
-                        let payload = json!({
+                        let mut payload = json!({
                             "jobId": job_id,
                             "status": "done",
                             "images": images,
@@ -385,11 +482,10 @@ impl Tool for NovelAITool {
                             "model": model,
                             "width": width,
                             "height": height,
-                            "steps": steps,
-                            "sampler": sampler,
-                            "scale": scale,
-                            "prompt": prompt,
                         });
+                        if let Some(src_id) = &reused_from_job_id {
+                            payload["reusedFromJobId"] = json!(src_id);
+                        }
                         let mut res = if atts.is_empty() {
                             ToolResult::ok(payload)
                         } else {

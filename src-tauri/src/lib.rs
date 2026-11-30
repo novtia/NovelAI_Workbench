@@ -214,6 +214,7 @@ pub fn run() {
             agent_commands::agent_save_custom_agent,
             agent_commands::agent_delete_custom_agent,
             agent_commands::agent_list_sessions,
+            agent_commands::agent_usage_stats,
             agent_commands::agent_create_session,
             agent_commands::agent_load_session,
             agent_commands::agent_rename_session,

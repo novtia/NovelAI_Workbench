@@ -84,8 +84,21 @@ function summarize(block: ToolBlock): string {
       if (Array.isArray(inp.characters)) parts.push(`${inp.characters.length} 角色卡`);
       return parts.length ? `更新 ${parts.join(" · ")}` : "更新生图参数";
     }
-    case "NovelAI":
-      return String(inp.prompt || "").slice(0, 48) || "生成图片";
+    case "NovelAI": {
+      const reuse = String(inp.reuse_job_id || "").trim();
+      const n = typeof inp.n_samples === "number" && inp.n_samples > 1 ? ` ×${inp.n_samples}` : "";
+      const promptPreview = String(inp.prompt || "").slice(0, 48);
+      if (reuse && !promptPreview) {
+        const tag = reuse.toLowerCase() === "latest" || reuse.toLowerCase() === "last"
+          ? "复用上次参数"
+          : `复用任务 ${reuse.slice(0, 8)}`;
+        return `${tag}${n}`;
+      }
+      if (reuse && promptPreview) {
+        return `复用微调${n} · ${promptPreview}`;
+      }
+      return promptPreview ? `${promptPreview}${n}` : `生成图片${n}`;
+    }
     case "ArtistBasket":
       return `${String(inp.action || "get")}`;
     case "GallerySearch":
