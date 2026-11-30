@@ -68,6 +68,83 @@ pub fn logs_clear(s: S<'_>) -> Value {
     json!({"ok": true})
 }
 
+fn sanitize_download_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        "download.png".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 原生写入系统「下载」目录（自动重名编号），避免 WebView2 连续 `<a download>` 触发浏览器多文件下载权限弹窗并被静默拦截。
+#[tauri::command(async)]
+pub fn save_download_file(app: tauri::AppHandle, filename: String, bytes: Vec<u8>) -> R {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().desktop_dir())
+        .or_else(|_| app.path().home_dir())
+        .map_err(|e| DomainError::internal(format!("无法定位系统下载目录：{e}")))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| DomainError::internal(format!("无法创建下载目录：{e}")))?;
+
+    let safe_name = sanitize_download_filename(&filename);
+    let mut dest = dir.join(&safe_name);
+    if dest.exists() {
+        let path_obj = std::path::Path::new(&safe_name);
+        let stem = path_obj
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download");
+        let ext = path_obj
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        for idx in 1..=9999u32 {
+            let candidate = if ext.is_empty() {
+                format!("{stem} ({idx})")
+            } else {
+                format!("{stem} ({idx}).{ext}")
+            };
+            let p = dir.join(&candidate);
+            if !p.exists() {
+                dest = p;
+                break;
+            }
+        }
+    }
+    std::fs::write(&dest, &bytes)
+        .map_err(|e| DomainError::internal(format!("写入下载文件失败：{e}")))?;
+    let final_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&safe_name)
+        .to_string();
+    Ok(json!({
+        "ok": true,
+        "path": dest.to_string_lossy(),
+        "filename": final_name,
+    }))
+}
+
 #[tauri::command]
 pub async fn integrity_verify(s: S<'_>) -> R {
     let svc = s.inner().clone();

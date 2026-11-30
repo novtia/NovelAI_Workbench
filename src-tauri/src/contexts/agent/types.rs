@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const DEFAULT_HISTORY_TURNS: i64 = 12;
@@ -194,6 +195,73 @@ pub struct PublicModelProvider {
     pub models: Vec<ModelServiceModel>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolReturnMode {
+    #[default]
+    Filter,
+    Whitelist,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCustomConfig {
+    /// 覆盖工具暴露给模型的总说明；留空则使用内置说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_override: Option<String>,
+    /// 关闭的顶层入参字段名：从发给模型的 Schema 中移除，并在执行前拦截剥离。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_params: Vec<String>,
+    /// 覆盖单个入参字段的说明文案（schema.properties[k].description）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_descriptions: BTreeMap<String, String>,
+    /// 入参默认值或锁定值（模型省略时自动注入；若同时在 locked_params 中则强制覆盖）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_defaults: BTreeMap<String, Value>,
+    /// 强制锁定的入参字段名（无论模型传入何值，均强制覆盖为 param_defaults[k]）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_params: Vec<String>,
+    /// 是否向大模型回传视觉图片附件（None/Some(true) 为回传，Some(false) 为仅前端展示不回传模型）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_images: Option<bool>,
+    /// 返回 JSON 字段过滤模式：filter=黑名单排除，whitelist=白名单仅保留。
+    #[serde(default)]
+    pub return_mode: ToolReturnMode,
+    /// filter 模式下要排除的返回字段路径（支持顶层键及 a.b / arr[].field 路径）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_return_fields: Vec<String>,
+    /// whitelist 模式下仅保留的返回字段路径。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_return_fields: Vec<String>,
+    /// 每次工具成功返回给模型时自动附加的自定义提示语。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_return_note: Option<String>,
+}
+
+impl ToolCustomConfig {
+    pub fn is_empty(&self) -> bool {
+        self.description_override
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && self.disabled_params.is_empty()
+            && self.param_descriptions.is_empty()
+            && self.param_defaults.is_empty()
+            && self.locked_params.is_empty()
+            && self.return_images.is_none()
+            && self.return_mode == ToolReturnMode::Filter
+            && self.disabled_return_fields.is_empty()
+            && self.allowed_return_fields.is_empty()
+            && self
+                .extra_return_note
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSettings {
@@ -206,6 +274,8 @@ pub struct AgentSettings {
     pub default_params: ModelParamSettings,
     pub disabled_tools: Vec<String>,
     pub tool_descriptions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tool_configs: BTreeMap<String, ToolCustomConfig>,
     pub max_retries: i64,
 }
 
@@ -221,6 +291,7 @@ impl Default for AgentSettings {
             default_params: ModelParamSettings::default(),
             disabled_tools: Vec::new(),
             tool_descriptions: BTreeMap::new(),
+            tool_configs: BTreeMap::new(),
             max_retries: DEFAULT_AGENT_LOOP_MAX_RETRIES,
         }
     }
@@ -312,11 +383,24 @@ pub struct CustomAgent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ToolOutputFieldDto {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentToolSpecDto {
     pub name: String,
     pub description: String,
+    pub builtin_description: String,
     pub read_only: bool,
     pub disabled: bool,
+    pub schema: Value,
+    pub supports_image_return: bool,
+    pub output_fields: Vec<ToolOutputFieldDto>,
+    pub config: ToolCustomConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -50,6 +50,27 @@ export type RemoteModelInfo = {
   output_modalities?: string[] | null;
 };
 
+export type ToolReturnMode = "filter" | "whitelist";
+
+export type ToolCustomConfig = {
+  descriptionOverride?: string | null;
+  disabledParams?: string[];
+  paramDescriptions?: Record<string, string>;
+  paramDefaults?: Record<string, unknown>;
+  lockedParams?: string[];
+  returnImages?: boolean | null;
+  returnMode?: ToolReturnMode;
+  disabledReturnFields?: string[];
+  allowedReturnFields?: string[];
+  extraReturnNote?: string | null;
+};
+
+export type ToolOutputFieldDto = {
+  key: string;
+  label: string;
+  description: string;
+};
+
 export type AgentSettings = {
   defaultProviderId: string;
   defaultModel: string;
@@ -60,6 +81,7 @@ export type AgentSettings = {
   defaultParams: ModelParamSettings;
   disabledTools: string[];
   toolDescriptions: Record<string, string>;
+  toolConfigs?: Record<string, ToolCustomConfig>;
   maxRetries: number;
 };
 
@@ -162,8 +184,13 @@ export type SessionWithMessages = {
 export type AgentToolSpecDto = {
   name: string;
   description: string;
+  builtinDescription: string;
   readOnly: boolean;
   disabled: boolean;
+  schema: Record<string, unknown>;
+  supportsImageReturn: boolean;
+  outputFields: ToolOutputFieldDto[];
+  config: ToolCustomConfig;
 };
 
 export type AgentSummaryDto = {

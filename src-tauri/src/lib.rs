@@ -124,6 +124,7 @@ pub fn run() {
             commands::open_devtools,
             commands::logs_snapshot,
             commands::logs_clear,
+            commands::save_download_file,
             commands::integrity_verify,
             commands::integrity_rebuild,
             commands::integrity_backup,

@@ -167,11 +167,26 @@ const BRIDGE_INIT_SCRIPT: &str = r##"
 })();
 "##;
 
+/// 检查指定站点的 WebView2 桥接窗口是否已在内存中存活。
+pub fn has_cf_window(app: &AppHandle, site_id: &str) -> bool {
+    let label = cf_window_label(site_id);
+    app.get_webview_window(&label).is_some()
+}
+
 /// 打开或重新聚焦内置站点的 Cloudflare 验证窗口。
 pub fn open_cf_verify_window(
     app: &AppHandle,
     site: &MediaSite,
     net: &NetConfig,
+) -> Res<WebviewWindow> {
+    build_cf_verify_window(app, site, net, true)
+}
+
+fn build_cf_verify_window(
+    app: &AppHandle,
+    site: &MediaSite,
+    net: &NetConfig,
+    visible: bool,
 ) -> Res<WebviewWindow> {
     let label = cf_window_label(&site.id);
     let target_url: tauri::Url = site
@@ -180,19 +195,21 @@ pub fn open_cf_verify_window(
         .map_err(|e| DomainError::bad(format!("站点地址无效 {}：{e}", site.base_url)))?;
 
     if let Some(win) = app.get_webview_window(&label) {
-        let was_visible = win.is_visible().unwrap_or(false);
-        if !was_visible {
-            // 切换 VPN 节点或会话失效后重新打开隐藏窗口时，强制重新导航以在新网络出口下触发真实检测/刷新会话
-            DOC_TITLES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&label);
-            let _ = win.eval("window.__WB_RELOADING__ = true;");
-            let _ = win.navigate(target_url);
+        if visible {
+            let was_visible = win.is_visible().unwrap_or(false);
+            if !was_visible {
+                // 切换 VPN 节点或会话失效后重新打开隐藏窗口时，强制重新导航以在新网络出口下触发真实检测/刷新会话
+                DOC_TITLES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&label);
+                let _ = win.eval("window.__WB_RELOADING__ = true;");
+                let _ = win.navigate(target_url);
+            }
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
         }
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
         return Ok(win);
     }
 
@@ -203,8 +220,8 @@ pub fn open_cf_verify_window(
         .inner_size(920.0, 680.0)
         .min_inner_size(640.0, 480.0)
         .center()
-        .visible(true)
-        .focused(true)
+        .visible(visible)
+        .focused(visible)
         .user_agent(DEFAULT_BROWSER_UA)
         .initialization_script(BRIDGE_INIT_SCRIPT);
 
@@ -526,33 +543,55 @@ pub async fn webview_fetch_json(
     log: Option<&ScopedLogger>,
 ) -> Option<Res<Value>> {
     let label = cf_window_label(&site.id);
-    // 仅当验证窗口已存在（或已通过过验证）时尝试通过 WebView2 发起同源 fetch
-    let Some(win) = app.get_webview_window(&label) else {
+    let _guard = BRIDGE_FETCH_LOCK.lock().await;
+
+    let is_win_ready = |w: &WebviewWindow| -> bool {
+        let current_url = w.url().map(|u| u.to_string()).unwrap_or_default();
+        let doc_title = DOC_TITLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&label)
+            .cloned()
+            .unwrap_or_default();
+        let has_clearance = harvest_cf_cookies(app, site)
+            .map(|c| c.contains("cf_clearance="))
+            .unwrap_or(false);
+        is_same_site_origin(&current_url, &site.base_url)
+            && !is_cf_challenge_url(&current_url)
+            && (has_clearance || !is_challenge_or_error_title(&doc_title, &site.base_url))
+    };
+
+    // 应用重启后若桥接窗口尚未创建，先静默创建隐藏窗口以复用磁盘上持久化的有效浏览器会话；
+    // 若会话确实已过期落入 CF 质询页，则返回 None 交由前端弹出可见窗口让用户手动完成验证。
+    let win = if let Some(existing) = app.get_webview_window(&label) {
+        existing
+    } else {
         if let Some(l) = log {
-            l.debug(
-                "bridge.no_window",
+            l.info(
+                "bridge.lazy_warmup",
                 json!({ "siteId": site.id, "label": label }),
             );
         }
-        return None;
+        let Ok(created) = build_cf_verify_window(app, site, net, false) else {
+            return None;
+        };
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if is_win_ready(&created) {
+                break;
+            }
+        }
+        created
     };
 
-    // 检查窗口当前是否处于真实站点同源下且非 CF 质询页（不再强制要求 cf_clearance，
-    // 因为 WebView2 在部分 VPN 节点上会直接放行而不下发 cf_clearance Cookie）
-    let current_url = win.url().map(|u| u.to_string()).unwrap_or_default();
-    let doc_title = DOC_TITLES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&label)
-        .cloned()
-        .unwrap_or_default();
-    let has_clearance = harvest_cf_cookies(app, site)
-        .map(|c| c.contains("cf_clearance="))
-        .unwrap_or(false);
-    if !is_same_site_origin(&current_url, &site.base_url)
-        || is_cf_challenge_url(&current_url)
-        || (!has_clearance && is_challenge_or_error_title(&doc_title, &site.base_url))
-    {
+    if !is_win_ready(&win) {
+        let current_url = win.url().map(|u| u.to_string()).unwrap_or_default();
+        let doc_title = DOC_TITLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&label)
+            .cloned()
+            .unwrap_or_default();
         if let Some(l) = log {
             l.debug(
                 "bridge.not_ready",
@@ -560,7 +599,6 @@ pub async fn webview_fetch_json(
                     "siteId": site.id,
                     "currentUrl": current_url,
                     "docTitle": doc_title,
-                    "hasClearance": has_clearance,
                 }),
             );
         }
@@ -570,8 +608,6 @@ pub async fn webview_fetch_json(
     let req_id = next_bridge_req_id();
     let req_id_json = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
     let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
-
-    let _guard = BRIDGE_FETCH_LOCK.lock().await;
 
     let (tx, rx) = oneshot::channel::<Value>();
     PENDING_BRIDGE

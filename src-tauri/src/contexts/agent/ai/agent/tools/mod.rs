@@ -21,6 +21,7 @@ pub mod agent_tool;
 pub mod ask_user;
 pub mod basket;
 pub mod comic_typeset;
+pub mod custom_config;
 pub mod fix_tool_call;
 pub mod gallery;
 pub mod image_overlay;
@@ -126,8 +127,19 @@ pub fn set_tool_description_overrides(map: BTreeMap<String, String>) {
     }
 }
 
+pub use custom_config::{
+    apply_tool_input_config, apply_tool_output_config, get_tool_custom_config,
+    resolved_tool_schema, set_tool_custom_configs, tool_output_catalog,
+};
+
 /// Description sent to the model: user override when non-empty, else builtin.
 pub fn resolved_tool_description(name: &str, builtin: &str) -> String {
+    if let Some(ov) = custom_config::get_tool_custom_config(name)
+        .and_then(|c| c.description_override)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return ov;
+    }
     tool_description_overrides()
         .lock()
         .ok()

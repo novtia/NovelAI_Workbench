@@ -695,7 +695,8 @@ export function useStudioActions() {
     const seed = typeof seedRaw === "number" ? seedRaw : Number(seedRaw);
     const filename = studioDownloadName(current?.name, current?.id || current?.blobHash, kind, Number.isFinite(seed) ? seed : null);
     try {
-      await downloadImageFile(src, filename, kind);
+      const saved = await downloadImageFile(src, filename, kind);
+      if (saved?.path) pushToast(`已保存到下载目录：${saved.filename}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "下载失败", "warn");
     }

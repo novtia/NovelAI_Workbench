@@ -770,7 +770,16 @@ export async function reencodePngNai(blob: Blob) {
   return new Blob([bytes], { type: "image/png" });
 }
 
-export function triggerBlobDownload(blob: Blob, filename: string) {
+export async function triggerBlobDownload(blob: Blob, filename: string): Promise<{ path?: string; filename: string }> {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    const res = await invoke<{ path?: string; filename?: string }>("save_download_file", {
+      filename,
+      bytes: Array.from(buf),
+    });
+    return { path: res?.path, filename: res?.filename || filename };
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -779,6 +788,7 @@ export function triggerBlobDownload(blob: Blob, filename: string) {
   a.click();
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return { filename };
 }
 
 /** 下载原图（带工作台分组数据）、NAI 官方格式图（剥离分组标记），或去掉隐写和元数据的纯净 PNG。 */
@@ -790,5 +800,5 @@ export async function downloadImageFile(src: string, filename: string, mode: "or
   const resolved = typeof mode === "boolean" ? (mode ? "clean" : "original") : mode;
   const out =
     resolved === "clean" ? await reencodePngClean(raw) : resolved === "nai" ? await reencodePngNai(raw) : raw;
-  triggerBlobDownload(out, filename);
+  return await triggerBlobDownload(out, filename);
 }

@@ -36,10 +36,12 @@ import {
   type ModelServiceModel,
   type PublicModelProvider,
   type RemoteModelInfo,
+  type ToolCustomConfig,
 } from "@/api/agent";
 import { useAgentSharedStore } from "@/state/agentStore";
 import { confirmDialog } from "@/state/confirm";
 import { pushToast } from "@/state/toast";
+import { AgentToolDetailView, isToolCustomized, summarizeToolCustomization } from "./AgentToolDetailView";
 import { Card, Switch } from "./controls";
 import { RemoteModelsModal } from "./RemoteModelsModal";
 import {
@@ -89,7 +91,7 @@ function formatCtxWindow(n?: number | null): string {
 type ToolMeta = {
   title: string;
   summary: string;
-  category: "工作台" | "生图" | "交互" | "核心";
+  category: "工作台" | "生图" | "漫画" | "交互" | "核心";
   icon: LucideIcon;
 };
 
@@ -148,6 +150,18 @@ const TOOL_META: Record<string, ToolMeta> = {
     category: "工作台",
     icon: ImageIcon,
   },
+  ComicTypeset: {
+    title: "漫画气泡嵌字",
+    summary: "本地检测漫画气泡、一键洗白乱码、矢量绘制气泡并自适应中文嵌字。",
+    category: "漫画",
+    icon: MessageSquareText,
+  },
+  ImageOverlay: {
+    title: "图像遮盖合成",
+    summary: "按归一化坐标将高清单图精准遮盖合成到底图或漫画分镜格上。",
+    category: "漫画",
+    icon: Layers,
+  },
   ReadUserInput: {
     title: "读取长文本附件",
     summary: "读取用户粘贴的超长文本或本地输入附件内容。",
@@ -192,6 +206,7 @@ export function AgentSettingsPanel() {
   const [settings, setSettings] = useState<AgentSettings | null>(null);
   const [savedSettings, setSavedSettings] = useState<AgentSettings | null>(null);
   const [tools, setTools] = useState<AgentToolSpecDto[]>([]);
+  const [selectedToolName, setSelectedToolName] = useState<string | null>(null);
   const [customAgents, setCustomAgents] = useState<CustomAgent[]>([]);
 
   const [name, setName] = useState("");
@@ -581,6 +596,17 @@ export function AgentSettingsPanel() {
   const enableAllTools = () => {
     if (!settings || settings.disabledTools.length === 0) return;
     void saveSettingsPatch({ disabledTools: [] });
+  };
+
+  const saveToolConfig = async (toolName: string, nextConfig: ToolCustomConfig) => {
+    if (!settings) return;
+    const nextMap: Record<string, ToolCustomConfig> = { ...(settings.toolConfigs || {}) };
+    if (isToolCustomized(nextConfig)) {
+      nextMap[toolName] = nextConfig;
+    } else {
+      delete nextMap[toolName];
+    }
+    await saveSettingsPatch({ toolConfigs: nextMap });
   };
 
   const createCustomAgent = async () => {
@@ -1436,57 +1462,100 @@ export function AgentSettingsPanel() {
         </div>
       ) : null}
 
-      {/* Tab 3: 精选工具池 */}
+      {/* Tab 3: 精选工具池 & 工具详细配置页 */}
       {tab === "tools" ? (
         <div className="ag-tab-scroll">
-          <Card
-          title={`工具池开关（已启用 ${stats.enabledTools} / ${stats.totalTools}）`}
-          right={
-            <button
-              type="button"
-              className="mini"
-              disabled={!settings || settings.disabledTools.length === 0}
-              onClick={enableAllTools}
-            >
-              全部启用
-            </button>
-          }
-        >
-          <div className="ag-tool-grid">
-            {tools.map((tool) => {
-              const meta = TOOL_META[tool.name];
-              const Icon = meta?.icon ?? Wrench;
-              const title = meta?.title ?? tool.name;
-              const summary = meta?.summary ?? cleanFallbackDescription(tool.description);
-              const category = meta?.category ?? "扩展";
-              const isOn = !tool.disabled;
+          {(() => {
+            const activeTool = selectedToolName
+              ? tools.find((t) => t.name === selectedToolName) ?? null
+              : null;
+            if (activeTool) {
+              const meta = TOOL_META[activeTool.name];
               return (
-                <div key={tool.name} className={`ag-tool-card${isOn ? " on" : " off"}`}>
-                  <div className="ag-tool-icon" aria-hidden="true">
-                    <Icon />
-                  </div>
-                  <div className="ag-tool-main">
-                    <div className="ag-tool-title-row">
-                      <strong>{title}</strong>
-                      <code className="ag-tool-id">{tool.name}</code>
-                      <span className="ag-tool-cat">{category}</span>
-                    </div>
-                    <p className="ag-tool-desc" title={tool.description}>
-                      {summary}
-                    </p>
-                  </div>
-                  <div className="ag-tool-ctl">
-                    <Switch
-                      checked={isOn}
-                      onChange={() => toggleTool(tool.name, tool.disabled)}
-                      label={`切换工具 ${title}`}
-                    />
-                  </div>
-                </div>
+                <AgentToolDetailView
+                  key={activeTool.name}
+                  tool={activeTool}
+                  title={meta?.title ?? activeTool.name}
+                  category={meta?.category ?? "扩展"}
+                  Icon={meta?.icon ?? Wrench}
+                  onBack={() => setSelectedToolName(null)}
+                  onToggleEnabled={() => toggleTool(activeTool.name, activeTool.disabled)}
+                  onSaveConfig={saveToolConfig}
+                />
               );
-            })}
-          </div>
-        </Card>
+            }
+            return (
+              <Card
+                title={`工具池与独立定制（已启用 ${stats.enabledTools} / ${stats.totalTools}）`}
+                right={
+                  <button
+                    type="button"
+                    className="mini"
+                    disabled={!settings || settings.disabledTools.length === 0}
+                    onClick={enableAllTools}
+                  >
+                    全部启用
+                  </button>
+                }
+              >
+                <div className="ag-tool-grid">
+                  {tools.map((tool) => {
+                    const meta = TOOL_META[tool.name];
+                    const Icon = meta?.icon ?? Wrench;
+                    const title = meta?.title ?? tool.name;
+                    const summary = meta?.summary ?? cleanFallbackDescription(tool.description);
+                    const category = meta?.category ?? "扩展";
+                    const isOn = !tool.disabled;
+                    const customSummary = summarizeToolCustomization(tool.config);
+                    return (
+                      <div
+                        key={tool.name}
+                        className={`ag-tool-card ag-tool-card-clickable${isOn ? " on" : " off"}`}
+                        onClick={() => setSelectedToolName(tool.name)}
+                      >
+                        <div className="ag-tool-icon" aria-hidden="true">
+                          <Icon />
+                        </div>
+                        <div className="ag-tool-main">
+                          <div className="ag-tool-title-row">
+                            <strong>{title}</strong>
+                            <code className="ag-tool-id">{tool.name}</code>
+                            <span className="ag-tool-cat">{category}</span>
+                            {customSummary ? (
+                              <span className="ag-tool-custom-pill" title={customSummary}>
+                                已定制 · {customSummary}
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="ag-tool-desc" title={tool.description}>
+                            {summary}
+                          </p>
+                        </div>
+                        <div
+                          className="ag-tool-ctl"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            className="mini ag-tool-detail-btn"
+                            title={`自定义 ${title} 的入参与返回设置`}
+                            onClick={() => setSelectedToolName(tool.name)}
+                          >
+                            详情
+                          </button>
+                          <Switch
+                            checked={isOn}
+                            onChange={() => toggleTool(tool.name, tool.disabled)}
+                            label={`切换工具 ${title}`}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </Card>
+            );
+          })()}
         </div>
       ) : null}
 

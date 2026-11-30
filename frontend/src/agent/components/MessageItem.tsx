@@ -43,7 +43,15 @@ const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { text: stri
 });
 
 function CompactionCard({ msg }: { msg: AgentMessage }) {
+  const editMessage = useAgentStore((s) => s.editMessage);
+  const activeId = useAgentStore((s) => s.activeId);
+  const busy = useAgentSharedStore((s) => (activeId ? Boolean(s.busyBySession[activeId]) : false));
+
   const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+
   const rawTokens = typeof msg.params?.triggerTokens === "number" ? msg.params.triggerTokens : 0;
   const tokens = rawTokens >= 1000 ? `${Math.round(rawTokens / 1000)}K` : rawTokens > 0 ? `${rawTokens}` : "";
   const count = typeof msg.params?.compactedMessages === "number" ? msg.params.compactedMessages : 0;
@@ -53,6 +61,30 @@ function CompactionCard({ msg }: { msg: AgentMessage }) {
   if (tokens) metaParts.push(`${tokens} tok`);
   metaParts.push(model);
 
+  const startEdit = () => {
+    setDraft(msg.text || "");
+    setEditing(true);
+    setOpen(true);
+  };
+
+  const commitEdit = async () => {
+    const next = draft.trim();
+    if (!next || saving) return;
+    setSaving(true);
+    try {
+      await editMessage(msg.id, next, false);
+      setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const copySummary = () => {
+    const t = msg.text || "";
+    if (!t) return;
+    void navigator.clipboard.writeText(t).then(() => pushToast("已复制交接摘要"));
+  };
+
   return (
     <div className="ag-compact-wrap" role="separator" aria-label="上下文已压缩换窗分隔线">
       <div className="ag-compact-divider">
@@ -61,7 +93,10 @@ function CompactionCard({ msg }: { msg: AgentMessage }) {
           type="button"
           className={`ag-compact-pill${open ? " open" : ""}`}
           title="点击展开或收起上下文交接摘要"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => {
+            if (open && editing) setEditing(false);
+            setOpen((v) => !v);
+          }}
         >
           <Scissors />
           <span className="ag-compact-title">上下文已压缩 · 新窗口起点</span>
@@ -70,10 +105,78 @@ function CompactionCard({ msg }: { msg: AgentMessage }) {
         </button>
         <span className="ag-compact-line" aria-hidden="true" />
       </div>
-      {open && msg.text ? (
+      {open ? (
         <div className="ag-compact">
+          <div className="ag-compact-bar">
+            <span className="ag-compact-bar-label">
+              {editing ? "编辑交接摘要（保存后将作为新窗口上下文生效）" : "交接摘要"}
+            </span>
+            {!editing ? (
+              <div className="ag-compact-bar-ops">
+                <button
+                  type="button"
+                  className="mini"
+                  title="复制摘要内容"
+                  onClick={copySummary}
+                >
+                  <Copy style={{ width: 11, height: 11, verticalAlign: "-1px", marginRight: 3 }} />
+                  复制
+                </button>
+                <button
+                  type="button"
+                  className="mini"
+                  title="编辑交接摘要"
+                  disabled={busy}
+                  onClick={startEdit}
+                >
+                  <Pencil style={{ width: 11, height: 11, verticalAlign: "-1px", marginRight: 3 }} />
+                  编辑
+                </button>
+              </div>
+            ) : null}
+          </div>
           <div className="ag-compact-body">
-            <ChatMarkdown text={msg.text} />
+            {editing ? (
+              <div className="ag-compact-edit">
+                <textarea
+                  className="ag-compact-editor"
+                  rows={12}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void commitEdit();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setEditing(false);
+                    }
+                  }}
+                  autoFocus
+                />
+                <div className="ag-compact-edit-ops">
+                  <span className="ag-compact-edit-hint">Ctrl+Enter 保存 · Esc 取消</span>
+                  <button
+                    type="button"
+                    className="mini"
+                    disabled={saving}
+                    onClick={() => setEditing(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary mini"
+                    disabled={saving || !draft.trim()}
+                    onClick={() => void commitEdit()}
+                  >
+                    {saving ? "保存中…" : "保存摘要"}
+                  </button>
+                </div>
+              </div>
+            ) : msg.text ? (
+              <ChatMarkdown text={msg.text} />
+            ) : null}
           </div>
         </div>
       ) : null}

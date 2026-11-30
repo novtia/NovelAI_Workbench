@@ -292,7 +292,9 @@ pub fn normalize_comic_text(raw: &str) -> String {
         .replace("<br>", "\n")
         .replace("<BR/>", "\n")
         .replace("<BR />", "\n")
-        .replace("<BR>", "\n");
+        .replace("<BR>", "\n")
+        .replace("……", "...")
+        .replace('…', "...");
 
     // 兼容模型把换行打成 `/n` 或 `/N`（避免误伤英文路径/单词，仅当后面不是 ASCII 字母时替换）
     let chars: Vec<char> = s.chars().collect();
@@ -350,7 +352,84 @@ fn map_vertical_char(font: &FontArc, ch: char) -> char {
 }
 
 fn is_cjk_corner_punct(ch: char) -> bool {
-    matches!(ch, '，' | '。' | '、' | ',' | '.')
+    matches!(ch, '，' | '。' | '、' | ',')
+}
+
+/// 竖排专用：将连续英文点（`...` / `..`）折叠为单个竖排三连点占位符 `⋮`，
+/// 避免三个点占满 3 个字高或被跨列拆散；6 个点（`......`）折叠为两个连续 `⋮⋮`。
+fn collapse_vertical_ellipsis(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '.' {
+            let start = i;
+            while i < chars.len() && chars[i] == '.' {
+                i += 1;
+            }
+            let count = i - start;
+            if count == 1 {
+                out.push('.');
+            } else {
+                let groups = (count + 2) / 3;
+                for _ in 0..groups {
+                    out.push('⋮');
+                }
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 在竖排列中轴线 `(cx, gy)` 上矢量绘制标准日漫三连圆点（抗锯齿 + 可选反色描边）。
+fn draw_vertical_ellipsis(
+    img: &mut RgbaImage,
+    cx: f32,
+    gy: f32,
+    font_size: f32,
+    color: [u8; 3],
+    stroke: Option<[u8; 3]>,
+) {
+    let r = (font_size * 0.085).clamp(1.6, 5.5);
+    let spacing = font_size * 0.28;
+    let offsets = [-spacing, 0.0f32, spacing];
+    let stroke_extra = (font_size * 0.065).clamp(1.2, 2.8);
+
+    let draw_disc = |canvas: &mut RgbaImage, dx: f32, dy: f32, radius: f32, rgb: [u8; 3]| {
+        let w = canvas.width() as i32;
+        let h = canvas.height() as i32;
+        let min_x = (dx - radius - 1.0).floor() as i32;
+        let max_x = (dx + radius + 1.0).ceil() as i32;
+        let min_y = (dy - radius - 1.0).floor() as i32;
+        let max_y = (dy + radius + 1.0).ceil() as i32;
+        for py in min_y.max(0)..=max_y.min(h - 1) {
+            for px in min_x.max(0)..=max_x.min(w - 1) {
+                let dist = ((px as f32 + 0.5) - dx).hypot((py as f32 + 0.5) - dy);
+                let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if cov <= 0.001 {
+                    continue;
+                }
+                let p = canvas.get_pixel_mut(px as u32, py as u32);
+                let inv = 1.0 - cov;
+                p.0[0] = (rgb[0] as f32 * cov + p.0[0] as f32 * inv).round() as u8;
+                p.0[1] = (rgb[1] as f32 * cov + p.0[1] as f32 * inv).round() as u8;
+                p.0[2] = (rgb[2] as f32 * cov + p.0[2] as f32 * inv).round() as u8;
+                p.0[3] = 255;
+            }
+        }
+    };
+
+    if let Some(sc) = stroke {
+        for off in offsets {
+            draw_disc(img, cx, gy + off, r + stroke_extra, sc);
+        }
+    }
+    for off in offsets {
+        draw_disc(img, cx, gy + off, r, color);
+    }
 }
 
 fn layout_vertical_columns(text: &str, max_chars_per_col: usize) -> Vec<Vec<char>> {
@@ -363,11 +442,11 @@ fn layout_vertical_columns(text: &str, max_chars_per_col: usize) -> Vec<Vec<char
         }
         let mut cur: Vec<char> = Vec::new();
         for ch in chars {
-            // 避免标点孤零零落在下一列开头
+            // 避免标点或省略号孤零零落在下一列开头
             if cur.len() >= cap
                 && !matches!(
                     ch,
-                    '，' | '。' | '！' | '？' | '、' | '」' | '』' | '）' | '!' | '?'
+                    '，' | '。' | '！' | '？' | '、' | '」' | '』' | '）' | '!' | '?' | '.' | '⋮'
                 )
             {
                 cols.push(std::mem::take(&mut cur));
@@ -404,7 +483,7 @@ fn render_vertical(
     color: [u8; 3],
     stroke: Option<[u8; 3]>,
 ) -> f32 {
-    let clean_text = sanitize_text_for_font(font, raw_text);
+    let clean_text = collapse_vertical_ellipsis(&sanitize_text_for_font(font, raw_text));
     let text = clean_text.trim();
     if text.is_empty() {
         return 0.0;
@@ -446,6 +525,11 @@ fn render_vertical(
         let cx = start_right_x - (col_idx as f32) * col_step;
         for (row_idx, &orig_ch) in col.iter().enumerate() {
             if orig_ch.is_whitespace() {
+                continue;
+            }
+            if orig_ch == '⋮' {
+                let gy = start_top_y + (row_idx as f32) * char_step + font_size * 0.5;
+                draw_vertical_ellipsis(img, cx, gy, font_size, color, stroke);
                 continue;
             }
             let ch = map_vertical_char(font, orig_ch);

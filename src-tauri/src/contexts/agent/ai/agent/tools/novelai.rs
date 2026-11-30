@@ -39,6 +39,7 @@ fn strip_prompt_groups(text: &str) -> String {
 
 use crate::assets;
 use crate::contexts::agent::ai::agent::tools::read_image::prepare_image_bytes;
+use crate::contexts::agent::ai::agent::tools::studio_bridge::StudioRpcRegistry;
 use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
@@ -54,6 +55,7 @@ pub struct NovelAITool {
     generation: Arc<GenerationService>,
     gallery: Arc<GalleryService>,
     kernel: Arc<Kernel>,
+    studio_rpc: Arc<StudioRpcRegistry>,
 }
 
 impl NovelAITool {
@@ -61,6 +63,7 @@ impl NovelAITool {
         generation: Arc<GenerationService>,
         gallery: Arc<GalleryService>,
         kernel: Arc<Kernel>,
+        studio_rpc: Arc<StudioRpcRegistry>,
     ) -> Self {
         Self {
             spec: ToolSpec {
@@ -125,7 +128,7 @@ impl NovelAITool {
                         },
                         "characters": {
                             "type": "array",
-                            "description": "可选角色独立提示词列表（每槽填差分 Tag + 可选英文文字句；严禁任意两槽坐标重叠，彼此间距必须 ≥ 0.15，按画面左右/上下位置关系摆放；非空时自动启用坐标定位）。",
+                            "description": "可选角色独立提示词列表（每槽填差分 Tag + 可选英文文字句；坐标按画面真实物理距离与构图角度摆放：紧贴/到底动作须极近微错 0.03–0.10，分离/抽离才拉开，仅避免完全重合到同一点；非空时自动启用坐标定位）。",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -152,6 +155,7 @@ impl NovelAITool {
             generation,
             gallery,
             kernel,
+            studio_rpc,
         }
     }
 }
@@ -255,6 +259,22 @@ impl Tool for NovelAITool {
                 }
             }
 
+            // 自动读取当前会话归属（或当前激活）的前端生图室实时表单，作为未传入/被关闭参数的默认来源
+            let mut rpc_req = json!({ "action": "get" });
+            if let (Some(obj), Some(sid)) = (
+                rpc_req.as_object_mut(),
+                invocation.context.session_id.as_deref(),
+            ) {
+                obj.insert("sessionId".into(), json!(sid));
+            }
+            let studio_form: Option<Value> = self
+                .studio_rpc
+                .call(rpc_req)
+                .await
+                .ok()
+                .and_then(|resp| resp.get("form").cloned())
+                .filter(|v| v.is_object());
+
             let cfg = &self.generation.settings;
             let base_str = |key: &str| -> Option<String> {
                 base_payload
@@ -277,31 +297,66 @@ impl Tool for NovelAITool {
                     .and_then(|b| b.get(key))
                     .and_then(Value::as_f64)
             };
+            let studio_str = |key: &str| -> Option<String> {
+                studio_form
+                    .as_ref()
+                    .and_then(|f| f.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let studio_i64 = |key: &str| -> Option<i64> {
+                studio_form
+                    .as_ref()
+                    .and_then(|f| f.get(key))
+                    .and_then(Value::as_i64)
+            };
+            let studio_f64 = |key: &str| -> Option<f64> {
+                studio_form
+                    .as_ref()
+                    .and_then(|f| f.get(key))
+                    .and_then(Value::as_f64)
+            };
+            let studio_bool = |key: &str| -> Option<bool> {
+                studio_form
+                    .as_ref()
+                    .and_then(|f| f.get(key))
+                    .and_then(Value::as_bool)
+            };
 
-            let model = base_str("model").unwrap_or_else(|| {
-                cfg.value("generation", "model")
-                    .as_str()
-                    .unwrap_or("nai-diffusion-5-full")
-                    .to_string()
-            });
-            let effort = base_str("effort").unwrap_or_else(|| {
-                cfg.value("generation", "effort")
-                    .as_str()
-                    .unwrap_or("high")
-                    .to_string()
-            });
-            let v5_mode = base_str("v5Mode").unwrap_or_else(|| {
-                cfg.value("generation", "v5Mode")
-                    .as_str()
-                    .unwrap_or("anime")
-                    .to_string()
-            });
-            let quality = base_str("quality").unwrap_or_else(|| {
-                cfg.value("generation", "quality")
-                    .as_str()
-                    .unwrap_or("gallery")
-                    .to_string()
-            });
+            let model = base_str("model")
+                .or_else(|| studio_str("model"))
+                .unwrap_or_else(|| {
+                    cfg.value("generation", "model")
+                        .as_str()
+                        .unwrap_or("nai-diffusion-5-full")
+                        .to_string()
+                });
+            let effort = base_str("effort")
+                .or_else(|| studio_str("effort"))
+                .unwrap_or_else(|| {
+                    cfg.value("generation", "effort")
+                        .as_str()
+                        .unwrap_or("high")
+                        .to_string()
+                });
+            let v5_mode = base_str("v5Mode")
+                .or_else(|| studio_str("v5Mode"))
+                .unwrap_or_else(|| {
+                    cfg.value("generation", "v5Mode")
+                        .as_str()
+                        .unwrap_or("anime")
+                        .to_string()
+                });
+            let quality = base_str("quality")
+                .or_else(|| studio_str("quality"))
+                .unwrap_or_else(|| {
+                    cfg.value("generation", "quality")
+                        .as_str()
+                        .unwrap_or("gallery")
+                        .to_string()
+                });
             let sampler = invocation
                 .input
                 .get("sampler")
@@ -309,23 +364,27 @@ impl Tool for NovelAITool {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .or_else(|| base_str("sampler"))
+                .or_else(|| studio_str("sampler"))
                 .unwrap_or_else(|| {
                     cfg.value("generation", "sampler")
                         .as_str()
                         .unwrap_or("k_euler_ancestral")
                         .to_string()
                 });
-            let noise_schedule = base_str("noiseSchedule").unwrap_or_else(|| {
-                cfg.value("generation", "noiseSchedule")
-                    .as_str()
-                    .unwrap_or("karras")
-                    .to_string()
-            });
+            let noise_schedule = base_str("noiseSchedule")
+                .or_else(|| studio_str("noiseSchedule"))
+                .unwrap_or_else(|| {
+                    cfg.value("generation", "noiseSchedule")
+                        .as_str()
+                        .unwrap_or("karras")
+                        .to_string()
+                });
             let steps = invocation
                 .input
                 .get("steps")
                 .and_then(Value::as_i64)
                 .or_else(|| base_i64("steps"))
+                .or_else(|| studio_i64("steps"))
                 .unwrap_or_else(|| cfg.value_i64("generation", "steps", 28))
                 .clamp(1, 50);
             let scale = invocation
@@ -333,15 +392,18 @@ impl Tool for NovelAITool {
                 .get("scale")
                 .and_then(Value::as_f64)
                 .or_else(|| base_f64("scale"))
+                .or_else(|| studio_f64("scale"))
                 .unwrap_or_else(|| cfg.value_f64("generation", "scale", 5.0))
                 .clamp(0.0, 30.0);
             let cfg_rescale = base_f64("cfgRescale")
+                .or_else(|| studio_f64("cfgRescale"))
                 .unwrap_or_else(|| cfg.value_f64("generation", "cfgRescale", 0.0));
             let width = invocation
                 .input
                 .get("width")
                 .and_then(Value::as_i64)
                 .or_else(|| base_i64("width"))
+                .or_else(|| studio_i64("width"))
                 .unwrap_or(832)
                 .clamp(64, 2048);
             let height = invocation
@@ -349,12 +411,14 @@ impl Tool for NovelAITool {
                 .get("height")
                 .and_then(Value::as_i64)
                 .or_else(|| base_i64("height"))
+                .or_else(|| studio_i64("height"))
                 .unwrap_or(1216)
                 .clamp(64, 2048);
             let n_samples = invocation
                 .input
                 .get("n_samples")
                 .and_then(Value::as_i64)
+                .or_else(|| studio_i64("nSamples"))
                 .unwrap_or(1)
                 .clamp(1, 4);
             // 复用时默认随机新种子 (-1)，除非本次显式传入 seed
@@ -365,13 +429,20 @@ impl Tool for NovelAITool {
                 .unwrap_or(-1);
             let uc = if let Some(u) = invocation.input.get("uc").and_then(Value::as_str) {
                 strip_prompt_groups(u)
+            } else if let Some(u) = base_payload
+                .as_ref()
+                .and_then(|b| b.get("uc"))
+                .and_then(Value::as_str)
+            {
+                strip_prompt_groups(u)
+            } else if let Some(u) = studio_form
+                .as_ref()
+                .and_then(|f| f.get("uc"))
+                .and_then(Value::as_str)
+            {
+                strip_prompt_groups(u)
             } else {
-                base_payload
-                    .as_ref()
-                    .and_then(|b| b.get("uc"))
-                    .and_then(Value::as_str)
-                    .map(strip_prompt_groups)
-                    .unwrap_or_default()
+                String::new()
             };
 
             let raw_chars = invocation
@@ -409,7 +480,7 @@ impl Tool for NovelAITool {
                 })
                 .unwrap_or_default();
 
-            let payload = json!({
+            let mut payload = json!({
                 "source": "studio",
                 "prompt": prompt,
                 "uc": uc,
@@ -429,6 +500,23 @@ impl Tool for NovelAITool {
                 "nSamples": n_samples,
                 "useCoords": !characters.is_empty(),
             });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(v) = studio_str("ucPreset") {
+                    obj.insert("ucPreset".into(), json!(v));
+                }
+                if let Some(v) = studio_bool("smea") {
+                    obj.insert("smea".into(), json!(v));
+                }
+                if let Some(v) = studio_bool("smeaDyn") {
+                    obj.insert("smeaDyn".into(), json!(v));
+                }
+                if let Some(v) = studio_bool("variety") {
+                    obj.insert("variety".into(), json!(v));
+                }
+                if let Some(v) = studio_bool("decrisper") {
+                    obj.insert("decrisper".into(), json!(v));
+                }
+            }
 
             let job = match self.generation.enqueue(&payload) {
                 Ok(j) => j,

@@ -10,7 +10,8 @@ export async function downloadArtwork(item: Artwork, kind: StudioDownloadKind) {
     return;
   }
   try {
-    await downloadImageFile(item.imageUrl, artworkDownloadName(item, kind), kind);
+    const saved = await downloadImageFile(item.imageUrl, artworkDownloadName(item, kind), kind);
+    if (saved?.path) pushToast(`已保存到下载目录：${saved.filename}`);
   } catch (err) {
     pushToast(err instanceof Error ? err.message : "下载失败", "warn");
   }

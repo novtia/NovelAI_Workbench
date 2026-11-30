@@ -686,11 +686,18 @@ impl QueryEngine for ProviderQueryEngine {
                         }
                     }
 
+                    let (llm_content, llm_images) =
+                        crate::contexts::agent::ai::agent::tools::apply_tool_output_config(
+                            exec_name,
+                            &result.content,
+                            &result.images,
+                            result.is_error,
+                        );
                     chat.tool_results.push(crate::contexts::agent::ai::chat::ToolResultMessage {
                         tool_call_id: req.id.0.clone(),
-                        content: result.content.clone(),
+                        content: llm_content,
                         is_error: result.is_error,
-                        images: result.images.clone(),
+                        images: llm_images,
                     });
 
                     if context.token_stats.is_some() || context.session_logger.is_some() {
@@ -839,7 +846,12 @@ fn collect_tool_definitions(tools: &ToolPool) -> Vec<crate::contexts::agent::ai:
                     &s.name,
                     &s.description,
                 ),
-                schema: crate::contexts::agent::ai::chat::with_declared_property_order(&s.schema),
+                schema: crate::contexts::agent::ai::chat::with_declared_property_order(
+                    &crate::contexts::agent::ai::agent::tools::resolved_tool_schema(
+                        &s.name,
+                        &s.schema,
+                    ),
+                ),
             }
         })
         .collect()
@@ -1009,15 +1021,17 @@ async fn execute_tool_call(
     tool_name: &str,
     input: &serde_json::Value,
 ) -> ToolResult {
+    let shaped_input =
+        crate::contexts::agent::ai::agent::tools::apply_tool_input_config(tool_name, input);
     let invocation = ToolInvocation {
         id,
-        input: input.clone(),
+        input: shaped_input.clone(),
         context,
     };
     let perm = PermissionRequest {
         agent_id: &context.agent_id,
         tool_name,
-        input,
+        input: &shaped_input,
         mode: context.permission_mode,
         is_async: matches!(
             context.query_source,

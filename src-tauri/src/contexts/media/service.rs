@@ -4,8 +4,9 @@
 //! - 提供远程媒体图片代理下载（用于图库收藏夹一键导入与缩略图/原图受保护防盗链加载）。
 
 use super::bridge::{
-    harvest_cf_cookies, harvest_user_agent, hide_cf_verify_window, open_cf_verify_window,
-    probe_cf_ready, webview_fetch_json, DANBOORU_API_UA, DEFAULT_BROWSER_UA,
+    harvest_cf_cookies, harvest_user_agent, has_cf_window, hide_cf_verify_window,
+    open_cf_verify_window, probe_cf_ready, webview_fetch_json, DANBOORU_API_UA,
+    DEFAULT_BROWSER_UA,
 };
 use super::domain::{
     MediaArtist, MediaPost, MediaPostPage, MediaSite, MediaTagItem, MediaTagSuggestion, KIND_AITAG,
@@ -562,10 +563,9 @@ impl MediaService {
         site: &MediaSite,
         url: &str,
     ) -> Res<Value> {
-        // 1) 对非 Danbooru 站点（或已通过过盾的验证窗口），优先尝试已通过验证的同源 WebView2 桥接。
-        //    对 Danbooru 站点，优先走公开 REST API (MoYanWorkbench/1.0)，速度快且不触发浏览器 CF 盾。
-        if site.kind != KIND_DANBOORU {
-            if let Some(handle) = app {
+        // 1) 对非 Danbooru 站点，或 Danbooru 已存在存活的 WebView2 桥接窗口时，优先走同源桥接，避免重复浪费 403 往返。
+        if let Some(handle) = app {
+            if site.kind != KIND_DANBOORU || has_cf_window(handle, &site.id) {
                 let net = self.net_config();
                 if let Some(bridge_res) =
                     webview_fetch_json(handle, site, &net, url, Some(&self.log)).await
