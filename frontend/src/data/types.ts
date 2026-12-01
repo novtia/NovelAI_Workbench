@@ -1,13 +1,43 @@
+export type ReadingDirection = "rtl" | "ltr" | "webtoon";
+
+export type AlbumMeta = {
+  description?: string;
+  readingDirection?: ReadingDirection;
+  coverHash?: string;
+};
+
 export type Album = {
   id: string;
   name: string;
+  parentId?: string;
+  meta?: AlbumMeta;
   createdAt: number;
   order: number;
   count?: number;
+  docCount?: number;
+  childCount?: number;
   deleted?: boolean;
   version?: number;
-  kind?: "singleArtist" | "testSet";
+  kind?: "singleArtist" | "testSet" | "comicProject";
 };
+
+export type GalleryDocType = "script" | "storyboard" | "character" | "note";
+
+export type GalleryDoc = {
+  id: string;
+  albumId: string;
+  name: string;
+  docType: GalleryDocType;
+  content: string;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+  deleted?: boolean;
+  version?: number;
+};
+
+export type GalleryLayoutMode = "grid" | "icons" | "reader";
+export type GalleryIconSize = "xl" | "lg" | "md" | "sm";
 
 /** 画师串面板里的一位画师：没有权重，一律按默认 1。 */
 export type BasketArtist = {
@@ -20,6 +50,7 @@ export type Artwork = {
   id: string;
   albumId: string;
   addedAt: number;
+  sortOrder?: number;
   name: string;
   mime: string;
   size: number;

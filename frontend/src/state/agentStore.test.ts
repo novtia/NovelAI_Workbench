@@ -52,7 +52,9 @@ describe("agentStore helpers", () => {
 });
 
 describe("StudioWorkspace RPC bridge", () => {
-  it("opens studio tab on update and patches prompt and characters", async () => {
+  it("switches active regular tab to studio in-place on update without opening a new tab", async () => {
+    const beforeCount = useTabs.getState().tabs.length;
+    const beforeActiveId = useTabs.getState().activeId;
     const res = await handleStudioRpc({
       requestId: "req-1",
       action: "update",
@@ -63,6 +65,8 @@ describe("StudioWorkspace RPC bridge", () => {
     });
     expect(res.updated).toBe(true);
     const tabId = String(res.tabId);
+    expect(useTabs.getState().tabs.length).toBe(beforeCount);
+    expect(tabId).toBe(beforeActiveId);
     expect(useTabs.getState().tabs.some((t) => t.id === tabId && t.view === "studio")).toBe(true);
     const form = useStudioStore.forTab(tabId).getState().form;
     expect(form.prompt).toBe("1girl, ink wash background");

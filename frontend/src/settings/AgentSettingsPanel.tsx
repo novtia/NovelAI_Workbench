@@ -162,6 +162,12 @@ const TOOL_META: Record<string, ToolMeta> = {
     category: "漫画",
     icon: Layers,
   },
+  GalleryProject: {
+    title: "漫画项目管理",
+    summary: "创建与管理图库漫画项目、多级章节目录、脚本/分镜/角色文档与页面归档排序。",
+    category: "漫画",
+    icon: Layers,
+  },
   ReadUserInput: {
     title: "读取长文本附件",
     summary: "读取用户粘贴的超长文本或本地输入附件内容。",

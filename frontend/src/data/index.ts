@@ -1,4 +1,15 @@
 export type * from "./types";
+export {
+  buildAlbumTree,
+  findProjectRoot,
+  flattenAlbumTree,
+  getAlbumAncestors,
+  getAlbumPathLabel,
+  isComicProjectAlbum,
+  isDescendantOrSelf,
+  isInsideComicProject,
+} from "./albumTree";
+export type { AlbumTreeNode } from "./albumTree";
 export { stripArtist, tagKey } from "./hashKey";
 export {
   ARTIST_RE,

@@ -44,6 +44,7 @@ export const ArtworkCard = memo(function ArtworkCard({
       draggable={Boolean(item.imageUrl || item.thumbUrl)}
       onDragStart={(e) => {
         if (!e.dataTransfer) return;
+        e.dataTransfer.setData("application/x-wb-artwork", item.id);
         writeStudioShotDrag(e.dataTransfer, {
           id: item.id,
           url: item.imageUrl || item.thumbUrl,

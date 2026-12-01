@@ -83,6 +83,14 @@ impl ComicTypesetTool {
                             "type": "string",
                             "description": "图片来源：本机图片文件路径。"
                         },
+                        "save_to_album_id": {
+                            "type": "string",
+                            "description": "可选：嵌字/洗白成图完成后自动归档到指定漫画项目章节目录的 ID。"
+                        },
+                        "save_name": {
+                            "type": "string",
+                            "description": "可选：配合 save_to_album_id 使用的归档文件名（如 P01_嵌字.png）。"
+                        },
                         "threshold": {
                             "type": "number",
                             "minimum": 0.1,
@@ -499,6 +507,7 @@ impl Tool for ComicTypesetTool {
                         &out_png,
                         "comic_clean",
                         source_hash.as_deref(),
+                        &input,
                         json!({
                             "action": "clean",
                             "cleaned_count": targets.len(),
@@ -607,6 +616,7 @@ impl Tool for ComicTypesetTool {
                         &out_png,
                         "comic_typeset",
                         source_hash.as_deref(),
+                        &input,
                         json!({
                             "action": "typeset",
                             "rendered_count": rendered_info.len(),
@@ -745,6 +755,7 @@ impl Tool for ComicTypesetTool {
                         &out_png,
                         "comic_draw_bubbles",
                         source_hash.as_deref(),
+                        &input,
                         json!({
                             "action": "draw_bubbles",
                             "drawn_count": drawn_info.len(),
@@ -764,6 +775,7 @@ impl ComicTypesetTool {
         png: &[u8],
         request_type: &str,
         source_hash: Option<&str>,
+        input: &Value,
         mut extra: Value,
     ) -> AppResult<ToolResult> {
         let (rec, job) = match self.generation.record_studio_derived_image(
@@ -801,6 +813,32 @@ impl ComicTypesetTool {
                 "images".into(),
                 json!([{ "url": url, "width": w, "height": h }]),
             );
+            if let Some(target_album) = input
+                .get("save_to_album_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let save_name = input
+                    .get("save_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self
+                    .gallery
+                    .import_existing_blob(target_album, &digest, save_name, None)
+                {
+                    Ok(saved) => {
+                        obj.insert("savedAlbumId".into(), json!(target_album));
+                        if let Some(id) = saved["id"].as_str() {
+                            obj.insert("savedArtworkId".into(), json!(id));
+                        }
+                    }
+                    Err(e) => {
+                        obj.insert("saveWarning".into(), json!(e.to_string()));
+                    }
+                }
+            }
         }
         Ok(ToolResult::ok_with_images(to_client(extra), attachments))
     }

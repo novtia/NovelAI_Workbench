@@ -10,6 +10,9 @@ pub const ARTIST_BASKET_ID: &str = "artist-basket";
 pub struct Album {
     core: Core,
     pub name: String,
+    pub parent_id: String,
+    pub album_kind: String,
+    pub meta: Value,
     pub created_at: i64,
     pub sort_order: i64,
     pub deleted: bool,
@@ -23,16 +26,38 @@ impl Album {
         sort_order: i64,
         command_id: Option<&str>,
     ) -> Res<()> {
+        self.register_with_meta(name, "", "", json!({}), created_at, sort_order, command_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_with_meta(
+        &mut self,
+        name: &str,
+        parent_id: &str,
+        album_kind: &str,
+        meta: Value,
+        created_at: i64,
+        sort_order: i64,
+        command_id: Option<&str>,
+    ) -> Res<()> {
         if self.core.version > 0 && !self.deleted {
             return Err(DomainError::conflict("收藏夹已存在"));
         }
-        let name = take_chars(name.trim(), 40);
+        let name = take_chars(name.trim(), 60);
         if name.is_empty() {
             return Err(DomainError::bad("名称不能为空"));
         }
+        let meta_obj = if meta.is_object() { meta } else { json!({}) };
         self.record_with(
             "AlbumRegistered",
-            json!({"name": name, "createdAt": created_at, "order": sort_order}),
+            json!({
+                "name": name,
+                "parentId": parent_id.trim(),
+                "albumKind": album_kind.trim(),
+                "meta": meta_obj,
+                "createdAt": created_at,
+                "order": sort_order,
+            }),
             command_id,
         );
         Ok(())
@@ -40,7 +65,7 @@ impl Album {
 
     pub fn rename(&mut self, name: &str) -> Res<()> {
         self.ensure_active()?;
-        let name = take_chars(name.trim(), 40);
+        let name = take_chars(name.trim(), 60);
         if name.is_empty() {
             return Err(DomainError::bad("名称不能为空"));
         }
@@ -48,6 +73,39 @@ impl Album {
             return Ok(());
         }
         self.record("AlbumRenamed", json!({"name": name}));
+        Ok(())
+    }
+
+    pub fn move_to(&mut self, parent_id: &str, sort_order: Option<i64>) -> Res<()> {
+        self.ensure_active()?;
+        let next_parent = parent_id.trim();
+        let next_order = sort_order.unwrap_or(self.sort_order);
+        if next_parent == self.parent_id && next_order == self.sort_order {
+            return Ok(());
+        }
+        self.record(
+            "AlbumMoved",
+            json!({"parentId": next_parent, "order": next_order}),
+        );
+        Ok(())
+    }
+
+    pub fn update_meta(&mut self, album_kind: Option<&str>, meta: Option<Value>) -> Res<()> {
+        self.ensure_active()?;
+        let next_kind = album_kind
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| self.album_kind.clone());
+        let next_meta = match meta {
+            Some(v) if v.is_object() => v,
+            _ => self.meta.clone(),
+        };
+        if next_kind == self.album_kind && next_meta == self.meta {
+            return Ok(());
+        }
+        self.record(
+            "AlbumMetaUpdated",
+            json!({"albumKind": next_kind, "meta": next_meta}),
+        );
         Ok(())
     }
 
@@ -83,6 +141,9 @@ impl Aggregate for Album {
         Album {
             core: Core::new(id),
             name: String::new(),
+            parent_id: String::new(),
+            album_kind: String::new(),
+            meta: json!({}),
             created_at: 0,
             sort_order: 0,
             deleted: false,
@@ -98,11 +159,44 @@ impl Aggregate for Album {
         match t {
             "AlbumRegistered" => {
                 self.name = py_str(get(p, "name"));
+                self.parent_id = if truthy(get(p, "parentId")) {
+                    py_str(get(p, "parentId"))
+                } else {
+                    String::new()
+                };
+                self.album_kind = if truthy(get(p, "albumKind")) {
+                    py_str(get(p, "albumKind"))
+                } else {
+                    String::new()
+                };
+                self.meta = if get(p, "meta").is_object() {
+                    get(p, "meta").clone()
+                } else {
+                    json!({})
+                };
                 self.created_at = to_int(get(p, "createdAt")).unwrap_or(0);
                 self.sort_order = to_int(get(p, "order")).unwrap_or(0);
                 self.deleted = false;
             }
             "AlbumRenamed" => self.name = py_str(get(p, "name")),
+            "AlbumMoved" => {
+                self.parent_id = if truthy(get(p, "parentId")) {
+                    py_str(get(p, "parentId"))
+                } else {
+                    String::new()
+                };
+                if let Some(o) = to_int(get(p, "order")) {
+                    self.sort_order = o;
+                }
+            }
+            "AlbumMetaUpdated" => {
+                if get(p, "albumKind").is_string() {
+                    self.album_kind = py_str(get(p, "albumKind"));
+                }
+                if get(p, "meta").is_object() {
+                    self.meta = get(p, "meta").clone();
+                }
+            }
             "AlbumDeleted" => self.deleted = true,
             "AlbumRestored" => {
                 self.deleted = false;
@@ -119,6 +213,7 @@ pub struct Artwork {
     core: Core,
     pub album_id: String,
     pub added_at: i64,
+    pub sort_order: i64,
     pub name: String,
     pub mime: String,
     pub size: i64,
@@ -150,6 +245,28 @@ impl Artwork {
         Ok(())
     }
 
+    pub fn rename(&mut self, name: &str) -> Res<()> {
+        self.ensure_active()?;
+        let name = take_chars(name.trim(), 120);
+        if name.is_empty() {
+            return Err(DomainError::bad("文件名不能为空"));
+        }
+        if name == self.name {
+            return Ok(());
+        }
+        self.record("ArtworkRenamed", json!({"name": name}));
+        Ok(())
+    }
+
+    pub fn set_order(&mut self, sort_order: i64) -> Res<()> {
+        self.ensure_active()?;
+        if sort_order == self.sort_order {
+            return Ok(());
+        }
+        self.record("ArtworkReordered", json!({"sortOrder": sort_order}));
+        Ok(())
+    }
+
     pub fn delete(&mut self) -> Res<()> {
         self.ensure_active()?;
         let (a, h) = (self.album_id.clone(), self.hash.clone());
@@ -174,6 +291,7 @@ impl Artwork {
             "id": self.core.id,
             "albumId": self.album_id,
             "addedAt": self.added_at,
+            "sortOrder": self.sort_order,
             "name": self.name,
             "mime": self.mime,
             "size": self.size,
@@ -204,6 +322,7 @@ impl Aggregate for Artwork {
             core: Core::new(id),
             album_id: String::new(),
             added_at: 0,
+            sort_order: 0,
             name: String::new(),
             mime: String::new(),
             size: 0,
@@ -228,6 +347,7 @@ impl Aggregate for Artwork {
             "ArtworkImported" => {
                 self.album_id = py_str(get(p, "albumId"));
                 self.added_at = to_int(get(p, "addedAt")).unwrap_or(0);
+                self.sort_order = to_int(get(p, "sortOrder")).unwrap_or(self.added_at);
                 self.name = if truthy(get(p, "name")) {
                     py_str(get(p, "name"))
                 } else {
@@ -261,8 +381,200 @@ impl Aggregate for Artwork {
                 self.deleted = false;
             }
             "ArtworkMoved" => self.album_id = py_str(get(p, "albumId")),
+            "ArtworkRenamed" => self.name = py_str(get(p, "name")),
+            "ArtworkReordered" => {
+                if let Some(o) = to_int(get(p, "sortOrder")) {
+                    self.sort_order = o;
+                }
+            }
             "ArtworkDeleted" => self.deleted = true,
             "ArtworkRestored" => self.deleted = false,
+            _ => {}
+        }
+    }
+}
+
+/// 项目文本文档节点：用于存放漫画脚本、分镜表、角色设定卡、创作笔记等 Markdown/纯文本内容。
+pub struct GalleryDoc {
+    core: Core,
+    pub album_id: String,
+    pub name: String,
+    pub doc_type: String,
+    pub content: String,
+    pub sort_order: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted: bool,
+}
+
+fn normalize_doc_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "script" => "script",
+        "storyboard" => "storyboard",
+        "character" => "character",
+        _ => "note",
+    }
+}
+
+impl GalleryDoc {
+    pub fn create_doc(
+        &mut self,
+        album_id: &str,
+        name: &str,
+        doc_type: &str,
+        content: &str,
+        now: i64,
+        sort_order: i64,
+    ) -> Res<()> {
+        if self.core.version > 0 && !self.deleted {
+            return Err(DomainError::conflict("文档已存在"));
+        }
+        let name = take_chars(name.trim(), 120);
+        if name.is_empty() {
+            return Err(DomainError::bad("文档名不能为空"));
+        }
+        let kind = normalize_doc_type(doc_type);
+        self.record(
+            "GalleryDocCreated",
+            json!({
+                "albumId": album_id,
+                "name": name,
+                "docType": kind,
+                "content": content,
+                "sortOrder": sort_order,
+                "createdAt": now,
+                "updatedAt": now,
+            }),
+        );
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        name: Option<&str>,
+        doc_type: Option<&str>,
+        content: Option<&str>,
+        now: i64,
+    ) -> Res<()> {
+        self.ensure_active()?;
+        let next_name = match name {
+            Some(n) => {
+                let cleaned = take_chars(n.trim(), 120);
+                if cleaned.is_empty() {
+                    return Err(DomainError::bad("文档名不能为空"));
+                }
+                cleaned
+            }
+            None => self.name.clone(),
+        };
+        let next_type = doc_type
+            .map(|t| normalize_doc_type(t).to_string())
+            .unwrap_or_else(|| self.doc_type.clone());
+        let next_content = content
+            .map(str::to_string)
+            .unwrap_or_else(|| self.content.clone());
+        if next_name == self.name && next_type == self.doc_type && next_content == self.content {
+            return Ok(());
+        }
+        self.record(
+            "GalleryDocUpdated",
+            json!({
+                "name": next_name,
+                "docType": next_type,
+                "content": next_content,
+                "updatedAt": now,
+            }),
+        );
+        Ok(())
+    }
+
+    pub fn move_to(&mut self, album_id: &str, now: i64) -> Res<()> {
+        self.ensure_active()?;
+        if album_id == self.album_id {
+            return Ok(());
+        }
+        self.record(
+            "GalleryDocMoved",
+            json!({"albumId": album_id, "updatedAt": now}),
+        );
+        Ok(())
+    }
+
+    pub fn delete(&mut self) -> Res<()> {
+        self.ensure_active()?;
+        self.record("GalleryDocDeleted", json!({"albumId": self.album_id}));
+        Ok(())
+    }
+
+    fn ensure_active(&self) -> Res<()> {
+        if self.core.version == 0 || self.deleted {
+            return Err(DomainError::not_found("文档不存在"));
+        }
+        Ok(())
+    }
+}
+
+impl Aggregate for GalleryDoc {
+    const TYPE: &'static str = "GalleryDoc";
+    fn create(id: &str) -> Self {
+        GalleryDoc {
+            core: Core::new(id),
+            album_id: String::new(),
+            name: String::new(),
+            doc_type: "note".into(),
+            content: String::new(),
+            sort_order: 0,
+            created_at: 0,
+            updated_at: 0,
+            deleted: false,
+        }
+    }
+    fn core(&self) -> &Core {
+        &self.core
+    }
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+    fn on(&mut self, t: &str, p: &Value) {
+        match t {
+            "GalleryDocCreated" => {
+                self.album_id = py_str(get(p, "albumId"));
+                self.name = py_str(get(p, "name"));
+                self.doc_type = if truthy(get(p, "docType")) {
+                    py_str(get(p, "docType"))
+                } else {
+                    "note".into()
+                };
+                self.content = get(p, "content")
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                self.sort_order = to_int(get(p, "sortOrder")).unwrap_or(0);
+                self.created_at = to_int(get(p, "createdAt")).unwrap_or(0);
+                self.updated_at = to_int(get(p, "updatedAt")).unwrap_or(self.created_at);
+                self.deleted = false;
+            }
+            "GalleryDocUpdated" => {
+                if truthy(get(p, "name")) {
+                    self.name = py_str(get(p, "name"));
+                }
+                if truthy(get(p, "docType")) {
+                    self.doc_type = py_str(get(p, "docType"));
+                }
+                if let Some(c) = get(p, "content").as_str() {
+                    self.content = c.to_string();
+                }
+                if let Some(u) = to_int(get(p, "updatedAt")) {
+                    self.updated_at = u;
+                }
+            }
+            "GalleryDocMoved" => {
+                self.album_id = py_str(get(p, "albumId"));
+                if let Some(u) = to_int(get(p, "updatedAt")) {
+                    self.updated_at = u;
+                }
+            }
+            "GalleryDocDeleted" => self.deleted = true,
             _ => {}
         }
     }

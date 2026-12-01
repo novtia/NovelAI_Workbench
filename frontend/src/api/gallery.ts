@@ -1,13 +1,36 @@
 import { call, callRaw } from "./client";
-import type { Album, Artwork, BasketArtist } from "@/data/types";
+import type { Album, AlbumMeta, Artwork, BasketArtist, GalleryDoc, GalleryDocType } from "@/data/types";
 
 export async function listAlbums() {
   const data = await call<{ albums: Album[] }>("gallery_list_albums");
   return data.albums;
 }
 
-export async function createAlbum(name: string) {
-  const data = await call<{ album: Album }>("gallery_create_album", { name });
+export type CreateAlbumOptions = {
+  parentId?: string;
+  kind?: "comicProject" | "";
+  meta?: AlbumMeta;
+  withTemplate?: boolean;
+};
+
+export async function createAlbum(name: string, opts?: CreateAlbumOptions) {
+  const data = await call<{ album: Album; folders?: Record<string, Album> }>("gallery_create_album", {
+    name,
+    parentId: opts?.parentId || undefined,
+    kind: opts?.kind || undefined,
+    meta: opts?.meta || undefined,
+    withTemplate: opts?.withTemplate,
+  });
+  return data.album;
+}
+
+export async function moveAlbum(id: string, parentId: string, order?: number) {
+  const data = await call<{ album: Album }>("gallery_move_album", { id, parentId, order });
+  return data.album;
+}
+
+export async function updateAlbumMeta(id: string, kind?: string, meta?: AlbumMeta) {
+  const data = await call<{ album: Album }>("gallery_update_album_meta", { id, kind, meta });
   return data.album;
 }
 
@@ -57,8 +80,8 @@ export async function deleteAlbum(id: string) {
   await call("gallery_delete_album", { id });
 }
 
-export async function listItems(albumId: string) {
-  const data = await call<{ items: Artwork[] }>("gallery_list_items", { albumId });
+export async function listItems(albumId: string, sort?: "added_desc" | "added_asc" | "manual") {
+  const data = await call<{ items: Artwork[] }>("gallery_list_items", { albumId, sort });
   return data.items;
 }
 
@@ -103,6 +126,78 @@ export async function moveItem(id: string, albumId: string) {
   return data.item;
 }
 
+export async function renameItem(id: string, name: string) {
+  const data = await call<{ item: Artwork }>("gallery_rename_item", { id, name });
+  return data.item;
+}
+
+export async function reorderItems(albumId: string, ids: string[]) {
+  const data = await call<{ items: Artwork[] }>("gallery_reorder_items", { albumId, ids });
+  return data.items;
+}
+
 export async function deleteItem(id: string) {
   await call("gallery_delete_item", { id });
+}
+
+export async function listDocs(albumId: string) {
+  const data = await call<{ docs: GalleryDoc[] }>("gallery_list_docs", { albumId });
+  return data.docs;
+}
+
+export async function getDoc(id: string) {
+  const data = await call<{ doc: GalleryDoc }>("gallery_get_doc", { id });
+  return data.doc;
+}
+
+export async function createDoc(
+  albumId: string,
+  name: string,
+  docType: GalleryDocType = "note",
+  content = "",
+) {
+  const data = await call<{ doc: GalleryDoc }>("gallery_create_doc", {
+    albumId,
+    name,
+    docType,
+    content,
+  });
+  return data.doc;
+}
+
+export async function updateDoc(
+  id: string,
+  patch: { name?: string; docType?: GalleryDocType; content?: string },
+) {
+  const data = await call<{ doc: GalleryDoc }>("gallery_update_doc", { id, ...patch });
+  return data.doc;
+}
+
+export async function moveDoc(id: string, albumId: string) {
+  const data = await call<{ doc: GalleryDoc }>("gallery_move_doc", { id, albumId });
+  return data.doc;
+}
+
+export async function deleteDoc(id: string) {
+  await call("gallery_delete_doc", { id });
+}
+
+export type ExportFolderResult = {
+  cancelled?: boolean;
+  exportDir?: string;
+  imageCount?: number;
+  docCount?: number;
+  folderCount?: number;
+};
+
+export async function exportFolder(
+  albumId: string,
+  opts?: { destDir?: string; recursive?: boolean; numberPages?: boolean },
+) {
+  return call<ExportFolderResult>("gallery_export_folder", {
+    albumId,
+    destDir: opts?.destDir,
+    recursive: opts?.recursive ?? true,
+    numberPages: opts?.numberPages ?? true,
+  });
 }

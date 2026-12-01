@@ -1,10 +1,13 @@
+import { useMemo } from "react";
+import { flattenAlbumTree, getAlbumPathLabel } from "@/data";
 import { useCommands, useCollection } from "@/state";
 import { ImageDetail } from "@/ui/ImageDetail";
 
 export function InspectorPanel() {
-  const { openItem, albums, testSet } = useCollection();
+  const { openItem, albums, albumTree, testSet } = useCollection();
   const { closeInspector, generateFrom, moveOpenItem, deleteOpenItem } = useCommands();
   const item = openItem;
+  const flatAlbums = useMemo(() => flattenAlbumTree(albumTree), [albumTree]);
 
   return (
     <ImageDetail
@@ -22,9 +25,9 @@ export function InspectorPanel() {
                 测试集 · {testSet.name}
               </option>
             )}
-            {albums.map((a) => (
+            {flatAlbums.map(({ album: a }) => (
               <option key={a.id} value={a.id}>
-                {a.name}
+                {getAlbumPathLabel(albums, a.id)}
               </option>
             ))}
           </select>

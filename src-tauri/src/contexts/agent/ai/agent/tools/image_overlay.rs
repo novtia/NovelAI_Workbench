@@ -110,6 +110,14 @@ impl ImageOverlayTool {
                             "type": "string",
                             "description": "底图来源（别名 path）：本机图片文件路径。"
                         },
+                        "save_to_album_id": {
+                            "type": "string",
+                            "description": "可选：合成修补完成后自动归档到指定漫画项目章节目录的 ID。"
+                        },
+                        "save_name": {
+                            "type": "string",
+                            "description": "可选：配合 save_to_album_id 使用的归档文件名（如 P01_修补.png）。"
+                        },
                         "path": {
                             "type": "string",
                             "description": "base_path 的简写别名。"
@@ -305,6 +313,7 @@ impl ImageOverlayTool {
         png: &[u8],
         request_type: &str,
         source_hash: Option<&str>,
+        input: &Value,
         mut extra: Value,
     ) -> AppResult<ToolResult> {
         let (rec, job) = match self.generation.record_studio_derived_image(
@@ -342,6 +351,32 @@ impl ImageOverlayTool {
                 "images".into(),
                 json!([{ "url": url, "width": w, "height": h }]),
             );
+            if let Some(target_album) = input
+                .get("save_to_album_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let save_name = input
+                    .get("save_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self
+                    .gallery
+                    .import_existing_blob(target_album, &digest, save_name, None)
+                {
+                    Ok(saved) => {
+                        obj.insert("savedAlbumId".into(), json!(target_album));
+                        if let Some(id) = saved["id"].as_str() {
+                            obj.insert("savedArtworkId".into(), json!(id));
+                        }
+                    }
+                    Err(e) => {
+                        obj.insert("saveWarning".into(), json!(e.to_string()));
+                    }
+                }
+            }
         }
         Ok(ToolResult::ok_with_images(to_client(extra), attachments))
     }
@@ -540,6 +575,7 @@ impl Tool for ImageOverlayTool {
                 &out_png,
                 "image_overlay",
                 base_hash.as_deref(),
+                input,
                 json!({
                     "action": "composite",
                     "canvasScale": eff_scale,

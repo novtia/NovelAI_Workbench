@@ -401,14 +401,77 @@ pub fn gallery_list_albums(s: S<'_>) -> R {
 }
 
 #[tauri::command(async)]
-pub fn gallery_create_album(s: S<'_>, name: Option<String>, id: Option<String>) -> R {
-    let album = s.gallery.create_album(
+pub fn gallery_create_album(
+    s: S<'_>,
+    name: Option<String>,
+    id: Option<String>,
+    parent_id: Option<String>,
+    kind: Option<String>,
+    meta: Option<Value>,
+    with_template: Option<bool>,
+) -> R {
+    let raw_kind = kind.as_deref().unwrap_or("").trim();
+    if raw_kind == crate::contexts::gallery::rules::COMIC_PROJECT_KIND
+        && parent_id.as_deref().unwrap_or("").trim().is_empty()
+    {
+        let meta_obj = meta.unwrap_or_else(|| json!({}));
+        let desc = meta_obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let dir = meta_obj
+            .get("readingDirection")
+            .and_then(Value::as_str)
+            .unwrap_or("rtl");
+        let res = s.gallery.create_comic_project(
+            name.as_deref().unwrap_or(""),
+            desc,
+            dir,
+            with_template.unwrap_or(true),
+        )?;
+        return out(res);
+    }
+    let album = s.gallery.create_album_ex(
         name.as_deref().unwrap_or(""),
+        parent_id.as_deref().unwrap_or(""),
+        raw_kind,
+        meta.unwrap_or_else(|| json!({})),
         id.as_deref().filter(|x| !x.is_empty()),
         false,
         false,
     )?;
     out(json!({"album": album}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_move_album(
+    s: S<'_>,
+    id: String,
+    parent_id: Option<String>,
+    order: Option<i64>,
+) -> R {
+    let album = s
+        .gallery
+        .move_album(&id, parent_id.as_deref().unwrap_or(""), order)?;
+    out(json!({"album": album}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_update_album_meta(
+    s: S<'_>,
+    id: String,
+    kind: Option<String>,
+    meta: Option<Value>,
+) -> R {
+    let album = s
+        .gallery
+        .update_album_meta(&id, kind.as_deref(), meta)?;
+    out(json!({"album": album}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_get_tree(s: S<'_>, root_id: Option<String>) -> R {
+    out(s.gallery.get_album_tree(root_id.as_deref())?)
 }
 
 #[tauri::command(async)]
@@ -549,6 +612,106 @@ pub fn gallery_delete_item(s: S<'_>, id: String) -> R {
 #[tauri::command(async)]
 pub fn gallery_artwork_at(s: S<'_>, id: String, version: i64) -> R {
     out(json!({"artwork": s.gallery.artwork_at(&id, version)?}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_rename_item(s: S<'_>, id: String, name: String) -> R {
+    out(json!({"item": s.gallery.rename_item(&id, &name)?}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_reorder_items(s: S<'_>, album_id: String, ids: Vec<String>) -> R {
+    out(json!({"items": s.gallery.reorder_items(&album_id, &ids)?}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_list_docs(s: S<'_>, album_id: String) -> R {
+    out(json!({"docs": s.gallery.list_docs(&album_id)?}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_get_doc(s: S<'_>, id: String) -> R {
+    let doc = s
+        .gallery
+        .get_doc(&id)?
+        .ok_or_else(|| DomainError::not_found("文档不存在"))?;
+    out(json!({"doc": doc}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_create_doc(
+    s: S<'_>,
+    album_id: String,
+    name: String,
+    doc_type: Option<String>,
+    content: Option<String>,
+) -> R {
+    let doc = s.gallery.create_doc(
+        &album_id,
+        &name,
+        doc_type.as_deref().unwrap_or("note"),
+        content.as_deref().unwrap_or(""),
+    )?;
+    out(json!({"doc": doc}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_update_doc(
+    s: S<'_>,
+    id: String,
+    name: Option<String>,
+    doc_type: Option<String>,
+    content: Option<String>,
+) -> R {
+    let doc = s
+        .gallery
+        .update_doc(&id, name.as_deref(), doc_type.as_deref(), content.as_deref())?;
+    out(json!({"doc": doc}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_move_doc(s: S<'_>, id: String, album_id: String) -> R {
+    out(json!({"doc": s.gallery.move_doc(&id, &album_id)?}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_delete_doc(s: S<'_>, id: String) -> R {
+    s.gallery.delete_doc(&id)?;
+    Ok(Value::Null)
+}
+
+#[tauri::command(async)]
+pub fn gallery_export_folder(
+    app: tauri::AppHandle,
+    s: S<'_>,
+    album_id: String,
+    dest_dir: Option<String>,
+    recursive: Option<bool>,
+    number_pages: Option<bool>,
+) -> R {
+    use tauri_plugin_dialog::DialogExt;
+    let target_dir = if let Some(raw) = dest_dir.filter(|d| !d.trim().is_empty()) {
+        std::path::PathBuf::from(raw.trim())
+    } else {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("选择导出目标文件夹")
+            .blocking_pick_folder()
+        else {
+            return Ok(json!({"cancelled": true}));
+        };
+        picked
+            .into_path()
+            .map_err(|e| DomainError::internal(format!("无法解析导出路径：{e}")))?
+    };
+    let report = s.gallery.export_folder_to_disk(
+        &album_id,
+        &target_dir,
+        recursive.unwrap_or(true),
+        number_pages.unwrap_or(true),
+    )?;
+    Ok(report)
 }
 
 // ---------- 抽奖 ----------

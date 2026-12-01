@@ -406,6 +406,16 @@ pub fn tool_output_catalog(name: &str) -> (bool, Vec<ToolOutputFieldDto>) {
                 field("total", "命中总数", "匹配作品总条数"),
             ],
         ),
+        "GalleryProject" => (
+            false,
+            vec![
+                field("album", "目录信息", "创建或更新后的项目/目录对象"),
+                field("folders", "预建目录", "创建漫画项目时初始化的模板子目录映射"),
+                field("roots", "目录树", "图库完整嵌套目录树"),
+                field("doc", "文档内容", "读取或写入的项目 Markdown 文档"),
+                field("item", "归档作品", "归档或更新后的作品对象"),
+            ],
+        ),
         "MediaDanbooru" => (
             false,
             vec![

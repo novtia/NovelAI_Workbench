@@ -23,6 +23,7 @@ use super::ai::agent::tools::ask_user::AskUserTool;
 use super::ai::agent::tools::basket::ArtistBasketTool;
 use super::ai::agent::tools::fix_tool_call::FixToolCallTool;
 use super::ai::agent::tools::gallery::GallerySearchTool;
+use super::ai::agent::tools::gallery_project::GalleryProjectTool;
 use super::ai::agent::tools::media::MediaDanbooruTool;
 use super::ai::agent::tools::novelai::NovelAITool;
 use super::ai::agent::tools::prompt_card::PromptCardTool;
@@ -313,6 +314,7 @@ impl AgentService {
             app.clone(),
         ));
         tools.register(GallerySearchTool::new(gallery.clone(), settings.clone()));
+        tools.register(GalleryProjectTool::new(gallery.clone(), generation.clone()));
         tools.register(MediaDanbooruTool::new(media.clone(), app.clone()));
         tools.register(ReadImageTool::new(
             gallery.clone(),

@@ -113,7 +113,7 @@ impl StudioWorkspaceTool {
                         },
                         "characters": {
                             "type": "array",
-                            "description": "完整替换角色提示词卡列表。每槽对应一个 Girl(f)/Boy(m)/Other(o) 实例，仅填该处差分 Tag、可见区分特征与可选英文文字句；坐标按画面真实物理距离与构图角度摆放（紧贴动作极近微错 0.03–0.10，分离才拉开，仅避免完全重合到同一点）。",
+                            "description": "完整替换角色提示词卡列表。每槽对应一个 Girl(f)/Boy(m)/Other(o) 实例，仅填该处差分 Tag、可见区分特征与可选英文文字句；坐标按画面真实物理距离与构图角度摆放（紧贴动作极近微错 0.03–0.10，分离才拉开；防重合只需 x 或 y 至少一轴不同，允许同 x 垂直对齐或同 y 水平对齐，严禁强行把 x 和 y 都错开）。",
                             "items": {
                                 "type": "object",
                                 "properties": {

@@ -2,8 +2,8 @@ import { useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { galleryApi } from "@/api";
 import { ApiError } from "@/api/client";
-import { activeTestSetId, artistText, copyText, fileFromShotRef, importImageFiles, isSingleArtistAlbum, isTestSetAlbum, promptText, queryKeys, SINGLE_ARTIST_ALBUM_NAME, singleArtistImportError } from "@/data";
-import type { Album, Artwork } from "@/data/types";
+import { activeTestSetId, artistText, copyText, fileFromShotRef, importImageFiles, isComicProjectAlbum, isDescendantOrSelf, isSingleArtistAlbum, isTestSetAlbum, promptText, queryKeys, SINGLE_ARTIST_ALBUM_NAME, singleArtistImportError } from "@/data";
+import type { Album, AlbumMeta, Artwork, GalleryDocType } from "@/data/types";
 import type { StudioShotDrag } from "@/data/files";
 import { emit } from "./bus";
 import { useSession } from "./session";
@@ -40,7 +40,10 @@ export function useCommands() {
       if (testSetId) targets.push(testSetId);
     }
     await qc.invalidateQueries({ queryKey: queryKeys.albums });
-    await Promise.all(targets.map((id) => qc.invalidateQueries({ queryKey: queryKeys.items(id) })));
+    await Promise.all([
+      ...targets.map((id) => qc.invalidateQueries({ queryKey: queryKeys.items(id) })),
+      ...targets.map((id) => qc.invalidateQueries({ queryKey: queryKeys.docs(id) })),
+    ]);
   }
 
   async function importFiles(fileList: Iterable<File>) {
@@ -153,27 +156,211 @@ export function useCommands() {
 
   async function deleteAlbumById(id: string) {
     const { albums } = read();
-    if (albums.length <= 1) {
-      pushToast("至少保留一个收藏夹", "warn");
-      return;
-    }
     const target = albums.find((a) => a.id === id);
     if (!target) return;
     if (isSingleArtistAlbum(target)) {
       pushToast("系统收藏夹不可删除", "warn");
       return;
     }
+    const isRoot = !(target.parentId || "").trim();
+    const rootCount = albums.filter((a) => !(a.parentId || "").trim()).length;
+    if (isRoot && rootCount <= 1) {
+      pushToast("至少保留一个顶层收藏夹", "warn");
+      return;
+    }
     const n = target.count ?? 0;
-    const msg = n
-      ? `删除「${target.name}」以及其中 ${n} 张图片？会同时删除本地文件，无法恢复。`
-      : `删除收藏夹「${target.name}」？会同时删除本地文件，无法恢复。`;
-    if (getSettings().gallery.confirmDelete && !(await confirmDialog(msg, { title: "删除收藏夹", confirmText: "删除" }))) return;
+    const childN = target.childCount ?? 0;
+    const docN = target.docCount ?? 0;
+    const detail = [
+      childN ? `${childN} 个子目录` : "",
+      n ? `${n} 张图片` : "",
+      docN ? `${docN} 份文档` : "",
+    ]
+      .filter(Boolean)
+      .join("、");
+    const msg = detail
+      ? `删除「${target.name}」以及其中的 ${detail}？会同时删除本地文件，无法恢复。`
+      : `删除目录「${target.name}」？`;
+    if (getSettings().gallery.confirmDelete && !(await confirmDialog(msg, { title: "删除目录", confirmText: "删除" }))) return;
     try {
       await galleryApi.deleteAlbum(id);
+      if (useSession.getState().albumId === id) {
+        const fallback = (target.parentId || "").trim() || albums.find((a) => a.id !== id)?.id || "";
+        if (fallback) useSession.getState().setAlbumId(fallback);
+      }
       await refresh();
-      pushToast("已删除收藏夹");
+      pushToast("已删除目录");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "删除失败", "error");
+    }
+  }
+
+  async function moveAlbumTo(id: string, targetParentId: string) {
+    const { albums } = read();
+    const target = albums.find((a) => a.id === id);
+    if (!target) return;
+    if (isSingleArtistAlbum(target)) {
+      pushToast("系统收藏夹不可移动", "warn");
+      return;
+    }
+    if ((target.parentId || "") === targetParentId) return;
+    if (targetParentId && isDescendantOrSelf(albums, targetParentId, id)) {
+      pushToast("不能将目录移动到自身或子目录中", "warn");
+      return;
+    }
+    if (targetParentId && isComicProjectAlbum(target)) {
+      pushToast("漫画项目根目录只能位于顶层", "warn");
+      return;
+    }
+    try {
+      await galleryApi.moveAlbum(id, targetParentId);
+      if (targetParentId) useSession.getState().setAlbumExpanded(targetParentId, true);
+      await refresh();
+      pushToast("已移动目录", "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "移动目录失败", "warn");
+    }
+  }
+
+  async function updateAlbumMetaById(id: string, kind?: string, meta?: AlbumMeta) {
+    try {
+      await galleryApi.updateAlbumMeta(id, kind, meta);
+      await refresh(id);
+      pushToast("已更新项目属性", "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "更新失败", "warn");
+    }
+  }
+
+  async function moveItemById(item: Artwork, targetAlbumId: string) {
+    if (!targetAlbumId || targetAlbumId === item.albumId) return;
+    const { albums } = read();
+    const target = albums.find((a) => a.id === targetAlbumId);
+    const blocked = isSingleArtistAlbum(target) ? singleArtistImportError(item.artists) : null;
+    if (blocked) {
+      pushToast(blocked, "warn");
+      return;
+    }
+    try {
+      await galleryApi.moveItem(item.id, targetAlbumId);
+      if (useSession.getState().openId === item.id) useSession.getState().setOpenId(null);
+      await refresh(item.albumId, targetAlbumId);
+      pushToast(`已移到「${target?.name || "目标目录"}」`, "ok");
+    } catch (err) {
+      pushToast(err instanceof ApiError && err.status === 409 ? "目标目录已有这张图" : err instanceof Error ? err.message : "移动失败", "warn");
+    }
+  }
+
+  async function moveItemsBatch(itemIds: string[], targetAlbumId: string) {
+    const { albumId, albums } = read();
+    if (!itemIds.length || !targetAlbumId || targetAlbumId === albumId) return;
+    let moved = 0;
+    let failed = 0;
+    for (const id of itemIds) {
+      try {
+        await galleryApi.moveItem(id, targetAlbumId);
+        moved += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    useSession.getState().clearSelectedItems();
+    await refresh(albumId, targetAlbumId);
+    const name = albums.find((a) => a.id === targetAlbumId)?.name || "";
+    pushToast(
+      failed ? `已移动 ${moved} 张到「${name}」，${failed} 张跳过` : `已移动 ${moved} 张到「${name}」`,
+      moved ? "ok" : "warn",
+    );
+  }
+
+  async function deleteItemsBatch(itemIds: string[]) {
+    const { albumId } = read();
+    if (!itemIds.length) return;
+    if (!(await confirmDialog(`删除选中的 ${itemIds.length} 张图片？会同时删除本地文件，无法恢复。`, { title: "批量删除", confirmText: "删除" }))) {
+      return;
+    }
+    for (const id of itemIds) {
+      try {
+        await galleryApi.deleteItem(id);
+      } catch {
+        // ignore single failure
+      }
+    }
+    useSession.getState().clearSelectedItems();
+    useSession.getState().setOpenId(null);
+    await refresh(albumId);
+    pushToast(`已删除 ${itemIds.length} 张图片`);
+  }
+
+  async function renameItemById(id: string, name: string, albumId?: string) {
+    const clean = name.trim();
+    if (!clean) return;
+    try {
+      await galleryApi.renameItem(id, clean);
+      await refresh(albumId || useSession.getState().albumId);
+      pushToast("已重命名", "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "重命名失败", "warn");
+    }
+  }
+
+  async function reorderAlbumItems(albumId: string, orderedIds: string[]) {
+    try {
+      await galleryApi.reorderItems(albumId, orderedIds);
+      await refresh(albumId);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "排序保存失败", "warn");
+    }
+  }
+
+  async function saveDocById(
+    id: string,
+    patch: { name?: string; docType?: GalleryDocType; content?: string },
+    albumId?: string,
+  ) {
+    try {
+      await galleryApi.updateDoc(id, patch);
+      await refresh(albumId || useSession.getState().albumId);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "保存文档失败", "error");
+    }
+  }
+
+  async function moveDocTo(docId: string, targetAlbumId: string, fromAlbumId?: string) {
+    try {
+      await galleryApi.moveDoc(docId, targetAlbumId);
+      if (useSession.getState().openDocId === docId) useSession.getState().setOpenDocId(null);
+      await refresh(fromAlbumId || useSession.getState().albumId, targetAlbumId);
+      pushToast("已移动文档", "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "移动文档失败", "warn");
+    }
+  }
+
+  async function deleteDocById(docId: string, name: string, albumId?: string) {
+    if (!(await confirmDialog(`删除文档「${name}」？`, { title: "删除文档", confirmText: "删除" }))) return;
+    try {
+      await galleryApi.deleteDoc(docId);
+      if (useSession.getState().openDocId === docId) useSession.getState().setOpenDocId(null);
+      await refresh(albumId || useSession.getState().albumId);
+      pushToast("已删除文档");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "删除文档失败", "error");
+    }
+  }
+
+  async function exportCurrentFolder(targetAlbumId?: string) {
+    const id = targetAlbumId || useSession.getState().albumId;
+    if (!id) return;
+    try {
+      const res = await galleryApi.exportFolder(id, { recursive: true, numberPages: true });
+      if (res.cancelled) return;
+      pushToast(
+        `已导出 ${res.imageCount ?? 0} 张图片、${res.docCount ?? 0} 份文档至 ${res.exportDir}`,
+        "ok",
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "导出失败", "error");
     }
   }
 
@@ -181,7 +368,7 @@ export function useCommands() {
     const dialog = useSession.getState().dialog;
     const trimmed = dialog?.name.trim() || "";
     if (!dialog || !trimmed) return;
-    if (trimmed === SINGLE_ARTIST_ALBUM_NAME) {
+    if (dialog.mode !== "createDoc" && trimmed === SINGLE_ARTIST_ALBUM_NAME) {
       pushToast("「单画师」为系统收藏夹名称", "warn");
       return;
     }
@@ -194,6 +381,37 @@ export function useCommands() {
       if (dialog.mode === "rename" && dialog.albumId) {
         await galleryApi.renameAlbum(dialog.albumId, trimmed);
         pushToast("已重命名", "ok");
+      } else if (dialog.mode === "createDoc" && dialog.albumId) {
+        const doc = await galleryApi.createDoc(dialog.albumId, trimmed, dialog.docType || "note", "");
+        session.closeDialog();
+        await refresh(dialog.albumId);
+        session.setOpenDocId(doc.id);
+        pushToast("已创建文档", "ok");
+        return;
+      } else if (dialog.mode === "createProject") {
+        const created = await galleryApi.createAlbum(trimmed, {
+          kind: "comicProject",
+          meta: {
+            description: dialog.description || "",
+            readingDirection: dialog.readingDirection || "rtl",
+          },
+          withTemplate: dialog.withTemplate ?? true,
+        });
+        session.closeDialog();
+        await refresh();
+        session.setAlbumExpanded(created.id, true);
+        session.setAlbumId(created.id);
+        session.setLayoutMode("icons");
+        pushToast("已创建漫画项目", "ok");
+        return;
+      } else if (dialog.mode === "createSubfolder" && dialog.parentId) {
+        const created = await galleryApi.createAlbum(trimmed, { parentId: dialog.parentId });
+        session.closeDialog();
+        await refresh();
+        session.setAlbumExpanded(dialog.parentId, true);
+        session.setAlbumId(created.id);
+        pushToast("已创建子目录", "ok");
+        return;
       } else {
         const created = await galleryApi.createAlbum(trimmed);
         pushToast("已创建收藏夹", "ok");
@@ -225,12 +443,24 @@ export function useCommands() {
     copyPrompt,
     generateFrom,
     moveOpenItem,
+    moveItemById,
+    moveItemsBatch,
     deleteOpenItem,
+    deleteItemsBatch,
+    renameItemById,
+    reorderAlbumItems,
     clearCurrentAlbum,
     deleteAlbumById,
+    moveAlbumTo,
+    updateAlbumMetaById,
+    saveDocById,
+    moveDocTo,
+    deleteDocById,
+    exportCurrentFolder,
     submitDialog,
     selectAlbum: (id: string) => useSession.getState().setAlbumId(id),
     openItemById: (id: string | null) => useSession.getState().setOpenId(id),
+    openDocById: (id: string | null) => useSession.getState().setOpenDocId(id),
     closeInspector: () => useSession.getState().setOpenId(null),
     pickFiles: () => document.getElementById("wb-file-input")?.click(),
   };

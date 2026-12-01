@@ -9,6 +9,7 @@ pub const SINGLE_ARTIST_KIND: &str = "singleArtist";
 pub const SINGLE_ARTIST_IMPORT_ERROR: &str = "「单画师」收藏夹只接受含单个画师串的测试图";
 pub const TEST_SET_ID_PREFIX: &str = "testset-";
 pub const TEST_SET_KIND: &str = "testSet";
+pub const COMIC_PROJECT_KIND: &str = "comicProject";
 
 static ARTIST_PREFIX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^artist\s*:\s*").unwrap());
 static WS_UNDERSCORE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[_\s]+").unwrap());
@@ -94,6 +95,25 @@ pub fn album_kind(album_id: &str, name: &str) -> Option<&'static str> {
         return Some(SINGLE_ARTIST_KIND);
     }
     None
+}
+
+pub fn resolve_album_kind(album_id: &str, name: &str, stored_kind: &str) -> Option<String> {
+    if let Some(sys) = album_kind(album_id, name) {
+        return Some(sys.to_string());
+    }
+    let trimmed = stored_kind.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn is_comic_project_album(album: Option<&Value>) -> bool {
+    album
+        .and_then(|a| a.get("kind"))
+        .and_then(|v| v.as_str())
+        == Some(COMIC_PROJECT_KIND)
 }
 
 fn kind_of(album: &Value) -> Option<&'static str> {

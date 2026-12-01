@@ -12,6 +12,7 @@ import {
 } from "@/data";
 import type { Character, GenderId, StudioForm } from "@/data/types";
 import { useAgentSharedStore, useAgentStore } from "./agentStore";
+import { useSession } from "./session";
 import { getSettings } from "./settingsStore";
 import { useStudioStore } from "./studioStore";
 import { useTabs } from "./tabs";
@@ -109,6 +110,15 @@ function resolveStudioTabId(
     return existing.id;
   }
   if (!openIfMissing) return null;
+
+  // 4. 当前没有生图室标签时，优先复用当前激活的常规标签切到生图室视图，避免凭空新开标签窗口
+  if (active && active.view !== "album" && active.view !== "web") {
+    if (focusTab) {
+      useSession.forTab(active.id).getState().setView("studio");
+    }
+    return active.id;
+  }
+
   return openTab("studio");
 }
 
@@ -262,8 +272,28 @@ export function useAgentBridge() {
           void qc.invalidateQueries({ queryKey: queryKeys.artistBasket });
         } else if (scope === "gallery") {
           void qc.invalidateQueries({ queryKey: queryKeys.albums });
+          void qc.invalidateQueries({ queryKey: queryKeys.itemsRoot });
+          void qc.invalidateQueries({ queryKey: queryKeys.docsRoot });
         }
       });
+      const u6 = await listen<{ sessionId?: string; status?: string; toolName?: string }>(
+        "agent://tool",
+        (e) => {
+          const name = e.payload?.toolName;
+          const status = e.payload?.status;
+          if (
+            status === "done" &&
+            (name === "GalleryProject" ||
+              name === "NovelAI" ||
+              name === "ComicTypeset" ||
+              name === "ImageOverlay")
+          ) {
+            void qc.invalidateQueries({ queryKey: queryKeys.albums });
+            void qc.invalidateQueries({ queryKey: queryKeys.itemsRoot });
+            void qc.invalidateQueries({ queryKey: queryKeys.docsRoot });
+          }
+        },
+      );
 
       if (cancelled) {
         u1();
@@ -271,8 +301,9 @@ export function useAgentBridge() {
         u3();
         u4();
         u5();
+        u6();
       } else {
-        unsubs.push(u1, u2, u3, u4, u5);
+        unsubs.push(u1, u2, u3, u4, u5, u6);
       }
     };
 

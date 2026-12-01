@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { galleryApi } from "@/api";
-import { isSingleArtistAlbum, queryKeys, splitSingleArtistSections } from "@/data";
+import { flattenAlbumTree, getAlbumPathLabel, isSingleArtistAlbum, queryKeys, splitSingleArtistSections } from "@/data";
 import type { SkinSlot } from "@/data";
 import { applyClick, applyContext, EMPTY_SELECTION, pickSelected, prune, selectAll, type Selection } from "@/data/historySelection";
 import type { Artwork } from "@/data/types";
@@ -20,7 +20,7 @@ function isTyping(target: EventTarget | null) {
 }
 
 export function ArtworkGrid() {
-  const { album, testSet, items, filtered, query } = useCollection();
+  const { album, albums, albumTree, testSet, items, filtered, query } = useCollection();
   const { layout, preset, redraw } = useTestRun();
   // 回调引用保持稳定，不让每张卡片的 memo 失效。
   const redrawRef = useRef(redraw);
@@ -98,7 +98,14 @@ export function ArtworkGrid() {
   const picked = useMemo(() => pickSelected(catalog, sel).map((c) => c.item), [catalog, sel]);
 
   const qc = useQueryClient();
-  const { generateFrom, copyArtists } = useCommands();
+  const { generateFrom, copyArtists, moveItemsBatch } = useCommands();
+  const moveTargets = useMemo(
+    () =>
+      flattenAlbumTree(albumTree).filter(
+        ({ album: a }) => a.id !== album?.id && !isSingleArtistAlbum(a),
+      ),
+    [albumTree, album?.id],
+  );
   const removeItems = useCallback(
     async (list: Artwork[]) => {
       if (!list.length) return;
@@ -197,6 +204,20 @@ export function ArtworkGrid() {
     group: 2,
     order: 0,
     build: ({ items: list }) => [
+      {
+        id: "move-batch",
+        label: list.length > 1 ? `移动选中的 ${list.length} 张到目录` : "移动到目录",
+        disabled: moveTargets.length === 0 || list.length === 0,
+        children: () =>
+          moveTargets.map(({ album: target }) => ({
+            id: `move-to-${target.id}`,
+            label: getAlbumPathLabel(albums, target.id),
+            onSelect: () => {
+              void moveItemsBatch(list.map((x) => x.id), target.id);
+              clearSel();
+            },
+          })),
+      },
       {
         id: "all",
         label: "全选",

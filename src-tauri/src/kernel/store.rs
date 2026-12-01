@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
 CREATE TABLE IF NOT EXISTS projections_albums (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    parent_id TEXT NOT NULL DEFAULT '',
+    album_kind TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
     created_at INTEGER NOT NULL,
     sort_order INTEGER NOT NULL,
     deleted INTEGER NOT NULL DEFAULT 0,
@@ -48,6 +51,7 @@ CREATE TABLE IF NOT EXISTS projections_artworks (
     id TEXT PRIMARY KEY,
     album_id TEXT NOT NULL,
     added_at INTEGER NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
     name TEXT NOT NULL,
     mime TEXT,
     size INTEGER,
@@ -64,6 +68,21 @@ CREATE TABLE IF NOT EXISTS projections_artworks (
 CREATE INDEX IF NOT EXISTS idx_artworks_album ON projections_artworks(album_id, deleted, added_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_artworks_album_hash
     ON projections_artworks(album_id, hash) WHERE deleted = 0;
+
+CREATE TABLE IF NOT EXISTS projections_gallery_docs (
+    id TEXT PRIMARY KEY,
+    album_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    doc_type TEXT NOT NULL DEFAULT 'note',
+    content TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_gallery_docs_album
+    ON projections_gallery_docs(album_id, deleted, sort_order);
 
 CREATE TABLE IF NOT EXISTS projections_jobs (
     id TEXT PRIMARY KEY,
@@ -163,17 +182,19 @@ CREATE INDEX IF NOT EXISTS idx_blob_refs_owner ON projections_blob_refs(owner);
 "#;
 
 /// 以聚合 id 为主键的投影表：清除聚合时直接删对应的行。
-pub const AGGREGATE_TABLES: [&str; 5] = [
+pub const AGGREGATE_TABLES: [&str; 6] = [
     "projections_albums",
     "projections_artworks",
+    "projections_gallery_docs",
     "projections_jobs",
     "projections_param_sets",
     "projections_lottery_batches",
 ];
 
-pub const PROJECTION_TABLES: [&str; 12] = [
+pub const PROJECTION_TABLES: [&str; 13] = [
     "projections_albums",
     "projections_artworks",
+    "projections_gallery_docs",
     "projections_jobs",
     "projections_param_sets",
     "projections_lottery_batches",
@@ -200,6 +221,54 @@ pub fn open_connection(db_path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, alter_sql: &str) -> Res<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut exists = false;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for name in rows {
+        if name? == column {
+            exists = true;
+            break;
+        }
+    }
+    if !exists {
+        conn.execute(alter_sql, [])?;
+    }
+    Ok(())
+}
+
+fn migrate_projection_columns(conn: &Connection) -> Res<()> {
+    ensure_column(
+        conn,
+        "projections_albums",
+        "parent_id",
+        "ALTER TABLE projections_albums ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "projections_albums",
+        "album_kind",
+        "ALTER TABLE projections_albums ADD COLUMN album_kind TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "projections_albums",
+        "meta_json",
+        "ALTER TABLE projections_albums ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'",
+    )?;
+    ensure_column(
+        conn,
+        "projections_artworks",
+        "sort_order",
+        "ALTER TABLE projections_artworks ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_albums_parent ON projections_albums(parent_id, deleted, sort_order)",
+        [],
+    )?;
+    Ok(())
+}
+
 impl EventStore {
     pub fn open(db_path: &Path) -> Res<Self> {
         if let Some(parent) = db_path.parent() {
@@ -207,6 +276,7 @@ impl EventStore {
         }
         let conn = open_connection(db_path)?;
         conn.execute_batch(SCHEMA)?;
+        migrate_projection_columns(&conn)?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         Ok(EventStore {
             db_path: db_path.to_path_buf(),

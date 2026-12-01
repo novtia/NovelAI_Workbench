@@ -1,14 +1,20 @@
 import { galleryApi } from "@/api";
 import { EMPTY_HISTORY_FILTER, type HistoryFilter } from "@/data/historyFilter";
+import type { GalleryDocType, GalleryIconSize, GalleryLayoutMode, ReadingDirection } from "@/data/types";
 import { createTabScopedStore, activeTab } from "./scoped";
 import { tabView, useTabs, type ViewId } from "./tabs";
 
 export type { ViewId } from "./tabs";
 export type { OverlayCopy, ImportProgress } from "./uiStore";
 export type AlbumDialogState = {
-  mode: "create" | "rename";
+  mode: "create" | "createProject" | "createSubfolder" | "createDoc" | "rename";
   albumId?: string;
+  parentId?: string;
   name: string;
+  description?: string;
+  readingDirection?: ReadingDirection;
+  withTemplate?: boolean;
+  docType?: GalleryDocType;
 };
 
 type Selection = { albumId: string; testSetId: string; testPresetId: string };
@@ -21,6 +27,11 @@ type SessionState = {
   /** 已从后端读到持久化的选择；在这之前不要自动选默认收藏夹，也不要写回。 */
   selectionReady: boolean;
   openId: string | null;
+  openDocId: string | null;
+  layoutMode: GalleryLayoutMode;
+  iconSize: GalleryIconSize;
+  expandedAlbums: Record<string, boolean>;
+  selectedItemIds: string[];
   /** 画师串抽屉是否打开，只放内存，刷新后默认关闭。 */
   basketOpen: boolean;
   query: string;
@@ -32,14 +43,26 @@ type SessionState = {
   setTestPresetId: (id: string) => void;
   hydrateSelection: (sel: Selection) => void;
   setOpenId: (id: string | null) => void;
+  setOpenDocId: (id: string | null) => void;
+  setLayoutMode: (mode: GalleryLayoutMode) => void;
+  setIconSize: (size: GalleryIconSize) => void;
+  toggleAlbumExpanded: (id: string) => void;
+  setAlbumExpanded: (id: string, open: boolean) => void;
+  setSelectedItemIds: (ids: string[]) => void;
+  toggleSelectedItemId: (id: string) => void;
+  clearSelectedItems: () => void;
   setBasketOpen: (open: boolean) => void;
   toggleBasket: () => void;
   setQuery: (query: string) => void;
   setHistoryFilter: (filter: HistoryFilter) => void;
   resetHistoryFilter: () => void;
   openCreateDialog: () => void;
+  openCreateProjectDialog: () => void;
+  openCreateSubfolderDialog: (parentId: string) => void;
+  openCreateDocDialog: (albumId: string, docType?: GalleryDocType) => void;
   openRenameDialog: (albumId: string, name: string) => void;
   setDialogName: (name: string) => void;
+  setDialogPatch: (patch: Partial<AlbumDialogState>) => void;
   closeDialog: () => void;
 };
 
@@ -62,6 +85,11 @@ export const useSession = createTabScopedStore<SessionState>((tabId) => (set, ge
   testPresetId: lastSelection?.testPresetId ?? "",
   selectionReady: lastSelection != null,
   openId: null,
+  openDocId: null,
+  layoutMode: "grid",
+  iconSize: "lg",
+  expandedAlbums: {},
+  selectedItemIds: [],
   basketOpen: false,
   query: "",
   historyFilter: EMPTY_HISTORY_FILTER,
@@ -80,7 +108,7 @@ export const useSession = createTabScopedStore<SessionState>((tabId) => (set, ge
     // 测试集选择原样保留（也一起存进数据库）：从单画师切到别的收藏夹再切回来，还是原来那个测试集。
     // 只有停在「单画师」收藏夹时它才生效，见 activeTestSetId。
     const s = get();
-    set({ albumId, openId: null });
+    set({ albumId, openId: null, openDocId: null, selectedItemIds: [] });
     persistSelection(s.selectionReady, albumId, s.testSetId, s.testPresetId);
   },
   setTestSetId: (testSetId) => {
@@ -93,14 +121,50 @@ export const useSession = createTabScopedStore<SessionState>((tabId) => (set, ge
     const s = get();
     persistSelection(s.selectionReady, s.albumId, s.testSetId, testPresetId);
   },
-  setOpenId: (openId) => set({ openId }),
+  setOpenId: (openId) => set({ openId, ...(openId ? { openDocId: null } : {}) }),
+  setOpenDocId: (openDocId) => set({ openDocId, ...(openDocId ? { openId: null } : {}) }),
+  setLayoutMode: (layoutMode) => set({ layoutMode }),
+  setIconSize: (iconSize) => set({ iconSize }),
+  toggleAlbumExpanded: (id) =>
+    set((s) => ({
+      expandedAlbums: {
+        ...s.expandedAlbums,
+        [id]: s.expandedAlbums[id] === false ? true : !(s.expandedAlbums[id] ?? true),
+      },
+    })),
+  setAlbumExpanded: (id, open) =>
+    set((s) => ({ expandedAlbums: { ...s.expandedAlbums, [id]: open } })),
+  setSelectedItemIds: (selectedItemIds) => set({ selectedItemIds }),
+  toggleSelectedItemId: (id) =>
+    set((s) => ({
+      selectedItemIds: s.selectedItemIds.includes(id)
+        ? s.selectedItemIds.filter((x) => x !== id)
+        : [...s.selectedItemIds, id],
+    })),
+  clearSelectedItems: () => set({ selectedItemIds: [] }),
   setBasketOpen: (basketOpen) => set({ basketOpen }),
   toggleBasket: () => set((s) => ({ basketOpen: !s.basketOpen })),
   setQuery: (query) => set({ query }),
   setHistoryFilter: (historyFilter) => set({ historyFilter }),
   resetHistoryFilter: () => set({ historyFilter: EMPTY_HISTORY_FILTER }),
   openCreateDialog: () => set({ dialog: { mode: "create", name: "" } }),
+  openCreateProjectDialog: () =>
+    set({
+      dialog: {
+        mode: "createProject",
+        name: "",
+        description: "",
+        readingDirection: "rtl",
+        withTemplate: true,
+      },
+    }),
+  openCreateSubfolderDialog: (parentId) =>
+    set({ dialog: { mode: "createSubfolder", parentId, name: "" } }),
+  openCreateDocDialog: (albumId, docType = "script") =>
+    set({ dialog: { mode: "createDoc", albumId, name: "", docType } }),
   openRenameDialog: (albumId, name) => set({ dialog: { mode: "rename", albumId, name } }),
   setDialogName: (name) => set((s) => (s.dialog ? { dialog: { ...s.dialog, name } } : s)),
+  setDialogPatch: (patch) =>
+    set((s) => (s.dialog ? { dialog: { ...s.dialog, ...patch } } : s)),
   closeDialog: () => set({ dialog: null }),
 }));

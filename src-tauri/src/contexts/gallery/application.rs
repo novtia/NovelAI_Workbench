@@ -1,11 +1,13 @@
-use super::domain::{Album, ArtistBasket, Artwork, GalleryView, ARTIST_BASKET_ID, GALLERY_VIEW_ID};
-use super::projectors::{album_row, artwork_row};
-use super::rules::{
-    is_single_artist_album, is_test_set_album, is_test_set_id, unique_artist_keys,
-    SINGLE_ARTIST_ALBUM_ID, SINGLE_ARTIST_ALBUM_NAME, SINGLE_ARTIST_IMPORT_ERROR,
-    TEST_SET_ID_PREFIX,
+use super::domain::{
+    Album, ArtistBasket, Artwork, GalleryDoc, GalleryView, ARTIST_BASKET_ID, GALLERY_VIEW_ID,
 };
-use crate::kernel::blobs::{gallery_target, png_size, sniff_mime, Bucket, Slot};
+use super::projectors::{album_row, artwork_row, doc_row};
+use super::rules::{
+    extract_artists, is_single_artist_album, is_test_set_album, is_test_set_id, unique_artist_keys,
+    COMIC_PROJECT_KIND, SINGLE_ARTIST_ALBUM_ID, SINGLE_ARTIST_ALBUM_NAME,
+    SINGLE_ARTIST_IMPORT_ERROR, TEST_SET_ID_PREFIX,
+};
+use crate::kernel::blobs::{file_ext, gallery_target, png_size, sniff_mime, Bucket, Slot};
 use crate::kernel::bus::Kernel;
 use crate::kernel::clock::{new_id, now_ms};
 use crate::kernel::hashes::sha256_bytes;
@@ -40,7 +42,10 @@ impl GalleryService {
 
     pub fn list_albums(&self, include_deleted: bool) -> Res<Vec<Value>> {
         let mut sql = String::from(
-            "SELECT a.*, (SELECT COUNT(*) FROM projections_artworks i WHERE i.album_id = a.id AND i.deleted = 0) AS count
+            "SELECT a.*,
+                (SELECT COUNT(*) FROM projections_artworks i WHERE i.album_id = a.id AND i.deleted = 0) AS count,
+                (SELECT COUNT(*) FROM projections_gallery_docs d WHERE d.album_id = a.id AND d.deleted = 0) AS doc_count,
+                (SELECT COUNT(*) FROM projections_albums c WHERE c.parent_id = a.id AND c.deleted = 0) AS child_count
              FROM projections_albums a",
         );
         if !include_deleted {
@@ -59,8 +64,16 @@ impl GalleryService {
 
     pub fn get_album(&self, album_id: &str) -> Res<Option<Value>> {
         let conn = self.k.store.connect()?;
-        let mut stmt = conn.prepare("SELECT * FROM projections_albums WHERE id=?1")?;
-        let mut rows = stmt.query_map(params![album_id], |r| album_row(r, None))?;
+        let mut stmt = conn.prepare(
+            "SELECT a.*,
+                (SELECT COUNT(*) FROM projections_artworks i WHERE i.album_id = a.id AND i.deleted = 0) AS count,
+                (SELECT COUNT(*) FROM projections_gallery_docs d WHERE d.album_id = a.id AND d.deleted = 0) AS doc_count,
+                (SELECT COUNT(*) FROM projections_albums c WHERE c.parent_id = a.id AND c.deleted = 0) AS child_count
+             FROM projections_albums a WHERE a.id=?1",
+        )?;
+        let mut rows = stmt.query_map(params![album_id], |r| {
+            album_row(r, Some(r.get::<_, i64>("count")?))
+        })?;
         match rows.next() {
             Some(r) => Ok(Some(r?)),
             None => Ok(None),
@@ -70,7 +83,7 @@ impl GalleryService {
     pub fn active_album_count(&self) -> Res<i64> {
         let conn = self.k.store.connect()?;
         Ok(conn.query_row(
-            "SELECT COUNT(*) FROM projections_albums WHERE deleted=0 AND id NOT LIKE ?1",
+            "SELECT COUNT(*) FROM projections_albums WHERE deleted=0 AND parent_id='' AND id NOT LIKE ?1",
             params![format!("{TEST_SET_ID_PREFIX}%")],
             |r| r.get(0),
         )?)
@@ -228,7 +241,23 @@ impl GalleryService {
         system: bool,
         test_set: bool,
     ) -> Res<Value> {
+        self.create_album_ex(name, "", "", json!({}), album_id, system, test_set)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_album_ex(
+        &self,
+        name: &str,
+        parent_id: &str,
+        album_kind: &str,
+        meta: Value,
+        album_id: Option<&str>,
+        system: bool,
+        test_set: bool,
+    ) -> Res<Value> {
         let name = name.trim();
+        let parent_id = parent_id.trim();
+        let album_kind = album_kind.trim();
         let album_id = match album_id {
             Some(id) if !id.is_empty() => id.to_string(),
             _ => new_id(),
@@ -246,9 +275,24 @@ impl GalleryService {
         if reserved && self.find_single_artist_album(false)?.is_some() {
             return Err(DomainError::conflict("「单画师」收藏夹已存在"));
         }
+        if !parent_id.is_empty() {
+            if parent_id == album_id {
+                return Err(DomainError::bad("目录不能以自身为父目录"));
+            }
+            let parent = self
+                .get_album(parent_id)?
+                .filter(|p| !p["deleted"].as_bool().unwrap_or(false))
+                .ok_or_else(|| DomainError::not_found("父目录不存在"))?;
+            if is_single_artist_album(Some(&parent)) || is_test_set_album(Some(&parent)) {
+                return Err(DomainError::bad("「单画师」与测试集不支持创建子目录"));
+            }
+            if album_kind == COMIC_PROJECT_KIND {
+                return Err(DomainError::bad("漫画项目必须位于顶层目录"));
+            }
+        }
         let created = now_ms();
         let mut album: Album = self.k.load(&album_id)?;
-        album.register(name, created, created, None)?;
+        album.register_with_meta(name, parent_id, album_kind, meta, created, created, None)?;
         self.k.commit(
             &mut album,
             Some(&format!("album.register:{album_id}:{created}")),
@@ -258,6 +302,152 @@ impl GalleryService {
             .ok_or_else(|| DomainError::internal("创建失败"))?;
         found["count"] = json!(0);
         Ok(found)
+    }
+
+    pub fn create_comic_project(
+        &self,
+        name: &str,
+        description: &str,
+        reading_direction: &str,
+        with_template: bool,
+    ) -> Res<Value> {
+        let dir = match reading_direction.trim().to_ascii_lowercase().as_str() {
+            "ltr" => "ltr",
+            "webtoon" => "webtoon",
+            _ => "rtl",
+        };
+        let meta = json!({
+            "description": take_chars(description.trim(), 500),
+            "readingDirection": dir,
+        });
+        let project =
+            self.create_album_ex(name, "", COMIC_PROJECT_KIND, meta, None, false, false)?;
+        let project_id = project["id"].as_str().unwrap_or("").to_string();
+        let mut folders = Map::new();
+        if with_template && !project_id.is_empty() {
+            let chars = self.create_album_ex("角色设定", &project_id, "", json!({}), None, false, false)?;
+            let scripts = self.create_album_ex("脚本分镜", &project_id, "", json!({}), None, false, false)?;
+            let ch1 = self.create_album_ex("第01话", &project_id, "", json!({}), None, false, false)?;
+            let ch1_id = ch1["id"].as_str().unwrap_or("").to_string();
+            let raw = self.create_album_ex("原图", &ch1_id, "", json!({}), None, false, false)?;
+            let typeset = self.create_album_ex("嵌字成图", &ch1_id, "", json!({}), None, false, false)?;
+            folders.insert("characters".into(), chars);
+            folders.insert("scripts".into(), scripts);
+            folders.insert("chapter01".into(), ch1);
+            folders.insert("chapter01Raw".into(), raw);
+            folders.insert("chapter01Typeset".into(), typeset);
+        }
+        let refreshed = self.get_album(&project_id)?.unwrap_or(project);
+        Ok(json!({
+            "album": refreshed,
+            "folders": folders,
+        }))
+    }
+
+    pub fn move_album(
+        &self,
+        album_id: &str,
+        new_parent_id: &str,
+        sort_order: Option<i64>,
+    ) -> Res<Value> {
+        let current = self
+            .get_album(album_id)?
+            .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+            .ok_or_else(|| DomainError::not_found("目录不存在"))?;
+        if is_single_artist_album(Some(&current)) || is_test_set_album(Some(&current)) {
+            return Err(DomainError::bad("系统收藏夹不可移动"));
+        }
+        let target_parent = new_parent_id.trim();
+        if !target_parent.is_empty() {
+            if target_parent == album_id {
+                return Err(DomainError::bad("不能将目录移动到自身内部"));
+            }
+            if current["kind"].as_str() == Some(COMIC_PROJECT_KIND) {
+                return Err(DomainError::bad("漫画项目根目录不可移入其他目录"));
+            }
+            let parent = self
+                .get_album(target_parent)?
+                .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+                .ok_or_else(|| DomainError::not_found("目标父目录不存在"))?;
+            if is_single_artist_album(Some(&parent)) || is_test_set_album(Some(&parent)) {
+                return Err(DomainError::bad("不能移入「单画师」或测试集"));
+            }
+            // 祖先环检测：从 target_parent 一路向上检查，确保不会遇到 album_id
+            let mut cursor = parent["parentId"].as_str().unwrap_or("").to_string();
+            let mut hops = 0usize;
+            while !cursor.is_empty() && hops < 64 {
+                if cursor == album_id {
+                    return Err(DomainError::bad("不能将目录移动到自身的子目录中"));
+                }
+                cursor = self
+                    .get_album(&cursor)?
+                    .and_then(|a| a["parentId"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                hops += 1;
+            }
+        }
+        let mut album: Album = self.k.load(album_id)?;
+        album.move_to(target_parent, sort_order)?;
+        self.k.commit(&mut album, None)?;
+        self.get_album(album_id)?
+            .ok_or_else(|| DomainError::not_found("目录不存在"))
+    }
+
+    pub fn update_album_meta(
+        &self,
+        album_id: &str,
+        album_kind: Option<&str>,
+        meta: Option<Value>,
+    ) -> Res<Value> {
+        let current = self
+            .get_album(album_id)?
+            .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+            .ok_or_else(|| DomainError::not_found("目录不存在"))?;
+        if is_single_artist_album(Some(&current)) || is_test_set_album(Some(&current)) {
+            return Err(DomainError::bad("系统收藏夹不可修改项目属性"));
+        }
+        if let Some(k) = album_kind {
+            if k.trim() == COMIC_PROJECT_KIND
+                && !current["parentId"].as_str().unwrap_or("").is_empty()
+            {
+                return Err(DomainError::bad("仅顶层目录可标记为漫画项目"));
+            }
+        }
+        let merged_meta = match meta {
+            Some(Value::Object(patch)) => {
+                let mut base = current["meta"].as_object().cloned().unwrap_or_default();
+                for (k, v) in patch {
+                    base.insert(k, v);
+                }
+                Some(Value::Object(base))
+            }
+            _ => None,
+        };
+        let mut album: Album = self.k.load(album_id)?;
+        album.update_meta(album_kind, merged_meta)?;
+        self.k.commit(&mut album, None)?;
+        self.get_album(album_id)?
+            .ok_or_else(|| DomainError::not_found("目录不存在"))
+    }
+
+    fn collect_descendant_album_ids(&self, root_id: &str) -> Res<Vec<String>> {
+        let all = self.list_albums(true)?;
+        let mut out = vec![root_id.to_string()];
+        let mut idx = 0;
+        while idx < out.len() {
+            let cur = out[idx].clone();
+            idx += 1;
+            for a in &all {
+                if a["parentId"].as_str() == Some(cur.as_str()) {
+                    if let Some(cid) = a["id"].as_str() {
+                        if !out.iter().any(|x| x == cid) {
+                            out.push(cid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn rename_album(&self, album_id: &str, name: &str) -> Res<Value> {
@@ -288,19 +478,30 @@ impl GalleryService {
         if is_single_artist_album(current.as_ref()) {
             return Err(DomainError::bad("系统收藏夹不可删除"));
         }
-        if !is_test_set_album(current.as_ref()) && self.active_album_count()? <= 1 {
-            return Err(DomainError::bad("至少保留一个收藏夹"));
+        let is_root = current
+            .as_ref()
+            .and_then(|c| c["parentId"].as_str())
+            .unwrap_or("")
+            .is_empty();
+        if is_root && !is_test_set_album(current.as_ref()) && self.active_album_count()? <= 1 {
+            return Err(DomainError::bad("至少保留一个顶层收藏夹"));
         }
+        let all_ids = self.collect_descendant_album_ids(album_id)?;
         let mut plan = Purge::default();
-        plan.drop_aggregate(album_id);
         {
             let conn = self.k.store.connect()?;
-            for deleted in [false, true] {
-                for id in self.item_ids(album_id, deleted)? {
-                    plan.drop_aggregate(&id);
+            for aid in &all_ids {
+                plan.drop_aggregate(aid);
+                for deleted in [false, true] {
+                    for id in self.item_ids(aid, deleted)? {
+                        plan.drop_aggregate(&id);
+                    }
+                    for did in self.doc_ids(aid, deleted)? {
+                        plan.drop_aggregate(&did);
+                    }
                 }
+                self.plan_jobs_for_album(&conn, aid, &mut plan)?;
             }
-            self.plan_jobs_for_album(&conn, album_id, &mut plan)?;
         }
         self.k.purge(&plan)?;
         self.k.blobs.prune_dirs();
@@ -332,10 +533,10 @@ impl GalleryService {
         if !include_deleted {
             sql.push_str(" AND deleted=0");
         }
-        sql.push_str(if sort == "added_asc" {
-            " ORDER BY added_at ASC, id ASC"
-        } else {
-            " ORDER BY added_at DESC, id DESC"
+        sql.push_str(match sort {
+            "added_asc" => " ORDER BY added_at ASC, id ASC",
+            "manual" => " ORDER BY sort_order ASC, added_at ASC, id ASC",
+            _ => " ORDER BY added_at DESC, id DESC",
         });
         let conn = self.k.store.connect()?;
         let mut out = Vec::new();
@@ -345,13 +546,17 @@ impl GalleryService {
             let rows =
                 stmt.query_map(params![album_id, limit.max(0), offset.max(0)], artwork_row)?;
             for r in rows {
-                out.push(r?);
+                let mut item = r?;
+                Self::hydrate_item_params(&conn, &mut item);
+                out.push(item);
             }
         } else {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![album_id], artwork_row)?;
             for r in rows {
-                out.push(r?);
+                let mut item = r?;
+                Self::hydrate_item_params(&conn, &mut item);
+                out.push(item);
             }
         }
         Ok(out)
@@ -363,14 +568,103 @@ impl GalleryService {
         let mut rows = stmt.query_map(params![item_id], artwork_row)?;
         match rows.next() {
             Some(r) => {
-                let item = r?;
+                let mut item = r?;
                 if item["deleted"].as_bool().unwrap_or(false) && !include_deleted {
                     return Ok(None);
                 }
+                Self::hydrate_item_params(&conn, &mut item);
                 Ok(Some(item))
             }
             None => Ok(None),
         }
+    }
+
+    /// 按图片 blob 哈希从已完成生图记录 `projections_jobs` 回查完整生成参数（含模型、采样器、种子、提示词与角色槽）。
+    fn lookup_job_params(conn: &rusqlite::Connection, blob_hash: &str) -> Option<Map<String, Value>> {
+        let clean = blob_hash.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return None;
+        }
+        let pattern = format!("%{clean}%");
+        let (raw_meta, raw_items): (String, String) = conn
+            .query_row(
+                "SELECT meta_json, items_json FROM projections_jobs
+                 WHERE status='done' AND items_json LIKE ?1
+                 ORDER BY created_at DESC LIMIT 1",
+                [pattern],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let mut params_obj = match serde_json::from_str::<Value>(&raw_meta).ok()? {
+            Value::Object(map) if !map.is_empty() => map,
+            _ => return None,
+        };
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw_items) {
+            if let Some(matched) = items.iter().find(|it| {
+                it["blobHash"]
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case(&clean))
+                    .unwrap_or(false)
+            }) {
+                if matched.get("seed").is_some_and(|v| !v.is_null()) {
+                    params_obj.insert("seed".into(), matched["seed"].clone());
+                }
+                if params_obj.get("width").is_none_or(|v| v.is_null())
+                    && matched.get("width").is_some_and(|v| !v.is_null())
+                {
+                    params_obj.insert("width".into(), matched["width"].clone());
+                }
+                if params_obj.get("height").is_none_or(|v| v.is_null())
+                    && matched.get("height").is_some_and(|v| !v.is_null())
+                {
+                    params_obj.insert("height".into(), matched["height"].clone());
+                }
+            }
+        }
+        if !truthy(params_obj.get("source").unwrap_or(&Value::Null)) {
+            params_obj.insert("source".into(), json!("nai-v5"));
+        }
+        Some(params_obj)
+    }
+
+    /// 当已入库的图片缺少 `params`（例如早期由工具归档的 Blob）时，按 `hash` 从生图历史兜底补齐展示参数。
+    fn hydrate_item_params(conn: &rusqlite::Connection, item: &mut Value) {
+        let has_params = item
+            .get("params")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        if has_params {
+            return;
+        }
+        let hash = item
+            .get("hash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(params_obj) = Self::lookup_job_params(conn, &hash) else {
+            return;
+        };
+        let prompt = params_obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (artists, chain) = extract_artists(prompt);
+        let artists_empty = item
+            .get("artists")
+            .and_then(Value::as_array)
+            .is_none_or(|a| a.is_empty());
+        if artists_empty && !artists.is_empty() {
+            item["artists"] = json!(artists);
+        }
+        if item
+            .get("artistLine")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+            && !chain.is_empty()
+        {
+            item["artistLine"] = json!(chain);
+        }
+        item["params"] = Value::Object(params_obj);
     }
 
     pub fn has_hash(&self, album_id: &str, digest: &str) -> Res<bool> {
@@ -530,6 +824,447 @@ impl GalleryService {
         }
         self.get_item(item_id, false)?
             .ok_or_else(|| DomainError::not_found("图片不存在"))
+    }
+
+    pub fn rename_item(&self, item_id: &str, name: &str) -> Res<Value> {
+        let mut art: Artwork = self.k.load(item_id)?;
+        art.rename(name)?;
+        self.k.commit(&mut art, None)?;
+        self.get_item(item_id, false)?
+            .ok_or_else(|| DomainError::not_found("图片不存在"))
+    }
+
+    pub fn reorder_items(&self, album_id: &str, ordered_ids: &[String]) -> Res<Vec<Value>> {
+        let _ = self
+            .get_album(album_id)?
+            .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+            .ok_or_else(|| DomainError::not_found("目录不存在"))?;
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            let Some(item) = self.get_item(id, false)? else {
+                continue;
+            };
+            if item["albumId"].as_str() != Some(album_id) {
+                continue;
+            }
+            let mut art: Artwork = self.k.load(id)?;
+            art.set_order((idx as i64 + 1) * 1000)?;
+            self.k.commit(&mut art, None)?;
+        }
+        self.list_items(album_id, false, None, 0, "manual")
+    }
+
+    /// 将工作台 Blob 库中已存在的图片（如生图/嵌字/修补成图）直接归档至指定目录。
+    pub fn import_existing_blob(
+        &self,
+        album_id: &str,
+        blob_hash: &str,
+        name: Option<&str>,
+        meta_override: Option<Value>,
+    ) -> Res<Value> {
+        let clean_hash = blob_hash
+            .trim()
+            .trim_start_matches("wb://")
+            .trim_start_matches("/api/blobs/")
+            .trim_start_matches("api/blobs/")
+            .to_ascii_lowercase();
+        let bytes = self
+            .k
+            .blobs
+            .get(&clean_hash)
+            .ok_or_else(|| DomainError::not_found("工作台图片 Blob 不存在"))?;
+        let mut meta = meta_override
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        let has_params = meta
+            .get("params")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        if !has_params {
+            if let Ok(conn) = self.k.store.connect() {
+                if let Some(params_obj) = Self::lookup_job_params(&conn, &clean_hash) {
+                    let prompt = params_obj
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let (artists, chain) = extract_artists(prompt);
+                    if !meta.get("artists").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                        && !artists.is_empty()
+                    {
+                        meta["artists"] = json!(artists);
+                    }
+                    if !truthy(get(&meta, "artistLine")) && !chain.is_empty() {
+                        meta["artistLine"] = json!(chain);
+                    }
+                    if !has_value(&meta, "width") && params_obj.get("width").is_some_and(|v| !v.is_null()) {
+                        meta["width"] = params_obj["width"].clone();
+                    }
+                    if !has_value(&meta, "height") && params_obj.get("height").is_some_and(|v| !v.is_null()) {
+                        meta["height"] = params_obj["height"].clone();
+                    }
+                    meta["params"] = Value::Object(params_obj);
+                }
+            }
+        }
+        let ext = file_ext(&bytes);
+        let final_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.contains('.') {
+                    s.to_string()
+                } else {
+                    format!("{s}.{ext}")
+                }
+            })
+            .unwrap_or_else(|| format!("{}.{ext}", &clean_hash[..clean_hash.len().min(12)]));
+        meta["name"] = json!(final_name);
+        if self.has_hash(album_id, &clean_hash)? {
+            let items = self.list_items(album_id, false, None, 0, "manual")?;
+            if let Some(existing) = items
+                .into_iter()
+                .find(|it| it["hash"].as_str() == Some(clean_hash.as_str()))
+            {
+                return Ok(existing);
+            }
+        }
+        self.import_bytes(
+            album_id,
+            &bytes,
+            &meta,
+            ImportOptions {
+                thumb: None,
+                command_id: None,
+                item_id: None,
+            },
+        )
+    }
+
+    // ---------- 项目文本文档 ----------
+
+    pub fn list_docs(&self, album_id: &str) -> Res<Vec<Value>> {
+        let _ = self
+            .get_album(album_id)?
+            .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+            .ok_or_else(|| DomainError::not_found("目录不存在"))?;
+        let conn = self.k.store.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM projections_gallery_docs
+             WHERE album_id=?1 AND deleted=0
+             ORDER BY sort_order ASC, updated_at DESC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![album_id], doc_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_doc(&self, doc_id: &str) -> Res<Option<Value>> {
+        let conn = self.k.store.connect()?;
+        let mut stmt = conn.prepare("SELECT * FROM projections_gallery_docs WHERE id=?1")?;
+        let mut rows = stmt.query_map(params![doc_id], doc_row)?;
+        match rows.next() {
+            Some(r) => {
+                let d = r?;
+                if d["deleted"].as_bool().unwrap_or(false) {
+                    Ok(None)
+                } else {
+                    Ok(Some(d))
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn create_doc(
+        &self,
+        album_id: &str,
+        name: &str,
+        doc_type: &str,
+        content: &str,
+    ) -> Res<Value> {
+        let album = self
+            .get_album(album_id)?
+            .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+            .ok_or_else(|| DomainError::not_found("目录不存在"))?;
+        if is_single_artist_album(Some(&album)) || is_test_set_album(Some(&album)) {
+            return Err(DomainError::bad("「单画师」与测试集不支持新建文本文档"));
+        }
+        let doc_id = format!("doc_{}", new_id());
+        let now = now_ms();
+        let mut doc: GalleryDoc = self.k.load(&doc_id)?;
+        doc.create_doc(album_id, name, doc_type, content, now, now)?;
+        self.k.commit(&mut doc, None)?;
+        self.get_doc(&doc_id)?
+            .ok_or_else(|| DomainError::internal("文档创建失败"))
+    }
+
+    pub fn update_doc(
+        &self,
+        doc_id: &str,
+        name: Option<&str>,
+        doc_type: Option<&str>,
+        content: Option<&str>,
+    ) -> Res<Value> {
+        let mut doc: GalleryDoc = self.k.load(doc_id)?;
+        doc.update(name, doc_type, content, now_ms())?;
+        self.k.commit(&mut doc, None)?;
+        self.get_doc(doc_id)?
+            .ok_or_else(|| DomainError::not_found("文档不存在"))
+    }
+
+    pub fn move_doc(&self, doc_id: &str, target_album_id: &str) -> Res<Value> {
+        let album = self
+            .get_album(target_album_id)?
+            .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+            .ok_or_else(|| DomainError::not_found("目标目录不存在"))?;
+        if is_single_artist_album(Some(&album)) || is_test_set_album(Some(&album)) {
+            return Err(DomainError::bad("不能将文档移入「单画师」或测试集"));
+        }
+        let mut doc: GalleryDoc = self.k.load(doc_id)?;
+        doc.move_to(target_album_id, now_ms())?;
+        self.k.commit(&mut doc, None)?;
+        self.get_doc(doc_id)?
+            .ok_or_else(|| DomainError::not_found("文档不存在"))
+    }
+
+    pub fn delete_doc(&self, doc_id: &str) -> Res<()> {
+        let mut doc: GalleryDoc = self.k.load(doc_id)?;
+        doc.delete()?;
+        self.k.commit(&mut doc, None)?;
+        Ok(())
+    }
+
+    /// 构建目录树 JSON（含图片数与文档摘要），供前端与 Agent 复用。
+    pub fn get_album_tree(&self, root_id: Option<&str>) -> Res<Value> {
+        let albums: Vec<Value> = self
+            .list_albums(false)?
+            .into_iter()
+            .filter(|a| !is_test_set_album(Some(a)))
+            .collect();
+        let build_node = |id: &str, all: &[Value]| -> Res<Value> {
+            fn recur(
+                svc: &GalleryService,
+                id: &str,
+                all: &[Value],
+                depth: usize,
+            ) -> Res<Value> {
+                let Some(a) = all.iter().find(|x| x["id"].as_str() == Some(id)) else {
+                    return Ok(Value::Null);
+                };
+                let docs: Vec<Value> = svc
+                    .list_docs(id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| {
+                        json!({
+                            "id": d["id"],
+                            "name": d["name"],
+                            "docType": d["docType"],
+                            "updatedAt": d["updatedAt"],
+                        })
+                    })
+                    .collect();
+                let mut children = Vec::new();
+                if depth < 16 {
+                    for child in all {
+                        if child["parentId"].as_str() == Some(id) {
+                            if let Some(cid) = child["id"].as_str() {
+                                let node = recur(svc, cid, all, depth + 1)?;
+                                if !node.is_null() {
+                                    children.push(node);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(json!({
+                    "id": a["id"],
+                    "name": a["name"],
+                    "parentId": a["parentId"],
+                    "kind": a.get("kind").cloned().unwrap_or(Value::Null),
+                    "meta": a.get("meta").cloned().unwrap_or_else(|| json!({})),
+                    "imageCount": a["count"],
+                    "docCount": docs.len(),
+                    "docs": docs,
+                    "children": children,
+                }))
+            }
+            recur(self, id, all, 0)
+        };
+        if let Some(rid) = root_id.filter(|s| !s.trim().is_empty()) {
+            let node = build_node(rid.trim(), &albums)?;
+            if node.is_null() {
+                return Err(DomainError::not_found("指定项目或目录不存在"));
+            }
+            return Ok(node);
+        }
+        let mut roots = Vec::new();
+        for a in &albums {
+            if a["parentId"].as_str().unwrap_or("").is_empty() {
+                if let Some(id) = a["id"].as_str() {
+                    let node = build_node(id, &albums)?;
+                    if !node.is_null() {
+                        roots.push(node);
+                    }
+                }
+            }
+        }
+        Ok(json!({ "roots": roots }))
+    }
+
+    /// 将目录（可选递归子目录）中的图片与文本文档按页序批量导出到本地磁盘文件夹。
+    pub fn export_folder_to_disk(
+        &self,
+        album_id: &str,
+        dest_root: &std::path::Path,
+        recursive: bool,
+        number_pages: bool,
+    ) -> Res<Value> {
+        let root_album = self
+            .get_album(album_id)?
+            .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+            .ok_or_else(|| DomainError::not_found("目录不存在"))?;
+        let sanitize = |raw: &str, fallback: &str| -> String {
+            let cleaned: String = raw
+                .trim()
+                .chars()
+                .map(|c| {
+                    if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                        || c.is_control()
+                    {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+            if trimmed.is_empty() {
+                fallback.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let all_albums: Vec<Value> = self
+            .list_albums(false)?
+            .into_iter()
+            .filter(|a| !is_test_set_album(Some(a)))
+            .collect();
+
+        let root_name = sanitize(root_album["name"].as_str().unwrap_or("export"), "export");
+        let export_dir = dest_root.join(&root_name);
+        std::fs::create_dir_all(&export_dir)
+            .map_err(|e| DomainError::internal(format!("创建导出目录失败：{e}")))?;
+
+        let mut image_count = 0usize;
+        let mut doc_count = 0usize;
+        let mut folder_count = 1usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn export_one(
+            svc: &GalleryService,
+            aid: &str,
+            cur_dir: &std::path::Path,
+            all_albums: &[Value],
+            recursive: bool,
+            number_pages: bool,
+            sanitize: &dyn Fn(&str, &str) -> String,
+            image_count: &mut usize,
+            doc_count: &mut usize,
+            folder_count: &mut usize,
+            depth: usize,
+        ) -> Res<()> {
+            std::fs::create_dir_all(cur_dir)
+                .map_err(|e| DomainError::internal(format!("创建目录失败：{e}")))?;
+            let items = svc.list_items(aid, false, None, 0, "manual")?;
+            let pad = if items.len() >= 100 { 3 } else { 2 };
+            for (idx, it) in items.iter().enumerate() {
+                let hash = it["hash"].as_str().unwrap_or("");
+                let Some(bytes) = svc.k.blobs.get(hash) else {
+                    continue;
+                };
+                let ext = file_ext(&bytes);
+                let raw_name = it["name"].as_str().unwrap_or("page");
+                let safe = sanitize(raw_name, &format!("page_{}", idx + 1));
+                let has_ext = std::path::Path::new(&safe)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| !s.is_empty() && s.len() <= 5)
+                    .unwrap_or(false);
+                let base_with_ext = if has_ext { safe } else { format!("{safe}.{ext}") };
+                let fname = if number_pages {
+                    format!("{:0width$}_{}", idx + 1, base_with_ext, width = pad)
+                } else {
+                    base_with_ext
+                };
+                let dest = cur_dir.join(fname);
+                std::fs::write(&dest, &bytes)
+                    .map_err(|e| DomainError::internal(format!("写入图片失败：{e}")))?;
+                *image_count += 1;
+            }
+            for doc in svc.list_docs(aid).unwrap_or_default() {
+                let raw_name = doc["name"].as_str().unwrap_or("note");
+                let safe = sanitize(raw_name, "note");
+                let fname = if safe.ends_with(".md") || safe.ends_with(".txt") {
+                    safe
+                } else {
+                    format!("{safe}.md")
+                };
+                let content = doc["content"].as_str().unwrap_or("");
+                std::fs::write(cur_dir.join(fname), content.as_bytes())
+                    .map_err(|e| DomainError::internal(format!("写入文档失败：{e}")))?;
+                *doc_count += 1;
+            }
+            if recursive && depth < 16 {
+                for child in all_albums {
+                    if child["parentId"].as_str() == Some(aid) {
+                        if let Some(cid) = child["id"].as_str() {
+                            let cname =
+                                sanitize(child["name"].as_str().unwrap_or("folder"), "folder");
+                            *folder_count += 1;
+                            export_one(
+                                svc,
+                                cid,
+                                &cur_dir.join(cname),
+                                all_albums,
+                                recursive,
+                                number_pages,
+                                sanitize,
+                                image_count,
+                                doc_count,
+                                folder_count,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        export_one(
+            self,
+            album_id,
+            &export_dir,
+            &all_albums,
+            recursive,
+            number_pages,
+            &sanitize,
+            &mut image_count,
+            &mut doc_count,
+            &mut folder_count,
+            0,
+        )?;
+
+        Ok(json!({
+            "exportDir": export_dir.to_string_lossy(),
+            "imageCount": image_count,
+            "docCount": doc_count,
+            "folderCount": folder_count,
+        }))
     }
 
     pub fn delete_item(&self, item_id: &str) -> Res<()> {
@@ -696,6 +1431,18 @@ impl GalleryService {
         Ok(out)
     }
 
+    fn doc_ids(&self, album_id: &str, deleted: bool) -> Res<Vec<String>> {
+        let conn = self.k.store.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM projections_gallery_docs WHERE album_id=?1 AND deleted=?2")?;
+        let rows = stmt.query_map(params![album_id, deleted as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     fn assert_single_artist_meta(&self, album: &Value, artists: &Value) -> Res<()> {
         if !is_single_artist_album(Some(album)) && !is_test_set_album(Some(album)) {
             return Ok(());
@@ -738,4 +1485,111 @@ pub fn ensure_single_artist_album(svc: &GalleryService) -> Res<()> {
 #[allow(dead_code)]
 pub fn empty_map() -> Map<String, Value> {
     Map::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contexts::gallery::projectors::GalleryProjector;
+    use crate::kernel::blobs::BlobStore;
+    use crate::kernel::store::EventStore;
+    use tempfile::tempdir;
+
+    fn make_service() -> (tempfile::TempDir, GalleryService) {
+        let dir = tempdir().unwrap();
+        let store = EventStore::open(&dir.path().join("test.db")).unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let kernel = Kernel::new(store, blobs, vec![Box::new(GalleryProjector)]);
+        let svc = GalleryService::new(Arc::new(kernel));
+        ensure_default_album(&svc).unwrap();
+        ensure_single_artist_album(&svc).unwrap();
+        (dir, svc)
+    }
+
+    #[test]
+    fn comic_project_tree_docs_reorder_and_export() {
+        let (dir, svc) = make_service();
+
+        // 1. 创建带模板的漫画项目
+        let created = svc
+            .create_comic_project("暗夜魔女", "第一卷连载", "rtl", true)
+            .unwrap();
+        let proj_id = created["album"]["id"].as_str().unwrap().to_string();
+        let raw_id = created["folders"]["chapter01Raw"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let script_dir_id = created["folders"]["scripts"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. 防环检测：不能把漫画项目移入自身子目录
+        assert!(svc.move_album(&proj_id, &raw_id, None).is_err());
+
+        // 3. 单画师不可建子目录
+        assert!(svc
+            .create_album_ex("子目录", SINGLE_ARTIST_ALBUM_ID, "", json!({}), None, false, false)
+            .is_err());
+
+        // 4. 文档 CRUD
+        let doc = svc
+            .create_doc(&script_dir_id, "第01话分镜.md", "storyboard", "# 第一话\n分镜1")
+            .unwrap();
+        let doc_id = doc["id"].as_str().unwrap().to_string();
+        let updated = svc
+            .update_doc(&doc_id, None, None, Some("# 第一话\n分镜1-修订"))
+            .unwrap();
+        assert!(updated["content"].as_str().unwrap().contains("修订"));
+        assert_eq!(svc.list_docs(&script_dir_id).unwrap().len(), 1);
+
+        // 5. 导入两张图片并手动重排页序 + 重命名
+        let png1 = [0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let png2 = [0x89, b'P', b'N', b'G', 5, 6, 7, 8];
+        let a1 = svc
+            .import_bytes(
+                &raw_id,
+                &png1,
+                &json!({"name": "p1.png"}),
+                ImportOptions { thumb: None, command_id: None, item_id: None },
+            )
+            .unwrap();
+        let a2 = svc
+            .import_bytes(
+                &raw_id,
+                &png2,
+                &json!({"name": "p2.png"}),
+                ImportOptions { thumb: None, command_id: None, item_id: None },
+            )
+            .unwrap();
+        let id1 = a1["id"].as_str().unwrap().to_string();
+        let id2 = a2["id"].as_str().unwrap().to_string();
+        svc.rename_item(&id2, "封面.png").unwrap();
+        let reordered = svc
+            .reorder_items(&raw_id, &[id2.clone(), id1.clone()])
+            .unwrap();
+        assert_eq!(reordered[0]["id"].as_str().unwrap(), id2);
+        assert_eq!(reordered[0]["name"].as_str().unwrap(), "封面.png");
+
+        // 6. 批量导出到本地目录
+        let export_root = dir.path().join("exported");
+        let report = svc
+            .export_folder_to_disk(&proj_id, &export_root, true, true)
+            .unwrap();
+        assert_eq!(report["imageCount"].as_u64(), Some(2));
+        assert_eq!(report["docCount"].as_u64(), Some(1));
+        let raw_dir = export_root.join("暗夜魔女").join("第01话").join("原图");
+        assert!(raw_dir.join("01_封面.png").exists());
+        assert!(raw_dir.join("02_p1.png").exists());
+        assert!(export_root
+            .join("暗夜魔女")
+            .join("脚本分镜")
+            .join("第01话分镜.md")
+            .exists());
+
+        // 7. 递归删除项目，子目录与文档应一并清理
+        svc.delete_album(&proj_id).unwrap();
+        assert!(svc.get_album(&raw_id).unwrap().is_none());
+        assert!(svc.get_doc(&doc_id).unwrap().is_none());
+    }
 }

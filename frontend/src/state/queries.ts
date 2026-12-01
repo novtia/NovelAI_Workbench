@@ -20,14 +20,29 @@ export function useTestSetsQuery() {
 }
 
 /** keepPrevious：换了 id 后新数据到手前继续给上一份（测试集切换时网格原地换图，不闪回默认图）。 */
-export function useItemsQuery(albumId?: string, keepPrevious = false) {
+export function useItemsQuery(
+  albumId?: string,
+  keepPrevious = false,
+  sort?: "added_desc" | "added_asc" | "manual",
+) {
   const current = useSession((s) => s.albumId);
   const id = albumId ?? current;
   return useQuery({
-    queryKey: queryKeys.items(id),
-    queryFn: () => galleryApi.listItems(id),
+    queryKey: sort ? [...queryKeys.items(id), sort] : queryKeys.items(id),
+    queryFn: () => galleryApi.listItems(id, sort),
     enabled: Boolean(id),
     placeholderData: keepPrevious ? (prev) => prev : undefined,
+  });
+}
+
+/** 当前目录下的项目文本文档列表（脚本 / 分镜 / 角色设定 / 笔记）。 */
+export function useDocsQuery(albumId?: string) {
+  const current = useSession((s) => s.albumId);
+  const id = albumId ?? current;
+  return useQuery({
+    queryKey: queryKeys.docs(id),
+    queryFn: () => galleryApi.listDocs(id),
+    enabled: Boolean(id),
   });
 }
 

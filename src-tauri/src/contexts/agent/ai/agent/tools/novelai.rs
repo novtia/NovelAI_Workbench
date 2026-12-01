@@ -128,7 +128,7 @@ impl NovelAITool {
                         },
                         "characters": {
                             "type": "array",
-                            "description": "可选角色独立提示词列表（每槽填差分 Tag + 可选英文文字句；坐标按画面真实物理距离与构图角度摆放：紧贴/到底动作须极近微错 0.03–0.10，分离/抽离才拉开，仅避免完全重合到同一点；非空时自动启用坐标定位）。",
+                            "description": "可选角色独立提示词列表（每槽填差分 Tag + 可选英文文字句；坐标按画面真实物理距离与构图角度摆放：紧贴/到底动作须极近微错 0.03–0.10，分离/抽离才拉开；防重合只需 x 或 y 至少一轴不同，允许同 x 垂直对齐或同 y 水平对齐，严禁为了防重合强行把 x 和 y 都错开；非空时自动启用坐标定位）。",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -145,6 +145,14 @@ impl NovelAITool {
                                 },
                                 "required": ["prompt"]
                             }
+                        },
+                        "save_to_album_id": {
+                            "type": "string",
+                            "description": "可选：生图完成后自动归档到指定图库目录或漫画项目章节目录的 ID。"
+                        },
+                        "save_name": {
+                            "type": "string",
+                            "description": "可选：配合 save_to_album_id 使用的归档文件名（如 P01_开场.png）。"
                         }
                     },
                     "required": []
@@ -571,6 +579,55 @@ impl Tool for NovelAITool {
                             "width": width,
                             "height": height,
                         });
+                        if let Some(target_album) = invocation
+                            .input
+                            .get("save_to_album_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let base_name = invocation
+                                .input
+                                .get("save_name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let mut saved_ids = Vec::new();
+                            let mut save_warnings = Vec::new();
+                            for (idx, it) in items.iter().enumerate() {
+                                let Some(hash) = it["blobHash"].as_str() else {
+                                    continue;
+                                };
+                                let fname = base_name.map(|n| {
+                                    if items.len() > 1 {
+                                        format!("{}_{}", n.trim_end_matches(".png"), idx + 1)
+                                    } else {
+                                        n.to_string()
+                                    }
+                                });
+                                match self.gallery.import_existing_blob(
+                                    target_album,
+                                    hash,
+                                    fname.as_deref(),
+                                    None,
+                                ) {
+                                    Ok(saved) => {
+                                        if let Some(id) = saved["id"].as_str() {
+                                            saved_ids.push(id.to_string());
+                                        }
+                                    }
+                                    Err(e) => save_warnings.push(e.to_string()),
+                                }
+                            }
+                            payload["savedAlbumId"] = json!(target_album);
+                            payload["savedArtworkIds"] = json!(saved_ids);
+                            if let Some(first) = saved_ids.first() {
+                                payload["savedArtworkId"] = json!(first);
+                            }
+                            if !save_warnings.is_empty() {
+                                payload["saveWarning"] = json!(save_warnings.join("; "));
+                            }
+                        }
                         if let Some(src_id) = &reused_from_job_id {
                             payload["reusedFromJobId"] = json!(src_id);
                         }
