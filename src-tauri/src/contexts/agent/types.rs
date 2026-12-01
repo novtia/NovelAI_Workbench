@@ -475,3 +475,92 @@ pub struct AgentUsageStats {
     pub by_day: Vec<AgentDailyUsageStat>,
     pub by_session: Vec<AgentSessionUsageStat>,
 }
+
+/// 单轮对话中 Agent 对工作台执行的一次写入变更记录（支持逆序回滚与正序重放）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnWorkbenchOp {
+    pub id: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub seq: i64,
+    pub tool_name: String,
+    pub op_kind: String,
+    pub summary: String,
+    pub before_json: Option<Value>,
+    pub after_json: Option<Value>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawChangeSummary {
+    pub tool_name: String,
+    pub op_kind: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawPreview {
+    pub message_id: String,
+    pub removed_message_count: i64,
+    pub removed_turn_count: i64,
+    pub has_workbench_changes: bool,
+    pub changes: Vec<WithdrawChangeSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawResult {
+    pub text: String,
+    pub attachments: Vec<AgentAttachment>,
+    pub snapshot_id: String,
+    pub rolled_back_workbench: bool,
+    pub rollback_applied: usize,
+    pub rollback_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_restore: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSnapshotSummary {
+    pub id: String,
+    pub session_id: String,
+    pub label: String,
+    pub trigger_kind: String,
+    pub anchor_message_id: Option<String>,
+    pub message_count: i64,
+    pub workbench_change_count: i64,
+    pub rolled_back_workbench: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSnapshotRecord {
+    pub id: String,
+    pub session_id: String,
+    pub label: String,
+    pub trigger_kind: String,
+    pub anchor_message_id: Option<String>,
+    pub message_count: i64,
+    pub messages: Vec<AgentMessage>,
+    pub turn_ops: Vec<TurnWorkbenchOp>,
+    pub rolled_back_workbench: bool,
+    pub studio_state: Option<Value>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSnapshotResult {
+    pub session: SessionWithMessages,
+    pub backup_snapshot_id: String,
+    pub restored_workbench: bool,
+    pub restore_applied: usize,
+    pub restore_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_restore: Option<Value>,
+}

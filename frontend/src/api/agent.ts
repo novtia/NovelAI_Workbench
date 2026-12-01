@@ -283,6 +283,51 @@ export type AgentUsageStats = {
   bySession: AgentSessionUsageStat[];
 };
 
+export type WithdrawChangeSummary = {
+  toolName: string;
+  opKind: string;
+  summary: string;
+};
+
+export type WithdrawPreview = {
+  messageId: string;
+  removedMessageCount: number;
+  removedTurnCount: number;
+  hasWorkbenchChanges: boolean;
+  changes: WithdrawChangeSummary[];
+};
+
+export type WithdrawResult = {
+  text: string;
+  attachments: AgentAttachment[];
+  snapshotId: string;
+  rolledBackWorkbench: boolean;
+  rollbackApplied: number;
+  rollbackWarnings: string[];
+  studioRestore?: { tabId?: string; form?: unknown } | null;
+};
+
+export type AgentSnapshotSummary = {
+  id: string;
+  sessionId: string;
+  label: string;
+  triggerKind: "auto_withdraw" | "manual" | "auto_before_restore" | string;
+  anchorMessageId?: string | null;
+  messageCount: number;
+  workbenchChangeCount: number;
+  rolledBackWorkbench: boolean;
+  createdAt: number;
+};
+
+export type RestoreSnapshotResult = {
+  session: SessionWithMessages;
+  backupSnapshotId: string;
+  restoredWorkbench: boolean;
+  restoreApplied: number;
+  restoreWarnings: string[];
+  studioRestore?: { tabId?: string; form?: unknown } | null;
+};
+
 export const agentApi = {
   getSettings: () => call<{ settings: AgentSettings }>("agent_get_settings").then((r) => r.settings),
   putSettings: (patch: Record<string, unknown>) =>
@@ -353,11 +398,44 @@ export const agentApi = {
     }).then((r) => r.session),
   deleteMessage: (id: string) => call<{ ok: boolean }>("agent_delete_message", { id }),
   editMessage: (id: string, text: string) => call<{ ok: boolean }>("agent_edit_message", { id, text }),
-  withdrawMessage: (sessionId: string, messageId: string) =>
-    call<{ text: string; attachments: AgentAttachment[] }>("agent_withdraw_message", {
+  previewWithdraw: (sessionId: string, messageId: string) =>
+    call<WithdrawPreview>("agent_preview_withdraw", { sessionId, messageId }),
+  withdrawMessage: (
+    sessionId: string,
+    messageId: string,
+    rollbackWorkbench = false,
+    studioState?: unknown,
+  ) =>
+    call<WithdrawResult>("agent_withdraw_message", {
       sessionId,
       messageId,
+      rollbackWorkbench,
+      studioState: studioState ?? null,
     }),
+  listSnapshots: (sessionId: string) =>
+    call<{ snapshots: AgentSnapshotSummary[] }>("agent_list_snapshots", { sessionId }).then(
+      (r) => r.snapshots,
+    ),
+  createSnapshot: (sessionId: string, label?: string, studioState?: unknown) =>
+    call<{ snapshot: AgentSnapshotSummary }>("agent_create_snapshot", {
+      sessionId,
+      label: label ?? null,
+      studioState: studioState ?? null,
+    }).then((r) => r.snapshot),
+  restoreSnapshot: (
+    sessionId: string,
+    snapshotId: string,
+    restoreWorkbench = false,
+    currentStudioState?: unknown,
+  ) =>
+    call<RestoreSnapshotResult>("agent_restore_snapshot", {
+      sessionId,
+      snapshotId,
+      restoreWorkbench,
+      currentStudioState: currentStudioState ?? null,
+    }),
+  deleteSnapshot: (sessionId: string, snapshotId: string) =>
+    call<{ ok: boolean }>("agent_delete_snapshot", { sessionId, snapshotId }),
   uploadAttachment: (sessionId: string, mime: string, bytes: Uint8Array) =>
     call<{ attachment: AgentAttachment }>("agent_upload_attachment", {
       sessionId,

@@ -65,68 +65,89 @@ function findSessionOwnerTabId(sessionId?: string): string | null {
   return null;
 }
 
+function isRegularTab(view: string): boolean {
+  return view !== "album" && view !== "web";
+}
+
 function resolveStudioTabId(
   openIfMissing: boolean,
   focusTab: boolean,
   explicitTabId?: string,
   sessionId?: string,
 ): string | null {
-  const { tabs, activeId, lastStudioTabId, activateTab, openTab } = useTabs.getState();
+  const { tabs, activeId, activateTab, openTab } = useTabs.getState();
 
   if (explicitTabId) {
-    const targeted = tabs.find((t) => t.id === explicitTabId && t.view === "studio");
-    if (targeted) {
-      if (focusTab && targeted.id !== activeId) activateTab(targeted.id);
+    const targeted = tabs.find((t) => t.id === explicitTabId);
+    if (targeted && isRegularTab(targeted.view)) {
+      if (focusTab) {
+        if (targeted.view !== "studio") useSession.forTab(targeted.id).getState().setView("studio");
+        if (targeted.id !== activeId) activateTab(targeted.id);
+      }
       return targeted.id;
     }
   }
 
-  // 若 RPC 来自某个特定标签页的 Agent 会话，且该标签本身就是生图室，优先精准路由到该标签（后台不抢焦点）
+  // 若 RPC 来自某个特定标签页的 Agent 会话，始终绑定到该会话归属的标签页自身，
+  // 不要求其当前停留在 studio 视图，也绝不跨标签页读取其他生图室标签。
   const ownerTabId = findSessionOwnerTabId(sessionId);
   if (ownerTabId) {
-    const ownerStudio = tabs.find((t) => t.id === ownerTabId && t.view === "studio");
-    if (ownerStudio) {
-      return ownerStudio.id;
+    const owner = tabs.find((t) => t.id === ownerTabId);
+    if (owner) {
+      if (isRegularTab(owner.view)) {
+        if (focusTab && owner.view !== "studio") {
+          useSession.forTab(owner.id).getState().setView("studio");
+        }
+        return owner.id;
+      }
+      return openIfMissing ? openTab("studio") : null;
     }
   }
 
-  // 1. 始终优先使用用户当前选中的标签窗口（只要它是生图室）
+  // 无特定会话归属时，只使用当前激活的标签页自身（不跨标签回退到其他生图室标签）
   const active = tabs.find((t) => t.id === activeId);
-  if (active?.view === "studio") return active.id;
-
-  // 2. 若当前停留在其他视图（如图库/历史），回退到用户最近一次选中的生图室标签窗口
-  if (lastStudioTabId) {
-    const recent = tabs.find((t) => t.id === lastStudioTabId && t.view === "studio");
-    if (recent) {
-      if (focusTab) activateTab(recent.id);
-      return recent.id;
-    }
-  }
-
-  // 3. 兜底查找已有生图室标签
-  const existing = tabs.find((t) => t.view === "studio");
-  if (existing) {
-    if (focusTab) activateTab(existing.id);
-    return existing.id;
-  }
-  if (!openIfMissing) return null;
-
-  // 4. 当前没有生图室标签时，优先复用当前激活的常规标签切到生图室视图，避免凭空新开标签窗口
-  if (active && active.view !== "album" && active.view !== "web") {
-    if (focusTab) {
+  if (active && isRegularTab(active.view)) {
+    if (focusTab && active.view !== "studio") {
       useSession.forTab(active.id).getState().setView("studio");
     }
     return active.id;
   }
 
+  if (!openIfMissing) return null;
   return openTab("studio");
 }
 
-/** 返回当前选中的生图室标签表单（优先级：当前选中标签 → 最近选中的生图室标签 → 首个生图室标签）。 */
+/** 返回当前激活标签页自身的生图室表单（不跨标签页读取其他标签）。 */
 export function getSelectedStudioForm(): StudioForm | null {
   const tabId = resolveStudioTabId(false, false);
   if (!tabId) return null;
   return useStudioStore.forTab(tabId).getState().form;
+}
+
+/** 捕获当前生图室标签的完整表单快照，供撤回前快照或手动快照保存。 */
+export function captureStudioSnapshot(preferredTabId?: string): { tabId: string; form: StudioForm } | null {
+  const tabId = resolveStudioTabId(false, false, preferredTabId);
+  if (!tabId) return null;
+  const form = useStudioStore.forTab(tabId).getState().form;
+  return { tabId, form: JSON.parse(JSON.stringify(form)) as StudioForm };
+}
+
+/** 将快照中保存的 `{ tabId, form }` 精准还原回对应生图室标签（原标签已关则回退到当前生图室标签）。 */
+export function applyStudioSnapshot(
+  studioRestore?: { tabId?: string; form?: unknown } | null,
+): boolean {
+  if (!studioRestore || !studioRestore.form || typeof studioRestore.form !== "object") {
+    return false;
+  }
+  const targetTabId = resolveStudioTabId(false, false, studioRestore.tabId);
+  if (!targetTabId) return false;
+  const restored = studioRestore.form as StudioForm;
+  runInTab(targetTabId, () => {
+    const store = useStudioStore.getState();
+    store.setForm(restored);
+    if (getSettings().generation.draftSave) persistDraft(restored, targetTabId);
+  });
+  return true;
 }
 
 export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record<string, unknown>> {
@@ -136,14 +157,15 @@ export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record
     if (!tabId) {
       return {
         hasOpenStudioTab: false,
-        note: "当前没有打开「生图室」标签页；调用 update 时可自动新建并填入。",
+        note: "当前没有可用的「生图室」表单；调用 update 时可自动新建并填入。",
       };
     }
+    const tab = useTabs.getState().tabs.find((t) => t.id === tabId);
     const form = useStudioStore.forTab(tabId).getState().form;
     return {
       hasOpenStudioTab: true,
       tabId,
-      isActiveTabStudio: tabId === useTabs.getState().activeId,
+      isActiveTabStudio: tab?.view === "studio" && tabId === useTabs.getState().activeId,
       form,
     };
   }
@@ -152,8 +174,9 @@ export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record
   if (!tabId) throw new Error("无法定位或创建生图室标签页");
 
   if (payload.action === "update") {
-    const updatedForm = runInTab(tabId, () => {
+    const { previousForm, updatedForm } = runInTab(tabId, () => {
       const store = useStudioStore.getState();
+      const previousForm = JSON.parse(JSON.stringify(store.form)) as StudioForm;
       let next: StudioForm = { ...store.form };
       if (typeof payload.prompt === "string") next.prompt = payload.prompt;
       if (typeof payload.uc === "string") next.uc = payload.uc;
@@ -188,7 +211,7 @@ export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record
       if (typeof payload.useCoords === "boolean") next.useCoords = payload.useCoords;
       store.setForm(next);
       if (getSettings().generation.draftSave) persistDraft(next, tabId);
-      return next;
+      return { previousForm, updatedForm: next };
     });
     pushToast("智能体已更新生图室参数");
     return {
@@ -197,6 +220,8 @@ export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record
       characterCount: updatedForm.characters.length,
       width: updatedForm.width,
       height: updatedForm.height,
+      previousForm,
+      form: updatedForm,
     };
   }
 

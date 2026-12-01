@@ -13,7 +13,7 @@ use ab_glyph::FontArc;
 use image::{DynamicImage, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use super::typesetter::render_typeset_item;
+use super::typesetter::{measure_typeset_block, normalize_comic_text, render_typeset_exact};
 use super::{TextDirection, TypesetSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,56 +71,180 @@ fn spec_seed(spec: &DrawBubbleSpec) -> f32 {
     (h % 997) as f32 + 1.0
 }
 
-/// 根据台词字数、排版方向与图幅，自动估算紧凑饱满的气泡像素宽高 `(w, h)`。
-fn auto_bubble_size(
-    text: &str,
+/// 根据文字实际排版宽高 `(tw, th)`、排版方向与气泡样式，反推紧凑贴合的气泡外框像素宽高 `(bw, bh)`。
+/// 保证文字在超椭圆/爆炸泡/方框内部视觉占比饱满（~72%–80%）且四角绝不撞边。
+fn wrap_bubble_around_text(
+    tw: f32,
+    th: f32,
+    fs: f32,
     direction: TextDirection,
     style: BubbleStyle,
+) -> (f32, f32) {
+    match style {
+        BubbleStyle::Narration => (tw + fs * 1.15, th + fs * 0.95),
+        BubbleStyle::Speech | BubbleStyle::Monologue => match direction {
+            TextDirection::Vertical => (tw * 1.42 + fs * 0.80, th * 1.26 + fs * 0.85),
+            TextDirection::Horizontal => (tw * 1.26 + fs * 0.85, th * 1.42 + fs * 0.80),
+        },
+        BubbleStyle::Shout | BubbleStyle::Flash => (tw * 1.54 + fs * 0.95, th * 1.54 + fs * 0.95),
+    }
+}
+
+/// 由允许的气泡最大外框 `(cap_w, cap_h)` 反算可用于文字排版的最大内容区 `(avail_w, avail_h)`。
+fn available_text_box(
+    cap_w: f32,
+    cap_h: f32,
+    fs: f32,
+    direction: TextDirection,
+    style: BubbleStyle,
+) -> (f32, f32) {
+    match style {
+        BubbleStyle::Narration => (
+            (cap_w - fs * 1.15).max(fs),
+            (cap_h - fs * 0.95).max(fs),
+        ),
+        BubbleStyle::Speech | BubbleStyle::Monologue => match direction {
+            TextDirection::Vertical => (
+                ((cap_w - fs * 0.80) / 1.42).max(fs),
+                ((cap_h - fs * 0.85) / 1.26).max(fs),
+            ),
+            TextDirection::Horizontal => (
+                ((cap_w - fs * 0.85) / 1.26).max(fs),
+                ((cap_h - fs * 0.80) / 1.42).max(fs),
+            ),
+        },
+        BubbleStyle::Shout | BubbleStyle::Flash => (
+            ((cap_w - fs * 0.95) / 1.54).max(fs),
+            ((cap_h - fs * 0.95) / 1.54).max(fs),
+        ),
+    }
+}
+
+/// 以字定泡：先按图幅确定全页统一的漫画基准字号，再结合实际文字排版尺寸反推紧凑贴合的气泡外框。
+/// 即使模型传入过大的 `width`/`height` 或过小的 `font_size`，也会自动收紧气泡并维持饱满易读字号，
+/// 彻底消除「巨大椭圆里缩着一小团蚂蚁字」的问题。
+fn fit_bubble_and_font(
+    font: &FontArc,
+    spec: &DrawBubbleSpec,
     img_w: u32,
     img_h: u32,
-) -> (f32, f32) {
-    let chars: usize = text.chars().filter(|c| !c.is_whitespace()).count().max(1);
-    let base_unit = (img_w.min(img_h) as f32 * 0.028).clamp(18.0, 34.0);
-
-    let (mut bw, mut bh) = match direction {
-        TextDirection::Vertical => {
-            let per_col = if chars <= 5 {
-                chars.max(3)
-            } else if chars <= 12 {
-                6
-            } else {
-                8
-            };
-            let cols = (chars + per_col - 1) / per_col;
-            let w = (cols as f32 * 1.32 + 1.5) * base_unit;
-            let h = (per_col as f32 * 1.10 + 1.6) * base_unit;
-            (w.max(h * 0.48), h)
-        }
-        TextDirection::Horizontal => {
-            let per_line = if chars <= 6 {
-                chars.max(4)
-            } else if chars <= 14 {
-                7
-            } else {
-                9
-            };
-            let lines = (chars + per_line - 1) / per_line;
-            let w = (per_line as f32 * 1.12 + 1.7) * base_unit;
-            let h = (lines as f32 * 1.32 + 1.45) * base_unit;
-            (w, h.max(w * 0.42))
-        }
-    };
-
-    if matches!(style, BubbleStyle::Shout | BubbleStyle::Flash) {
-        bw *= 1.10;
-        bh *= 1.10;
+) -> (f32, f32, f32, f32, f32) {
+    let min_side = img_w.min(img_h) as f32;
+    let mut base_fs = (min_side * 0.030).clamp(20.0, 38.0);
+    if matches!(spec.style, BubbleStyle::Shout | BubbleStyle::Flash) {
+        base_fs *= 1.15;
     }
 
-    let max_w = img_w as f32 * 0.42;
-    let max_h = img_h as f32 * 0.40;
-    let min_w = (img_w as f32 * 0.10).max(84.0);
-    let min_h = (img_h as f32 * 0.085).max(76.0);
-    (bw.clamp(min_w, max_w), bh.clamp(min_h, max_h))
+    let target_fs = match spec.font_size {
+        Some(req) => req.clamp((base_fs * 0.82).max(17.0), (base_fs * 1.65).min(64.0)),
+        None => base_fs,
+    };
+
+    let style_cap_mul = if matches!(spec.style, BubbleStyle::Shout | BubbleStyle::Flash) {
+        1.14
+    } else {
+        1.0
+    };
+    let (default_cap_w, default_cap_h) = match spec.direction {
+        TextDirection::Vertical => (
+            img_w as f32 * 0.36 * style_cap_mul,
+            img_h as f32 * 0.38 * style_cap_mul,
+        ),
+        TextDirection::Horizontal => (
+            img_w as f32 * 0.46 * style_cap_mul,
+            img_h as f32 * 0.30 * style_cap_mul,
+        ),
+    };
+    let cap_w = spec
+        .width
+        .map(|w| (w.clamp(0.10, 0.72) * img_w as f32).max(target_fs * 3.0))
+        .unwrap_or(default_cap_w)
+        .min(img_w as f32 * 0.78);
+    let cap_h = spec
+        .height
+        .map(|h| (h.clamp(0.08, 0.72) * img_h as f32).max(target_fs * 2.8))
+        .unwrap_or(default_cap_h)
+        .min(img_h as f32 * 0.78);
+
+    let normalized = normalize_comic_text(&spec.text);
+    let has_manual_breaks = normalized.contains('\n');
+    let char_count = normalized.chars().filter(|c| !c.is_whitespace()).count().max(1);
+
+    let mut chosen: Option<(f32, f32, f32, f32, f32)> = None;
+    let min_fs = 15.0f32;
+    let mut fs = target_fs.round().max(min_fs);
+
+    while fs >= min_fs {
+        let (avail_w, avail_h) = available_text_box(cap_w, cap_h, fs, spec.direction, spec.style);
+
+        // 若模型未手动换行，按日漫习惯引导合理的单列/单行字数，让气泡自然呈经典椭圆而非细长条
+        let (layout_w, layout_h) = if !has_manual_breaks {
+            match spec.direction {
+                TextDirection::Vertical => {
+                    let ideal_per_col = if char_count <= 5 {
+                        char_count.max(3)
+                    } else if char_count <= 12 {
+                        6
+                    } else if char_count <= 21 {
+                        7
+                    } else {
+                        8
+                    };
+                    let ideal_h = (ideal_per_col as f32 - 1.0) * (fs * 1.04) + fs + 2.0;
+                    (avail_w, avail_h.min(ideal_h))
+                }
+                TextDirection::Horizontal => {
+                    let ideal_per_line = if char_count <= 6 {
+                        char_count.max(4)
+                    } else if char_count <= 14 {
+                        7
+                    } else if char_count <= 24 {
+                        8
+                    } else {
+                        10
+                    };
+                    let ideal_w = ideal_per_line as f32 * fs + 2.0;
+                    (avail_w.min(ideal_w), avail_h)
+                }
+            }
+        } else {
+            (avail_w, avail_h)
+        };
+
+        let (tw, th) = measure_typeset_block(font, &spec.text, spec.direction, fs, layout_w, layout_h);
+        let (fit_w, fit_h) = wrap_bubble_around_text(tw, th, fs, spec.direction, spec.style);
+
+        if fit_w <= cap_w + 1.0 && fit_h <= cap_h + 1.0 {
+            chosen = Some((fs, fit_w, fit_h, tw, th));
+            break;
+        }
+        fs -= 1.0;
+    }
+
+    let (best_fs, mut bw, mut bh, tw, th) = chosen.unwrap_or_else(|| {
+        let (avail_w, avail_h) =
+            available_text_box(cap_w, cap_h, min_fs, spec.direction, spec.style);
+        let (tw, th) =
+            measure_typeset_block(font, &spec.text, spec.direction, min_fs, avail_w, avail_h);
+        let (fit_w, fit_h) = wrap_bubble_around_text(tw, th, min_fs, spec.direction, spec.style);
+        (min_fs, fit_w.min(img_w as f32 * 0.84), fit_h.min(img_h as f32 * 0.84), tw, th)
+    });
+
+    // 柔和下限与极端长宽比护栏（既不压成针状，也绝不无端拉成巨无霸空椭圆）
+    let min_w = (best_fs * 2.5).max(68.0);
+    let min_h = (best_fs * 2.3).max(62.0);
+    bw = bw.max(min_w);
+    bh = bh.max(min_h);
+
+    if spec.style != BubbleStyle::Narration {
+        if bw > bh * 2.65 {
+            bh = (bw / 2.65).min(cap_h.max(bh));
+        } else if bh > bw * 2.55 {
+            bw = (bh / 2.55).min(cap_w.max(bw));
+        }
+    }
+
+    (best_fs, bw, bh, tw, th)
 }
 
 /// 在图片上绘制单个漫画气泡并嵌入中文台词，返回实际绘制边界框与字号。
@@ -130,24 +254,7 @@ pub fn draw_bubble_and_typeset(
     spec: &DrawBubbleSpec,
 ) -> DrawnBubbleInfo {
     let (img_w, img_h) = img.dimensions();
-    let (auto_w, auto_h) =
-        auto_bubble_size(&spec.text, spec.direction, spec.style, img_w, img_h);
-    let mut bw = spec
-        .width
-        .map(|w| w.clamp(0.06, 0.80) * img_w as f32)
-        .unwrap_or(auto_w);
-    let mut bh = spec
-        .height
-        .map(|h| h.clamp(0.06, 0.80) * img_h as f32)
-        .unwrap_or(auto_h);
-
-    if spec.style != BubbleStyle::Narration {
-        if bw > bh * 3.1 {
-            bh = (bw / 3.1).min(img_h as f32 * 0.42);
-        } else if bh > bw * 2.8 {
-            bw = (bh / 2.8).min(img_w as f32 * 0.42);
-        }
-    }
+    let (best_fs, bw, bh, tw, th) = fit_bubble_and_font(font, spec, img_w, img_h);
 
     let rx = bw * 0.5;
     let ry = bh * 0.5;
@@ -219,24 +326,19 @@ pub fn draw_bubble_and_typeset(
         }
     }
 
-    let (pad_x, pad_y) = match spec.style {
-        BubbleStyle::Narration => (0.08, 0.10),
-        BubbleStyle::Speech | BubbleStyle::Monologue => (0.11, 0.12),
-        BubbleStyle::Shout | BubbleStyle::Flash => (0.15, 0.16),
-    };
     let x1 = (cx - rx).round().clamp(0.0, img_w.saturating_sub(1) as f32) as u32;
     let y1 = (cy - ry).round().clamp(0.0, img_h.saturating_sub(1) as f32) as u32;
     let x2 = (cx + rx).round().clamp(0.0, img_w as f32) as u32;
     let y2 = (cy + ry).round().clamp(0.0, img_h as f32) as u32;
 
-    let ix = (bw * pad_x).round() as u32;
-    let iy = (bh * pad_y).round() as u32;
-    let text_bbox = [
-        (x1 + ix).min(x2.saturating_sub(8)),
-        (y1 + iy).min(y2.saturating_sub(8)),
-        x2.saturating_sub(ix).max(x1 + 8),
-        y2.saturating_sub(iy).max(y1 + 8),
-    ];
+    // 使用拟合出的文字块尺寸在气泡正中构造精确文本框（+4px 抗浮点舍入余量），不再做二次缩框
+    let half_tw = (tw * 0.5 + 2.0).min(rx * 0.92);
+    let half_th = (th * 0.5 + 2.0).min(ry * 0.92);
+    let tx1 = (cx - half_tw).floor().clamp(x1 as f32, (x2.saturating_sub(8)) as f32) as u32;
+    let ty1 = (cy - half_th).floor().clamp(y1 as f32, (y2.saturating_sub(8)) as f32) as u32;
+    let tx2 = (cx + half_tw).ceil().clamp((tx1 + 8) as f32, x2 as f32) as u32;
+    let ty2 = (cy + half_th).ceil().clamp((ty1 + 8) as f32, y2 as f32) as u32;
+    let text_bbox = [tx1, ty1, tx2, ty2];
 
     let fill_luma = (spec.fill_color[0] as u32 * 299
         + spec.fill_color[1] as u32 * 587
@@ -255,11 +357,11 @@ pub fn draw_bubble_and_typeset(
         text: spec.text.clone(),
         direction: spec.direction,
         clean: false,
-        font_size: spec.font_size,
+        font_size: Some(best_fs),
         color: Some(text_color),
         stroke: spec.stroke,
     };
-    let used_size = render_typeset_item(img, font, &ts);
+    let used_size = render_typeset_exact(img, font, &ts);
 
     DrawnBubbleInfo {
         bbox: [x1, y1, x2, y2],
@@ -815,7 +917,53 @@ mod tests {
             assert!(info.font_size >= 12.0, "style {:?} font size too small", style);
         }
         assert_eq!(*img.get_pixel(2, 2), Rgba([110, 125, 145, 255]));
+    }
 
+    #[test]
+    fn bubble_shrinks_to_text_and_clamps_tiny_font_size() {
+        let Ok(font) = super::super::typesetter::load_font(Path::new(".")) else {
+            return;
+        };
+        let mut img = RgbaImage::from_pixel(832, 1216, Rgba([40, 40, 48, 255]));
+        // 模拟模型传入超大 width/height 与过小 font_size
+        let info = draw_bubble_and_typeset(
+            &mut img,
+            &font,
+            &DrawBubbleSpec {
+                cx: 0.5,
+                cy: 0.5,
+                width: Some(0.55),
+                height: Some(0.40),
+                tail: None,
+                style: BubbleStyle::Speech,
+                text: "正是六阶龙血种马王！\n刚灌了十倍催情软筋散！".into(),
+                direction: TextDirection::Horizontal,
+                fill_color: [255, 255, 255],
+                border_color: [20, 20, 20],
+                text_color: None,
+                font_size: Some(12.0),
+                stroke: false,
+            },
+        );
+        // 字号被护栏保护到 >= 20px（不会变成 12px 蚂蚁字）
+        assert!(
+            info.font_size >= 20.0,
+            "expected readable font size >= 20, got {}",
+            info.font_size
+        );
+        // 气泡高度自动紧贴两行文字收缩，不会拉成 0.40 * 1216 ≈ 486px 的巨大空椭圆
+        let drawn_h = info.bbox[3].saturating_sub(info.bbox[1]);
+        assert!(
+            drawn_h < 220,
+            "expected bubble height to shrink snugly around 2 lines, got {drawn_h}px"
+        );
+    }
+
+    #[test]
+    fn export_bubble_preview_when_requested() {
+        let Ok(font) = super::super::typesetter::load_font(Path::new(".")) else {
+            return;
+        };
         if let Ok(out_dir) = std::env::var("WB_EXPORT_BUBBLE_PREVIEW_DIR") {
             let out_path = Path::new(&out_dir);
             let _ = std::fs::create_dir_all(out_path);

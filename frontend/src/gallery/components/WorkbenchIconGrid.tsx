@@ -24,6 +24,7 @@ import {
   getAlbumPathLabel,
   isComicProjectAlbum,
   isSingleArtistAlbum,
+  writeStudioShotDrag,
 } from "@/data";
 import type { Album, Artwork, GalleryDoc, GalleryDocType, GalleryIconSize } from "@/data/types";
 import { pushToast, useCollection, useCommands, useSession, useTabs } from "@/state";
@@ -663,7 +664,16 @@ export function WorkbenchIconGrid() {
                   }}
                   onDragStart={(e) => {
                     e.dataTransfer.setData("application/x-wb-album", sub.id);
-                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData(
+                      "application/x-wb-album-ref",
+                      JSON.stringify({
+                        id: sub.id,
+                        name: sub.name,
+                        path: getAlbumPathLabel(albums, sub.id),
+                        kind: sub.kind || "",
+                      }),
+                    );
+                    e.dataTransfer.effectAllowed = "copyMove";
                   }}
                   onDragOver={(e) => {
                     e.preventDefault();
@@ -738,7 +748,17 @@ export function WorkbenchIconGrid() {
                   }}
                   onDragStart={(e) => {
                     e.dataTransfer.setData("application/x-wb-doc", doc.id);
-                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData(
+                      "application/x-wb-doc-ref",
+                      JSON.stringify({
+                        id: doc.id,
+                        albumId: doc.albumId,
+                        name: doc.name,
+                        docType: doc.docType,
+                        path: getAlbumPathLabel(albums, doc.albumId),
+                      }),
+                    );
+                    e.dataTransfer.effectAllowed = "copyMove";
                   }}
                   onClick={() => openDocById(doc.id)}
                   onKeyDown={(e) => {
@@ -806,7 +826,26 @@ export function WorkbenchIconGrid() {
                     setDragArtIds(moving);
                     e.dataTransfer.setData("application/x-wb-artwork", it.id);
                     e.dataTransfer.setData("application/x-wb-artworks", JSON.stringify(moving));
-                    e.dataTransfer.effectAllowed = "move";
+                    const movingItems = moving
+                      .map((id) => filtered.find((x) => x.id === id))
+                      .filter((x): x is Artwork => Boolean(x))
+                      .map((x) => ({
+                        id: x.id,
+                        blobHash: x.hash,
+                        url: x.imageUrl || x.thumbUrl,
+                        name: x.name,
+                      }));
+                    e.dataTransfer.setData(
+                      "application/x-wb-artworks-blobs",
+                      JSON.stringify(movingItems),
+                    );
+                    writeStudioShotDrag(e.dataTransfer, {
+                      id: it.id,
+                      blobHash: it.hash,
+                      url: it.imageUrl || it.thumbUrl,
+                      name: it.name,
+                    });
+                    e.dataTransfer.effectAllowed = "copyMove";
                   }}
                   onDragEnd={() => {
                     setDragArtIds([]);

@@ -49,10 +49,12 @@ use super::ai::router;
 use super::ai::stream_split::{strip_leaked_host_tool_log, StreamContentSplitter};
 use super::error::{AppError, AppResult};
 use super::providers_vault::ProvidersVault;
+use super::rollback::{replay_ops, rollback_ops, TurnOpRecorder};
 use super::storage::{now_ms, AgentStore};
 use super::types::{
     AgentAttachment, AgentMessage, AgentSession, AgentSessionSummary, AgentSettings,
-    AgentSummaryDto, AgentToolSpecDto, CustomAgent, ModelParamSettings, ModelProvider,
+    AgentSnapshotSummary, AgentSummaryDto, AgentToolSpecDto, CustomAgent, ModelParamSettings,
+    ModelProvider, RestoreSnapshotResult, WithdrawPreview, WithdrawResult,
     PublicModelProvider, SessionWithMessages, ToolCustomConfig,
 };
 use crate::contexts::gallery::application::GalleryService;
@@ -77,6 +79,7 @@ pub struct AgentService {
     pub query_engine: Arc<dyn QueryEngine>,
     pub app: Arc<RwLock<Option<AppHandle>>>,
     pub kernel: Arc<Kernel>,
+    pub gallery: Arc<GalleryService>,
     pub settings: Arc<SettingsService>,
     input_root: PathBuf,
     aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
@@ -293,6 +296,7 @@ impl AgentService {
         let studio_rpc = Arc::new(StudioRpcRegistry::new());
 
         let input_root = data_dir.join("agent_inputs");
+        let recorder = Some(TurnOpRecorder::new(store.clone()));
         let tools = Arc::new(ToolPool::new());
         // 1-6: 交互/任务/修正/读取用户输入/结构化提示词卡片/生图工具
         tools.register(ReadUserInputTool::new(input_root.clone()));
@@ -305,16 +309,22 @@ impl AgentService {
             gallery.clone(),
             kernel.clone(),
             studio_rpc.clone(),
+            recorder.clone(),
         ));
         // 5-8: 画师串工作台专属工具
-        tools.register(StudioWorkspaceTool::new(studio_rpc.clone()));
+        tools.register(StudioWorkspaceTool::new(studio_rpc.clone(), recorder.clone()));
         tools.register(ArtistBasketTool::new(
             gallery.clone(),
             settings.clone(),
             app.clone(),
+            recorder.clone(),
         ));
         tools.register(GallerySearchTool::new(gallery.clone(), settings.clone()));
-        tools.register(GalleryProjectTool::new(gallery.clone(), generation.clone()));
+        tools.register(GalleryProjectTool::new(
+            gallery.clone(),
+            generation.clone(),
+            recorder.clone(),
+        ));
         tools.register(MediaDanbooruTool::new(media.clone(), app.clone()));
         tools.register(ReadImageTool::new(
             gallery.clone(),
@@ -329,11 +339,13 @@ impl AgentService {
             settings.clone(),
             kernel.clone(),
             data_dir.to_path_buf(),
+            recorder.clone(),
         ));
         tools.register(ImageOverlayTool::new(
             generation,
-            gallery,
+            gallery.clone(),
             kernel.clone(),
+            recorder,
         ));
 
         let resolver: Arc<dyn super::ai::agent::PermissionResolver> =
@@ -374,6 +386,7 @@ impl AgentService {
             query_engine,
             app,
             kernel,
+            gallery,
             settings,
             input_root,
             aborts: Mutex::new(HashMap::new()),
@@ -711,13 +724,175 @@ impl AgentService {
         self.store.update_message_text(id, text)
     }
 
+    pub fn preview_withdraw(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> AppResult<WithdrawPreview> {
+        self.store.preview_withdraw(session_id, message_id)
+    }
+
     pub fn withdraw_message(
         &self,
         session_id: &str,
         message_id: &str,
-    ) -> AppResult<(String, Vec<AgentAttachment>)> {
+        rollback_workbench: bool,
+        studio_state: Option<&Value>,
+    ) -> AppResult<WithdrawResult> {
         self.cancel(session_id);
-        self.store.withdraw_message(session_id, message_id)
+        let ops = self
+            .store
+            .list_turn_ops_from_message(session_id, message_id)?;
+        let anchor_snippet = self
+            .store
+            .get_message(message_id)
+            .ok()
+            .and_then(|m| m.text)
+            .map(|t| {
+                let single: String = t.trim().chars().take(24).collect();
+                if single.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · 「{single}」")
+                }
+            })
+            .unwrap_or_default();
+        let snap_label = format!("撤回前自动快照{anchor_snippet}");
+        let snap = self.store.create_snapshot(
+            session_id,
+            &snap_label,
+            "auto_withdraw",
+            Some(message_id),
+            rollback_workbench && !ops.is_empty(),
+            studio_state,
+        )?;
+
+        let mut rollback_applied = 0usize;
+        let mut rollback_warnings = Vec::new();
+        let mut studio_restore = None;
+        if rollback_workbench && !ops.is_empty() {
+            let outcome = rollback_ops(&self.gallery, &ops);
+            rollback_applied = outcome.applied;
+            rollback_warnings = outcome.warnings;
+            studio_restore = outcome.studio_restore;
+            if outcome.sync_gallery {
+                self.emit("agent://workbench-sync", json!({ "scope": "gallery" }));
+            }
+            if outcome.sync_basket {
+                self.emit("agent://workbench-sync", json!({ "scope": "basket" }));
+            }
+        }
+
+        let (text, attachments) = self.store.withdraw_message(session_id, message_id)?;
+        Ok(WithdrawResult {
+            text,
+            attachments,
+            snapshot_id: snap.id,
+            rolled_back_workbench: rollback_workbench && !ops.is_empty(),
+            rollback_applied,
+            rollback_warnings,
+            studio_restore,
+        })
+    }
+
+    pub fn list_snapshots(&self, session_id: &str) -> AppResult<Vec<AgentSnapshotSummary>> {
+        self.store.list_snapshots(session_id)
+    }
+
+    pub fn create_snapshot(
+        &self,
+        session_id: &str,
+        label: Option<&str>,
+        studio_state: Option<&Value>,
+    ) -> AppResult<AgentSnapshotSummary> {
+        let final_label = label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("手动快照");
+        self.store.create_snapshot(
+            session_id,
+            final_label,
+            "manual",
+            None,
+            false,
+            studio_state,
+        )
+    }
+
+    pub fn restore_snapshot(
+        &self,
+        session_id: &str,
+        snapshot_id: &str,
+        restore_workbench: bool,
+        current_studio_state: Option<&Value>,
+    ) -> AppResult<RestoreSnapshotResult> {
+        self.cancel(session_id);
+        let target = self.store.get_snapshot(session_id, snapshot_id)?;
+        // 恢复前先自动保存一份当前会话的保护快照，确保恢复操作本身也可逆
+        let backup = self.store.create_snapshot(
+            session_id,
+            &format!("恢复「{}」前自动备份", target.label),
+            "auto_before_restore",
+            None,
+            false,
+            current_studio_state,
+        )?;
+
+        let mut restore_applied = 0usize;
+        let mut restore_warnings = Vec::new();
+        let mut studio_restore = None;
+        if restore_workbench {
+            if target.rolled_back_workbench {
+                // 筛选出撤回锚点及之后的轮次变更进行正序重放
+                let replay_list: Vec<_> = if let Some(anchor) = target.anchor_message_id.as_deref() {
+                    if let Some(pos) = target.messages.iter().position(|m| m.id == anchor) {
+                        let affected_ids: std::collections::HashSet<&str> = target.messages[pos..]
+                            .iter()
+                            .map(|m| m.id.as_str())
+                            .collect();
+                        target
+                            .turn_ops
+                            .iter()
+                            .filter(|op| affected_ids.contains(op.message_id.as_str()))
+                            .cloned()
+                            .collect()
+                    } else {
+                        target.turn_ops.clone()
+                    }
+                } else {
+                    target.turn_ops.clone()
+                };
+                let outcome = replay_ops(&self.gallery, &replay_list);
+                restore_applied = outcome.applied;
+                restore_warnings = outcome.warnings;
+                studio_restore = outcome.studio_restore.or_else(|| target.studio_state.clone());
+                if outcome.sync_gallery {
+                    self.emit("agent://workbench-sync", json!({ "scope": "gallery" }));
+                }
+                if outcome.sync_basket {
+                    self.emit("agent://workbench-sync", json!({ "scope": "basket" }));
+                }
+            } else if target.studio_state.is_some() {
+                studio_restore = target.studio_state.clone();
+                restore_applied = 1;
+            }
+        }
+
+        let session = self
+            .store
+            .replace_session_from_snapshot(session_id, &target)?;
+        Ok(RestoreSnapshotResult {
+            session,
+            backup_snapshot_id: backup.id,
+            restored_workbench: restore_workbench,
+            restore_applied,
+            restore_warnings,
+            studio_restore,
+        })
+    }
+
+    pub fn delete_snapshot(&self, session_id: &str, snapshot_id: &str) -> AppResult<()> {
+        self.store.delete_snapshot(session_id, snapshot_id)
     }
 
     pub fn upload_attachment(
@@ -1518,11 +1693,11 @@ impl AgentService {
                 permission_override: None,
                 initial_attachments: Vec::new(),
                 abort_signal: None,
-                session_id: Some(sid),
+                session_id: Some(sid.clone()),
                 role_state_scope_id: None,
-                correlation_id: Some(uid),
-                rollback_session_id: None,
-                rollback_request_id: None,
+                correlation_id: Some(uid.clone()),
+                rollback_session_id: Some(sid),
+                rollback_request_id: Some(uid),
                 query_source: Some(QuerySource::ReplMainThread),
                 token_stats: None,
                 session_logger: None,

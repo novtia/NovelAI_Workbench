@@ -166,6 +166,15 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
         project_cwd.as_deref(),
     );
     chat_request.prompt = compose_user_prompt(&definition, &prompt);
+    if !initial_attachments.is_empty() {
+        crate::contexts::agent::ai::agent::exec::engine::inject_attachments_into_history(
+            &mut chat_request,
+            &initial_attachments,
+        );
+    }
+    crate::contexts::agent::ai::agent::config::prompts::inject_first_user_prohibitions(
+        &mut chat_request,
+    );
 
     // Persist the rendered system_prompt onto the context so that any
     // `Agent(...)` tool call inside this run can fork-inherit it
@@ -207,7 +216,7 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
         chat_request,
         context,
         tools,
-        initial_attachments,
+        Vec::new(),
         definition.max_turns,
         definition.anchor_tools.clone(),
         on_text_delta,

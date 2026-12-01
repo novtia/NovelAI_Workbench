@@ -12,6 +12,7 @@ use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::{AppError, AppResult};
+use crate::contexts::agent::rollback::TurnOpRecorder;
 
 pub const TOOL_NAME: &str = "StudioWorkspace";
 
@@ -83,10 +84,11 @@ impl StudioRpcRegistry {
 pub struct StudioWorkspaceTool {
     spec: ToolSpec,
     rpc: Arc<StudioRpcRegistry>,
+    recorder: Option<TurnOpRecorder>,
 }
 
 impl StudioWorkspaceTool {
-    pub fn new(rpc: Arc<StudioRpcRegistry>) -> Self {
+    pub fn new(rpc: Arc<StudioRpcRegistry>, recorder: Option<TurnOpRecorder>) -> Self {
         Self {
             spec: ToolSpec {
                 name: TOOL_NAME.into(),
@@ -109,7 +111,7 @@ impl StudioWorkspaceTool {
                         },
                         "uc": {
                             "type": "string",
-                            "description": "写入全局负向提示词（有对白时勿加 no text）。"
+                            "description": "写入全局负向提示词（未获用户明确要求修改全局 UC 时务必省略，严禁私自增删全局 UC 破坏画风锁定）。"
                         },
                         "characters": {
                             "type": "array",
@@ -162,6 +164,7 @@ impl StudioWorkspaceTool {
                 concurrency_safe: false,
             },
             rpc,
+            recorder,
         }
     }
 }
@@ -195,7 +198,35 @@ impl Tool for StudioWorkspaceTool {
                 obj.insert("sessionId".into(), json!(sid));
             }
             match self.rpc.call(payload).await {
-                Ok(val) => {
+                Ok(mut val) => {
+                    let action_str = invocation
+                        .input
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if action_str == "update" {
+                        if let Some(obj) = val.as_object_mut() {
+                            let prev_form = obj.remove("previousForm");
+                            let next_form = obj.remove("form");
+                            let tab_id = obj
+                                .get("tabId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if let (Some(rec), Some(pf), Some(nf)) =
+                                (&self.recorder, prev_form, next_form)
+                            {
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "studio_update",
+                                    "更新生图室提示词与参数",
+                                    Some(&json!({ "tabId": tab_id, "form": pf })),
+                                    Some(&json!({ "tabId": tab_id, "form": nf })),
+                                );
+                            }
+                        }
+                    }
                     let mut res = ToolResult::ok(val);
                     res.metadata = Some(json!({
                         "kind": "studio_workspace",

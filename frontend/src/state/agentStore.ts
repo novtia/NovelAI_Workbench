@@ -6,11 +6,13 @@ import {
   type AgentSession,
   type AgentSessionSummary,
   type AgentSettings,
+  type AgentSnapshotSummary,
   type AssistantBlock,
   type AskUserQuestion,
   type ModelParamSettings,
   type PendingAskUser,
   type PublicModelProvider,
+  type WithdrawPreview,
 } from "@/api/agent";
 import { activeTab, createTabScopedStore, MAIN_TAB_ID, onTabDispose } from "./scoped";
 import { pushToast } from "./toast";
@@ -466,6 +468,8 @@ export type AgentTabState = {
   parentReturnId: string | null;
   draftText: string;
   draftAttachments: AgentAttachment[];
+  snapshots: AgentSnapshotSummary[];
+  withdrawConfirm: { messageId: string; preview: WithdrawPreview; busy?: boolean } | null;
 
   setPanelOpen: (open: boolean) => void;
   togglePanel: () => void;
@@ -498,7 +502,14 @@ export type AgentTabState = {
   compactSession: () => Promise<void>;
   deleteMessage: (id: string) => Promise<void>;
   editMessage: (id: string, text: string, resend?: boolean) => Promise<void>;
-  withdrawMessage: (id: string) => Promise<void>;
+  requestWithdraw: (id: string) => Promise<void>;
+  closeWithdrawConfirm: () => void;
+  confirmWithdraw: (rollbackWorkbench: boolean) => Promise<void>;
+  withdrawMessage: (id: string, rollbackWorkbench?: boolean) => Promise<void>;
+  refreshSnapshots: (sessionId?: string | null) => Promise<void>;
+  createSnapshot: (label?: string) => Promise<void>;
+  restoreSnapshot: (snapshotId: string, restoreWorkbench: boolean) => Promise<void>;
+  deleteSnapshot: (snapshotId: string) => Promise<void>;
   answerAskUser: (answer: string, items?: Array<{ prompt: string; answer: string }>) => Promise<void>;
 };
 
@@ -544,6 +555,8 @@ export const useAgentStore = createTabScopedStore<AgentTabState>((tabId) => (set
     parentReturnId: null,
     draftText: "",
     draftAttachments: [],
+    snapshots: [],
+    withdrawConfirm: null,
 
     setPanelOpen: (open) => {
       set({ panelOpen: open });
@@ -592,10 +605,12 @@ export const useAgentStore = createTabScopedStore<AgentTabState>((tabId) => (set
           messages: loaded.messages,
           parentReturnId: asChildOf,
           draftAttachments: [],
+          withdrawConfirm: null,
         });
         if (!asChildOf) {
           persistTab({ activeId: loaded.session.id });
         }
+        void get().refreshSnapshots(loaded.session.id);
       } catch (e) {
         pushToast(`加载会话失败：${(e as Error).message}`, "error");
       }
@@ -622,6 +637,8 @@ export const useAgentStore = createTabScopedStore<AgentTabState>((tabId) => (set
           messages: [],
           parentReturnId: null,
           draftAttachments: [],
+          snapshots: [],
+          withdrawConfirm: null,
         });
         persistTab({ activeId: session.id });
         useAgentSharedStore.getState().bindSessionTab(session.id, tabId);
@@ -905,19 +922,51 @@ export const useAgentStore = createTabScopedStore<AgentTabState>((tabId) => (set
       }
     },
 
-    withdrawMessage: async (id) => {
+    requestWithdraw: async (id) => {
+      const sid = get().activeId;
+      if (!sid) return;
+      try {
+        const preview = await agentApi.previewWithdraw(sid, id);
+        set({ withdrawConfirm: { messageId: id, preview, busy: false } });
+      } catch (e) {
+        pushToast(`获取撤回预览失败：${(e as Error).message}`, "error");
+      }
+    },
+
+    closeWithdrawConfirm: () => {
+      set({ withdrawConfirm: null });
+    },
+
+    confirmWithdraw: async (rollbackWorkbench) => {
+      const cur = get().withdrawConfirm;
+      if (!cur || cur.busy) return;
+      set({ withdrawConfirm: { ...cur, busy: true } });
+      try {
+        await get().withdrawMessage(cur.messageId, rollbackWorkbench);
+      } finally {
+        set({ withdrawConfirm: null });
+      }
+    },
+
+    withdrawMessage: async (id, rollbackWorkbench = false) => {
       const sid = get().activeId;
       if (!sid) return;
       try {
         pendingDeltas.delete(sid);
-        const { text, attachments } = await agentApi.withdrawMessage(sid, id);
+        const { captureStudioSnapshot, applyStudioSnapshot } = await import("./agentBridge");
+        const studioState = captureStudioSnapshot(tabId);
+        const res = await agentApi.withdrawMessage(sid, id, rollbackWorkbench, studioState);
+        if (res.studioRestore) {
+          applyStudioSnapshot(res.studioRestore);
+        }
         set((s) => {
           const idx = s.messages.findIndex((m) => m.id === id);
           const nextMessages = idx >= 0 ? s.messages.slice(0, idx) : s.messages;
           return {
             messages: nextMessages,
-            draftText: text,
-            draftAttachments: attachments,
+            draftText: res.text,
+            draftAttachments: res.attachments,
+            withdrawConfirm: null,
           };
         });
         useAgentSharedStore.setState((s) => {
@@ -936,10 +985,97 @@ export const useAgentStore = createTabScopedStore<AgentTabState>((tabId) => (set
         if (typeof window !== "undefined" && tabId === activeTab()) {
           window.dispatchEvent(new CustomEvent("wb:agent-focus-composer"));
         }
-        await useAgentSharedStore.getState().refreshSessions();
-        pushToast("已撤回到输入框，可修改后重新发送");
+        await Promise.all([
+          useAgentSharedStore.getState().refreshSessions(),
+          get().refreshSnapshots(sid),
+        ]);
+        if (res.rolledBackWorkbench) {
+          const warnText = res.rollbackWarnings.length
+            ? `（${res.rollbackWarnings.length} 项提示）`
+            : "";
+          pushToast(`已撤回消息、回滚 ${res.rollbackApplied} 项工作台改动并保存快照${warnText}`);
+        } else {
+          pushToast("已撤回到输入框，并自动保存撤回前快照");
+        }
       } catch (e) {
         pushToast(`撤回消息失败：${(e as Error).message}`, "error");
+      }
+    },
+
+    refreshSnapshots: async (sessionId) => {
+      const sid = sessionId ?? get().activeId;
+      if (!sid) {
+        set({ snapshots: [] });
+        return;
+      }
+      try {
+        const snapshots = await agentApi.listSnapshots(sid);
+        if (get().activeId === sid) {
+          set({ snapshots });
+        }
+      } catch {
+        /* ignore */
+      }
+    },
+
+    createSnapshot: async (label) => {
+      const sid = get().activeId;
+      if (!sid) return;
+      try {
+        const { captureStudioSnapshot } = await import("./agentBridge");
+        const studioState = captureStudioSnapshot(tabId);
+        await agentApi.createSnapshot(sid, label, studioState);
+        await get().refreshSnapshots(sid);
+        pushToast("已保存当前会话快照");
+      } catch (e) {
+        pushToast(`保存快照失败：${(e as Error).message}`, "error");
+      }
+    },
+
+    restoreSnapshot: async (snapshotId, restoreWorkbench) => {
+      const sid = get().activeId;
+      if (!sid) return;
+      try {
+        pendingDeltas.delete(sid);
+        const { captureStudioSnapshot, applyStudioSnapshot } = await import("./agentBridge");
+        const currentStudioState = captureStudioSnapshot(tabId);
+        const res = await agentApi.restoreSnapshot(
+          sid,
+          snapshotId,
+          restoreWorkbench,
+          currentStudioState,
+        );
+        if (res.studioRestore) {
+          applyStudioSnapshot(res.studioRestore);
+        }
+        set({
+          activeSession: res.session.session,
+          messages: res.session.messages,
+          withdrawConfirm: null,
+        });
+        await Promise.all([
+          useAgentSharedStore.getState().refreshSessions(),
+          get().refreshSnapshots(sid),
+        ]);
+        if (res.restoredWorkbench && res.restoreApplied > 0) {
+          pushToast(`已恢复快照及 ${res.restoreApplied} 项工作台改动（已自动备份恢复前状态）`);
+        } else {
+          pushToast("已恢复对话快照（已自动备份恢复前状态）");
+        }
+      } catch (e) {
+        pushToast(`恢复快照失败：${(e as Error).message}`, "error");
+      }
+    },
+
+    deleteSnapshot: async (snapshotId) => {
+      const sid = get().activeId;
+      if (!sid) return;
+      try {
+        await agentApi.deleteSnapshot(sid, snapshotId);
+        set((s) => ({ snapshots: s.snapshots.filter((x) => x.id !== snapshotId) }));
+        pushToast("已删除快照");
+      } catch (e) {
+        pushToast(`删除快照失败：${(e as Error).message}`, "error");
       }
     },
 

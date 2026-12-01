@@ -72,7 +72,7 @@ impl PromptCardTool {
                         },
                         "uc": {
                             "type": "string",
-                            "description": "可选全局负向 Prompt。默认省略（直接沿用当前生图室的 UC，无需重复搬运或自填默认 UC）；仅当用户明确要求修改 UC 或需要专门覆盖时才填写。"
+                            "description": "可选全局负向 Prompt。默认务必省略（全局 UC 与画质画风+画师串共同锁死画风，严禁私自覆盖或删改哪怕未加权的 Tag）；仅当用户明确点名要求修改全局 UC 时才填写。"
                         },
                         "characters": {
                             "type": "array",

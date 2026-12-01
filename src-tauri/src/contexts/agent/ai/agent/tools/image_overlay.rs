@@ -18,11 +18,13 @@ use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::{json, Value};
 
 use crate::assets;
+use crate::contexts::agent::ai::agent::core::context::ToolUseContext;
 use crate::contexts::agent::ai::agent::tools::read_image::prepare_image_bytes;
 use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::AppResult;
+use crate::contexts::agent::rollback::TurnOpRecorder;
 use crate::contexts::comic::bubble_draw::draw_coord_grid;
 use crate::contexts::gallery::application::GalleryService;
 use crate::contexts::generation::application::GenerationService;
@@ -36,6 +38,7 @@ pub struct ImageOverlayTool {
     generation: Arc<GenerationService>,
     gallery: Arc<GalleryService>,
     kernel: Arc<Kernel>,
+    recorder: Option<TurnOpRecorder>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,7 @@ impl ImageOverlayTool {
         generation: Arc<GenerationService>,
         gallery: Arc<GalleryService>,
         kernel: Arc<Kernel>,
+        recorder: Option<TurnOpRecorder>,
     ) -> Self {
         Self {
             spec: ToolSpec {
@@ -222,6 +226,7 @@ impl ImageOverlayTool {
             generation,
             gallery,
             kernel,
+            recorder,
         }
     }
 
@@ -310,6 +315,7 @@ impl ImageOverlayTool {
 
     fn store_and_return_image(
         &self,
+        ctx: &ToolUseContext,
         png: &[u8],
         request_type: &str,
         source_hash: Option<&str>,
@@ -370,6 +376,22 @@ impl ImageOverlayTool {
                         obj.insert("savedAlbumId".into(), json!(target_album));
                         if let Some(id) = saved["id"].as_str() {
                             obj.insert("savedArtworkId".into(), json!(id));
+                            if let Some(rec) = &self.recorder {
+                                let label_name = saved["name"].as_str().unwrap_or("合成图");
+                                rec.record_ctx(
+                                    ctx,
+                                    TOOL_NAME,
+                                    "artwork_create",
+                                    format!("修补合成并归档「{label_name}」"),
+                                    None,
+                                    Some(&json!({
+                                        "artworkId": id,
+                                        "albumId": target_album,
+                                        "blobHash": digest,
+                                        "name": label_name,
+                                    })),
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -572,6 +594,7 @@ impl Tool for ImageOverlayTool {
 
             let out_png = copy_png_text_chunks(&base_bytes, &encode_rgba_png(&canvas));
             self.store_and_return_image(
+                invocation.context,
                 &out_png,
                 "image_overlay",
                 base_hash.as_deref(),

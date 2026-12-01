@@ -4145,3 +4145,271 @@ dialog.modal.ag-models-dialog h3 {
   line-height: 1.5;
   color: var(--ink-2);
 }
+
+/* ── 会话快照与撤回确认弹窗 ─────────────────────────────────────────── */
+.ag-snap-btn {
+  position: relative;
+}
+.ag-snap-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--seal, #c84b31);
+  color: #fff;
+  font-size: 9px;
+  line-height: 14px;
+  text-align: center;
+  font-weight: 600;
+  pointer-events: none;
+}
+.ag-snap-pop {
+  width: 332px;
+  max-width: calc(100% - 16px);
+}
+.ag-snap-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.ag-snap-pop-head .mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+.ag-snap-pop-head .mini svg {
+  width: 12px;
+  height: 12px;
+}
+.ag-snap-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line-soft, var(--line));
+}
+.ag-snap-item:last-child {
+  border-bottom: none;
+}
+.ag-snap-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ag-snap-tag {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-3, rgba(255, 255, 255, 0.08));
+  color: var(--ink-3);
+}
+.ag-snap-tag.kind-auto_withdraw {
+  background: rgba(217, 119, 6, 0.16);
+  color: #f59e0b;
+}
+.ag-snap-tag.kind-manual {
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
+}
+.ag-snap-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--ink-1);
+}
+.ag-snap-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-4);
+}
+.ag-snap-item-ops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.ag-snap-item-ops .mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+.ag-snap-item-ops .mini svg {
+  width: 12px;
+  height: 12px;
+}
+
+.ag-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(2px);
+}
+.ag-modal-card {
+  width: 440px;
+  max-width: 100%;
+  background: var(--paper-2, var(--bg-2, #1c1916));
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+.ag-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.ag-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+.ag-modal-title svg {
+  width: 16px;
+  height: 16px;
+  color: var(--seal, #c84b31);
+}
+.ag-modal-close {
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 4px;
+  display: inline-flex;
+}
+.ag-modal-close:hover {
+  background: var(--surface-3, rgba(255, 255, 255, 0.08));
+  color: var(--ink-1);
+}
+.ag-modal-close svg {
+  width: 15px;
+  height: 15px;
+}
+.ag-modal-body {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ag-modal-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+.ag-modal-tip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.1);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+.ag-modal-tip svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  color: #60a5fa;
+}
+.ag-modal-changes {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper-1, rgba(0, 0, 0, 0.16));
+  padding: 8px 10px;
+}
+.ag-modal-changes-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  margin-bottom: 6px;
+}
+.ag-modal-changes-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.ag-modal-changes-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.ag-modal-change-tool {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-3, rgba(255, 255, 255, 0.08));
+  color: var(--ink-3);
+  font-family: var(--font-mono, monospace);
+}
+.ag-modal-change-text {
+  min-width: 0;
+  word-break: break-word;
+}
+.ag-modal-more {
+  margin-top: 6px;
+  border: none;
+  background: transparent;
+  color: var(--seal, #c84b31);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+.ag-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+}
+.ag-modal-foot .mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  padding: 5px 10px;
+}
+.ag-modal-foot .mini svg {
+  width: 13px;
+  height: 13px;
+}

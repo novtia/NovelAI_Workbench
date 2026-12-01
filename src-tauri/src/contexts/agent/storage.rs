@@ -10,8 +10,10 @@ use serde_json::Value;
 use super::error::{AppError, AppResult};
 use super::types::{
     AgentAttachment, AgentDailyUsageStat, AgentMessage, AgentModelUsageStat, AgentSession,
-    AgentSessionSummary, AgentSessionUsageStat, AgentSettings, AgentUsageStats, AgentUsageTotals,
-    CustomAgent, ModelParamSettings, SessionWithMessages, DEFAULT_HISTORY_TURNS,
+    AgentSessionSummary, AgentSessionUsageStat, AgentSettings, AgentSnapshotRecord,
+    AgentSnapshotSummary, AgentUsageStats, AgentUsageTotals, CustomAgent, ModelParamSettings,
+    SessionWithMessages, TurnWorkbenchOp, WithdrawChangeSummary, WithdrawPreview,
+    DEFAULT_HISTORY_TURNS,
 };
 use crate::assets;
 
@@ -87,6 +89,37 @@ CREATE TABLE IF NOT EXISTS agent_custom_agents (
     created_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS agent_turn_ops (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    message_id  TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    tool_name   TEXT NOT NULL,
+    op_kind     TEXT NOT NULL,
+    summary     TEXT NOT NULL,
+    before_json TEXT,
+    after_json  TEXT,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_turn_ops_sess_msg
+    ON agent_turn_ops(session_id, message_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS agent_snapshots (
+    id                    TEXT PRIMARY KEY,
+    session_id            TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    label                 TEXT NOT NULL,
+    trigger_kind          TEXT NOT NULL,
+    anchor_message_id     TEXT,
+    message_count         INTEGER NOT NULL,
+    messages_json         TEXT NOT NULL,
+    turn_ops_json         TEXT NOT NULL DEFAULT '[]',
+    rolled_back_workbench INTEGER NOT NULL DEFAULT 0,
+    studio_state_json     TEXT,
+    created_at            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_snapshots_session
+    ON agent_snapshots(session_id, created_at DESC);
 "#;
 
 pub fn now_ms() -> i64 {
@@ -515,6 +548,17 @@ impl AgentStore {
             }
         }
 
+        // 同步清理被撤回消息关联的轮次工作台变更记录（撤回前已由快照完整备份）
+        conn.execute(
+            "DELETE FROM agent_turn_ops
+             WHERE session_id = ?1
+               AND message_id IN (
+                   SELECT id FROM agent_messages
+                   WHERE session_id = ?1
+                     AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))
+               )",
+            params![session_id, created_at, rowid],
+        )?;
         conn.execute(
             "DELETE FROM agent_messages
              WHERE session_id = ?1
@@ -1073,6 +1117,446 @@ impl AgentStore {
             by_session,
         })
     }
+
+    // ─── Turn Workbench Ops & Session Snapshots ────────────────────────────
+
+    pub fn record_turn_op(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        tool_name: &str,
+        op_kind: &str,
+        summary: &str,
+        before_json: Option<&Value>,
+        after_json: Option<&Value>,
+    ) -> AppResult<TurnWorkbenchOp> {
+        let conn = self.lock_conn();
+        let next_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_turn_ops
+                 WHERE session_id = ?1 AND message_id = ?2",
+                params![session_id, message_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        let id = new_id();
+        let now = now_ms();
+        let before_str = before_json.map(|v| v.to_string());
+        let after_str = after_json.map(|v| v.to_string());
+        conn.execute(
+            "INSERT INTO agent_turn_ops
+                (id, session_id, message_id, seq, tool_name, op_kind, summary, before_json, after_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                session_id,
+                message_id,
+                next_seq,
+                tool_name,
+                op_kind,
+                summary,
+                before_str,
+                after_str,
+                now
+            ],
+        )?;
+        Ok(TurnWorkbenchOp {
+            id,
+            session_id: session_id.to_string(),
+            message_id: message_id.to_string(),
+            seq: next_seq,
+            tool_name: tool_name.to_string(),
+            op_kind: op_kind.to_string(),
+            summary: summary.to_string(),
+            before_json: before_json.cloned(),
+            after_json: after_json.cloned(),
+            created_at: now,
+        })
+    }
+
+    fn map_turn_op_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TurnWorkbenchOp> {
+        let before_raw: Option<String> = r.get(7)?;
+        let after_raw: Option<String> = r.get(8)?;
+        Ok(TurnWorkbenchOp {
+            id: r.get(0)?,
+            session_id: r.get(1)?,
+            message_id: r.get(2)?,
+            seq: r.get(3)?,
+            tool_name: r.get(4)?,
+            op_kind: r.get(5)?,
+            summary: r.get(6)?,
+            before_json: before_raw.and_then(|s| serde_json::from_str(&s).ok()),
+            after_json: after_raw.and_then(|s| serde_json::from_str(&s).ok()),
+            created_at: r.get(9)?,
+        })
+    }
+
+    pub fn list_turn_ops_for_session(&self, session_id: &str) -> AppResult<Vec<TurnWorkbenchOp>> {
+        let conn = self.lock_conn();
+        Self::list_turn_ops_for_session_conn(&conn, session_id)
+    }
+
+    fn list_turn_ops_for_session_conn(
+        conn: &Connection,
+        session_id: &str,
+    ) -> AppResult<Vec<TurnWorkbenchOp>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, message_id, seq, tool_name, op_kind, summary,
+                    before_json, after_json, created_at
+             FROM agent_turn_ops
+             WHERE session_id = ?1
+             ORDER BY created_at ASC, seq ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], Self::map_turn_op_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 列出从指定用户消息起（含该条及其后所有消息）对应的工作台变更记录（按执行时间正序）。
+    pub fn list_turn_ops_from_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> AppResult<Vec<TurnWorkbenchOp>> {
+        let conn = self.lock_conn();
+        let anchor: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT created_at, rowid FROM agent_messages WHERE id = ?1 AND session_id = ?2",
+                params![message_id, session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((created_at, rowid)) = anchor else {
+            return Err(AppError::NotFound(format!("message not found: {message_id}")));
+        };
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, message_id, seq, tool_name, op_kind, summary,
+                    before_json, after_json, created_at
+             FROM agent_turn_ops
+             WHERE session_id = ?1
+               AND message_id IN (
+                   SELECT id FROM agent_messages
+                   WHERE session_id = ?1
+                     AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))
+               )
+             ORDER BY created_at ASC, seq ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![session_id, created_at, rowid],
+            Self::map_turn_op_row,
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn preview_withdraw(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> AppResult<WithdrawPreview> {
+        let conn = self.lock_conn();
+        let anchor: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT created_at, rowid FROM agent_messages WHERE id = ?1 AND session_id = ?2",
+                params![message_id, session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (created_at, rowid) = anchor
+            .ok_or_else(|| AppError::NotFound(format!("message not found: {message_id}")))?;
+        let removed_message_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_messages
+             WHERE session_id = ?1
+               AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))",
+            params![session_id, created_at, rowid],
+            |r| r.get(0),
+        )?;
+        let removed_turn_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_messages
+             WHERE session_id = ?1 AND role = 'user'
+               AND (created_at > ?2 OR (created_at = ?2 AND rowid >= ?3))",
+            params![session_id, created_at, rowid],
+            |r| r.get(0),
+        )?;
+        drop(conn);
+        let ops = self.list_turn_ops_from_message(session_id, message_id)?;
+        let changes: Vec<WithdrawChangeSummary> = ops
+            .into_iter()
+            .map(|op| WithdrawChangeSummary {
+                tool_name: op.tool_name,
+                op_kind: op.op_kind,
+                summary: op.summary,
+            })
+            .collect();
+        Ok(WithdrawPreview {
+            message_id: message_id.to_string(),
+            removed_message_count,
+            removed_turn_count,
+            has_workbench_changes: !changes.is_empty(),
+            changes,
+        })
+    }
+
+    pub fn create_snapshot(
+        &self,
+        session_id: &str,
+        label: &str,
+        trigger_kind: &str,
+        anchor_message_id: Option<&str>,
+        rolled_back_workbench: bool,
+        studio_state: Option<&Value>,
+    ) -> AppResult<AgentSnapshotSummary> {
+        let loaded = self.load_session(session_id)?;
+        let turn_ops = self.list_turn_ops_for_session(session_id)?;
+        let id = new_id();
+        let now = now_ms();
+        let message_count = loaded.messages.len() as i64;
+        let workbench_change_count = turn_ops.len() as i64;
+        let messages_json = serde_json::to_string(&loaded.messages)?;
+        let turn_ops_json = serde_json::to_string(&turn_ops)?;
+        let studio_state_json = studio_state.map(|v| v.to_string());
+        let label_clean = {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                "会话快照".to_string()
+            } else {
+                trimmed.chars().take(120).collect::<String>()
+            }
+        };
+
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO agent_snapshots
+                (id, session_id, label, trigger_kind, anchor_message_id, message_count,
+                 messages_json, turn_ops_json, rolled_back_workbench, studio_state_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                session_id,
+                label_clean,
+                trigger_kind,
+                anchor_message_id,
+                message_count,
+                messages_json,
+                turn_ops_json,
+                if rolled_back_workbench { 1 } else { 0 },
+                studio_state_json,
+                now
+            ],
+        )?;
+        // 每个会话自动快照最多保留最近 30 条，手动快照不自动裁剪
+        if trigger_kind != "manual" {
+            let _ = conn.execute(
+                "DELETE FROM agent_snapshots
+                 WHERE session_id = ?1 AND trigger_kind != 'manual'
+                   AND id NOT IN (
+                       SELECT id FROM agent_snapshots
+                       WHERE session_id = ?1 AND trigger_kind != 'manual'
+                       ORDER BY created_at DESC LIMIT 30
+                   )",
+                params![session_id],
+            );
+        }
+        Ok(AgentSnapshotSummary {
+            id,
+            session_id: session_id.to_string(),
+            label: label_clean,
+            trigger_kind: trigger_kind.to_string(),
+            anchor_message_id: anchor_message_id.map(str::to_string),
+            message_count,
+            workbench_change_count,
+            rolled_back_workbench,
+            created_at: now,
+        })
+    }
+
+    pub fn list_snapshots(&self, session_id: &str) -> AppResult<Vec<AgentSnapshotSummary>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, label, trigger_kind, anchor_message_id,
+                    message_count, turn_ops_json, rolled_back_workbench, created_at
+             FROM agent_snapshots
+             WHERE session_id = ?1
+             ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            let ops_raw: String = r.get(6)?;
+            let workbench_change_count = serde_json::from_str::<Vec<Value>>(&ops_raw)
+                .map(|v| v.len() as i64)
+                .unwrap_or(0);
+            Ok(AgentSnapshotSummary {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                label: r.get(2)?,
+                trigger_kind: r.get(3)?,
+                anchor_message_id: r.get(4)?,
+                message_count: r.get(5)?,
+                workbench_change_count,
+                rolled_back_workbench: r.get::<_, i64>(7)? != 0,
+                created_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_snapshot(
+        &self,
+        session_id: &str,
+        snapshot_id: &str,
+    ) -> AppResult<AgentSnapshotRecord> {
+        let conn = self.lock_conn();
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, label, trigger_kind, anchor_message_id, message_count,
+                        messages_json, turn_ops_json, rolled_back_workbench, studio_state_json, created_at
+                 FROM agent_snapshots
+                 WHERE id = ?1 AND session_id = ?2",
+                params![snapshot_id, session_id],
+                |r| {
+                    let messages_raw: String = r.get(6)?;
+                    let ops_raw: String = r.get(7)?;
+                    let studio_raw: Option<String> = r.get(9)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        messages_raw,
+                        ops_raw,
+                        r.get::<_, i64>(8)? != 0,
+                        studio_raw,
+                        r.get::<_, i64>(10)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound(format!("snapshot not found: {snapshot_id}")))?;
+        let messages: Vec<AgentMessage> = serde_json::from_str(&row.6).unwrap_or_default();
+        let turn_ops: Vec<TurnWorkbenchOp> = serde_json::from_str(&row.7).unwrap_or_default();
+        let studio_state = row
+            .9
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        Ok(AgentSnapshotRecord {
+            id: row.0,
+            session_id: row.1,
+            label: row.2,
+            trigger_kind: row.3,
+            anchor_message_id: row.4,
+            message_count: row.5,
+            messages,
+            turn_ops,
+            rolled_back_workbench: row.8,
+            studio_state,
+            created_at: row.10,
+        })
+    }
+
+    pub fn delete_snapshot(&self, session_id: &str, snapshot_id: &str) -> AppResult<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM agent_snapshots WHERE id = ?1 AND session_id = ?2",
+            params![snapshot_id, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// 用快照完整覆盖当前会话的消息、附件绑定与轮次变更记录（单事务）。
+    pub fn replace_session_from_snapshot(
+        &self,
+        session_id: &str,
+        snapshot: &AgentSnapshotRecord,
+    ) -> AppResult<SessionWithMessages> {
+        {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM agent_turn_ops WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM agent_messages WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            for msg in &snapshot.messages {
+                let params_json = serde_json::to_string(&msg.params)?;
+                tx.execute(
+                    "INSERT INTO agent_messages (id, session_id, role, text, params_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        msg.id,
+                        session_id,
+                        msg.role,
+                        msg.text,
+                        params_json,
+                        msg.created_at
+                    ],
+                )?;
+                for att in &msg.attachments {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO agent_attachments
+                            (id, session_id, message_id, role, mime, rel_path, blob_hash,
+                             width, height, bytes, ord, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        params![
+                            att.id,
+                            session_id,
+                            msg.id,
+                            att.role,
+                            att.mime,
+                            att.rel_path,
+                            att.blob_hash,
+                            att.width,
+                            att.height,
+                            att.bytes,
+                            att.ord,
+                            att.created_at
+                        ],
+                    )?;
+                }
+            }
+            for op in &snapshot.turn_ops {
+                let before_str = op.before_json.as_ref().map(|v| v.to_string());
+                let after_str = op.after_json.as_ref().map(|v| v.to_string());
+                tx.execute(
+                    "INSERT INTO agent_turn_ops
+                        (id, session_id, message_id, seq, tool_name, op_kind, summary,
+                         before_json, after_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        op.id,
+                        session_id,
+                        op.message_id,
+                        op.seq,
+                        op.tool_name,
+                        op.op_kind,
+                        op.summary,
+                        before_str,
+                        after_str,
+                        op.created_at
+                    ],
+                )?;
+            }
+            tx.execute(
+                "UPDATE agent_sessions SET updated_at = ?1 WHERE id = ?2",
+                params![now_ms(), session_id],
+            )?;
+            tx.commit()?;
+        }
+        self.load_session(session_id)
+    }
 }
 
 #[cfg(test)]
@@ -1096,5 +1580,62 @@ mod tests {
         assert_eq!(store.list_sessions().unwrap().len(), 1);
         store.delete_session(&sess.id).unwrap();
         assert!(store.list_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn turn_ops_and_snapshot_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentStore::open(dir.path()).unwrap();
+        let sess = store
+            .create_session(Some("快照测试"), Some("openai"), Some("gpt-4.1"), None, None, false)
+            .unwrap();
+        let m1 = store
+            .insert_message(&sess.id, "user", Some("第一轮"), None)
+            .unwrap();
+        let _a1 = store
+            .insert_message(&sess.id, "assistant", Some("回复一"), None)
+            .unwrap();
+        let m2 = store
+            .insert_message(&sess.id, "user", Some("第二轮修改文档"), None)
+            .unwrap();
+        let _a2 = store
+            .insert_message(&sess.id, "assistant", Some("已修改"), None)
+            .unwrap();
+
+        store
+            .record_turn_op(
+                &sess.id,
+                &m2.id,
+                "GalleryProject",
+                "doc_update",
+                "更新文档「角色设定」",
+                Some(&serde_json::json!({ "docId": "d1", "content": "old" })),
+                Some(&serde_json::json!({ "docId": "d1", "content": "new" })),
+            )
+            .unwrap();
+
+        let preview = store.preview_withdraw(&sess.id, &m2.id).unwrap();
+        assert_eq!(preview.removed_message_count, 2);
+        assert_eq!(preview.removed_turn_count, 1);
+        assert!(preview.has_workbench_changes);
+        assert_eq!(preview.changes.len(), 1);
+
+        let snap = store
+            .create_snapshot(&sess.id, "撤回前快照", "auto_withdraw", Some(&m2.id), true, None)
+            .unwrap();
+        assert_eq!(snap.message_count, 4);
+        assert_eq!(snap.workbench_change_count, 1);
+
+        let (text, _atts) = store.withdraw_message(&sess.id, &m2.id).unwrap();
+        assert_eq!(text, "第二轮修改文档");
+        assert_eq!(store.load_session(&sess.id).unwrap().messages.len(), 2);
+        assert!(store.list_turn_ops_for_session(&sess.id).unwrap().is_empty());
+
+        let rec = store.get_snapshot(&sess.id, &snap.id).unwrap();
+        let restored = store.replace_session_from_snapshot(&sess.id, &rec).unwrap();
+        assert_eq!(restored.messages.len(), 4);
+        assert_eq!(restored.messages[0].id, m1.id);
+        assert_eq!(restored.messages[2].id, m2.id);
+        assert_eq!(store.list_turn_ops_for_session(&sess.id).unwrap().len(), 1);
     }
 }

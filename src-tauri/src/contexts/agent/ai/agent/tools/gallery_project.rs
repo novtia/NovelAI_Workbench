@@ -8,6 +8,7 @@ use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::{AppError, AppResult};
+use crate::contexts::agent::rollback::{capture_album_subtree, TurnOpRecorder};
 use crate::contexts::gallery::application::GalleryService;
 use crate::contexts::generation::application::GenerationService;
 use crate::util::to_client;
@@ -18,10 +19,15 @@ pub struct GalleryProjectTool {
     spec: ToolSpec,
     gallery: Arc<GalleryService>,
     generation: Arc<GenerationService>,
+    recorder: Option<TurnOpRecorder>,
 }
 
 impl GalleryProjectTool {
-    pub fn new(gallery: Arc<GalleryService>, generation: Arc<GenerationService>) -> Self {
+    pub fn new(
+        gallery: Arc<GalleryService>,
+        generation: Arc<GenerationService>,
+        recorder: Option<TurnOpRecorder>,
+    ) -> Self {
         Self {
             spec: ToolSpec {
                 name: TOOL_NAME.into(),
@@ -116,6 +122,7 @@ impl GalleryProjectTool {
             },
             gallery,
             generation,
+            recorder,
         }
     }
 
@@ -209,7 +216,30 @@ impl Tool for GalleryProjectTool {
                         if dir.is_empty() { "rtl" } else { &dir },
                         with_tpl,
                     ) {
-                        Ok(res) => Ok(ToolResult::ok(res)),
+                        Ok(res) => {
+                            if let Some(rec) = &self.recorder {
+                                let root_id = res["album"]["id"]
+                                    .as_str()
+                                    .or_else(|| res["project"]["id"].as_str())
+                                    .unwrap_or("");
+                                let mut ids = Vec::new();
+                                if !root_id.is_empty() {
+                                    ids.push(json!(root_id));
+                                }
+                                let mut after = capture_album_subtree(&self.gallery, root_id)
+                                    .unwrap_or_else(|| json!({}));
+                                after["albumIds"] = Value::Array(ids);
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "album_create",
+                                    format!("新建漫画项目「{name}」"),
+                                    None,
+                                    Some(&after),
+                                );
+                            }
+                            Ok(ToolResult::ok(res))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -228,7 +258,26 @@ impl Tool for GalleryProjectTool {
                         false,
                         false,
                     ) {
-                        Ok(album) => Ok(ToolResult::ok(json!({ "album": album }))),
+                        Ok(album) => {
+                            if let Some(rec) = &self.recorder {
+                                let aid = album["id"].as_str().unwrap_or("");
+                                let after = json!({
+                                    "albumIds": [aid],
+                                    "albums": [album],
+                                    "docs": [],
+                                    "artworks": [],
+                                });
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "album_create",
+                                    format!("新建目录「{name}」"),
+                                    None,
+                                    Some(&after),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "album": album })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -238,8 +287,26 @@ impl Tool for GalleryProjectTool {
                     if album_id.is_empty() || name.is_empty() {
                         return Ok(ToolResult::error("rename_folder 需要提供 album_id 和 name"));
                     }
+                    let prev_name = self
+                        .gallery
+                        .get_album(&album_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| a["name"].as_str().map(str::to_string));
                     match self.gallery.rename_album(&album_id, &name) {
-                        Ok(album) => Ok(ToolResult::ok(json!({ "album": album }))),
+                        Ok(album) => {
+                            if let (Some(rec), Some(old_name)) = (&self.recorder, prev_name) {
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "album_rename",
+                                    format!("重命名目录「{old_name}」→「{name}」"),
+                                    Some(&json!({ "albumId": album_id, "name": old_name })),
+                                    Some(&json!({ "albumId": album_id, "name": name })),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "album": album })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -249,8 +316,31 @@ impl Tool for GalleryProjectTool {
                         return Ok(ToolResult::error("move_folder 需要提供 album_id"));
                     }
                     let parent_id = s("parent_id");
+                    let prev = self.gallery.get_album(&album_id).ok().flatten();
+                    let prev_parent = prev
+                        .as_ref()
+                        .and_then(|a| a["parentId"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let prev_name = prev
+                        .as_ref()
+                        .and_then(|a| a["name"].as_str())
+                        .unwrap_or(&album_id)
+                        .to_string();
                     match self.gallery.move_album(&album_id, &parent_id, None) {
-                        Ok(album) => Ok(ToolResult::ok(json!({ "album": album }))),
+                        Ok(album) => {
+                            if let Some(rec) = &self.recorder {
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "album_move",
+                                    format!("移动目录「{prev_name}」"),
+                                    Some(&json!({ "albumId": album_id, "parentId": prev_parent })),
+                                    Some(&json!({ "albumId": album_id, "parentId": parent_id })),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "album": album })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -259,8 +349,26 @@ impl Tool for GalleryProjectTool {
                     if album_id.is_empty() {
                         return Ok(ToolResult::error("delete_folder 需要提供 album_id"));
                     }
+                    let before_subtree = capture_album_subtree(&self.gallery, &album_id);
+                    let folder_name = before_subtree
+                        .as_ref()
+                        .and_then(|v| v["albums"][0]["name"].as_str())
+                        .unwrap_or(&album_id)
+                        .to_string();
                     match self.gallery.delete_album(&album_id) {
-                        Ok(()) => Ok(ToolResult::ok(json!({ "deleted": true, "albumId": album_id }))),
+                        Ok(()) => {
+                            if let Some(rec) = &self.recorder {
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "album_delete",
+                                    format!("删除目录「{folder_name}」"),
+                                    before_subtree.as_ref(),
+                                    Some(&json!({ "albumId": album_id })),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "deleted": true, "albumId": album_id })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -291,13 +399,43 @@ impl Tool for GalleryProjectTool {
                     let doc_type = s("doc_type");
                     let content = inp.get("content").and_then(Value::as_str);
                     if !doc_id.is_empty() {
+                        let before_doc = self.gallery.get_doc(&doc_id).ok().flatten();
                         match self.gallery.update_doc(
                             &doc_id,
                             if name.is_empty() { None } else { Some(&name) },
                             if doc_type.is_empty() { None } else { Some(&doc_type) },
                             content,
                         ) {
-                            Ok(doc) => return Ok(ToolResult::ok(json!({ "doc": doc }))),
+                            Ok(doc) => {
+                                if let Some(rec) = &self.recorder {
+                                    let label_name = doc["name"].as_str().unwrap_or(&doc_id);
+                                    let before_val = before_doc.as_ref().map(|d| {
+                                        json!({
+                                            "docId": doc_id,
+                                            "albumId": d["albumId"],
+                                            "name": d["name"],
+                                            "docType": d["docType"],
+                                            "content": d["content"],
+                                        })
+                                    });
+                                    let after_val = json!({
+                                        "docId": doc_id,
+                                        "albumId": doc["albumId"],
+                                        "name": doc["name"],
+                                        "docType": doc["docType"],
+                                        "content": doc["content"],
+                                    });
+                                    rec.record_ctx(
+                                        invocation.context,
+                                        TOOL_NAME,
+                                        "doc_update",
+                                        format!("修改文档「{label_name}」"),
+                                        before_val.as_ref(),
+                                        Some(&after_val),
+                                    );
+                                }
+                                return Ok(ToolResult::ok(json!({ "doc": doc })));
+                            }
                             Err(e) => return Ok(ToolResult::error(e.to_string())),
                         }
                     }
@@ -314,6 +452,13 @@ impl Tool for GalleryProjectTool {
                             .find(|d| d["name"].as_str() == Some(name.as_str()))
                         {
                             if let Some(eid) = found["id"].as_str() {
+                                let before_val = json!({
+                                    "docId": eid,
+                                    "albumId": found["albumId"],
+                                    "name": found["name"],
+                                    "docType": found["docType"],
+                                    "content": found["content"],
+                                });
                                 match self.gallery.update_doc(
                                     eid,
                                     Some(&name),
@@ -321,6 +466,23 @@ impl Tool for GalleryProjectTool {
                                     content,
                                 ) {
                                     Ok(doc) => {
+                                        if let Some(rec) = &self.recorder {
+                                            let after_val = json!({
+                                                "docId": eid,
+                                                "albumId": doc["albumId"],
+                                                "name": doc["name"],
+                                                "docType": doc["docType"],
+                                                "content": doc["content"],
+                                            });
+                                            rec.record_ctx(
+                                                invocation.context,
+                                                TOOL_NAME,
+                                                "doc_update",
+                                                format!("修改文档「{name}」"),
+                                                Some(&before_val),
+                                                Some(&after_val),
+                                            );
+                                        }
                                         return Ok(ToolResult::ok(json!({ "doc": doc, "updated": true })));
                                     }
                                     Err(e) => return Ok(ToolResult::error(e.to_string())),
@@ -334,7 +496,26 @@ impl Tool for GalleryProjectTool {
                         if doc_type.is_empty() { "note" } else { &doc_type },
                         content.unwrap_or(""),
                     ) {
-                        Ok(doc) => Ok(ToolResult::ok(json!({ "doc": doc, "created": true }))),
+                        Ok(doc) => {
+                            if let Some(rec) = &self.recorder {
+                                let after_val = json!({
+                                    "docId": doc["id"],
+                                    "albumId": doc["albumId"],
+                                    "name": doc["name"],
+                                    "docType": doc["docType"],
+                                    "content": doc["content"],
+                                });
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "doc_create",
+                                    format!("新建文档「{name}」"),
+                                    None,
+                                    Some(&after_val),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "doc": doc, "created": true })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -343,8 +524,25 @@ impl Tool for GalleryProjectTool {
                     if doc_id.is_empty() {
                         return Ok(ToolResult::error("delete_doc 需要提供 doc_id"));
                     }
+                    let before_doc = self.gallery.get_doc(&doc_id).ok().flatten();
                     match self.gallery.delete_doc(&doc_id) {
-                        Ok(()) => Ok(ToolResult::ok(json!({ "deleted": true, "docId": doc_id }))),
+                        Ok(()) => {
+                            if let Some(rec) = &self.recorder {
+                                let label_name = before_doc
+                                    .as_ref()
+                                    .and_then(|d| d["name"].as_str())
+                                    .unwrap_or(&doc_id);
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "doc_delete",
+                                    format!("删除文档「{label_name}」"),
+                                    before_doc.as_ref(),
+                                    Some(&json!({ "docId": doc_id })),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "deleted": true, "docId": doc_id })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -371,7 +569,26 @@ impl Tool for GalleryProjectTool {
                         if name.is_empty() { None } else { Some(&name) },
                         None,
                     ) {
-                        Ok(item) => Ok(ToolResult::ok(json!({ "item": to_client(item) }))),
+                        Ok(item) => {
+                            if let Some(rec) = &self.recorder {
+                                let label_name = item["name"].as_str().unwrap_or("图片");
+                                let after_val = json!({
+                                    "artworkId": item["id"],
+                                    "albumId": album_id,
+                                    "blobHash": item["hash"],
+                                    "name": label_name,
+                                });
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "artwork_create",
+                                    format!("归档图片「{label_name}」"),
+                                    None,
+                                    Some(&after_val),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "item": to_client(item) })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -386,8 +603,22 @@ impl Tool for GalleryProjectTool {
                             "move_artwork 需要提供 artwork_id 和 target_album_id",
                         ));
                     }
+                    let prev_item = self.gallery.get_item(&artwork_id, false).ok().flatten();
                     match self.gallery.move_item(&artwork_id, &target) {
-                        Ok(item) => Ok(ToolResult::ok(json!({ "item": to_client(item) }))),
+                        Ok(item) => {
+                            if let (Some(rec), Some(prev)) = (&self.recorder, prev_item) {
+                                let label_name = prev["name"].as_str().unwrap_or(&artwork_id);
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "artwork_move",
+                                    format!("移动图片「{label_name}」"),
+                                    Some(&json!({ "artworkId": artwork_id, "albumId": prev["albumId"] })),
+                                    Some(&json!({ "artworkId": artwork_id, "albumId": target })),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "item": to_client(item) })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -399,8 +630,26 @@ impl Tool for GalleryProjectTool {
                             "rename_artwork 需要提供 artwork_id 和 name",
                         ));
                     }
+                    let prev_name = self
+                        .gallery
+                        .get_item(&artwork_id, false)
+                        .ok()
+                        .flatten()
+                        .and_then(|it| it["name"].as_str().map(str::to_string));
                     match self.gallery.rename_item(&artwork_id, &name) {
-                        Ok(item) => Ok(ToolResult::ok(json!({ "item": to_client(item) }))),
+                        Ok(item) => {
+                            if let (Some(rec), Some(old_name)) = (&self.recorder, prev_name) {
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "artwork_rename",
+                                    format!("重命名图片「{old_name}」→「{name}」"),
+                                    Some(&json!({ "artworkId": artwork_id, "name": old_name })),
+                                    Some(&json!({ "artworkId": artwork_id, "name": name })),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({ "item": to_client(item) })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }
@@ -423,11 +672,30 @@ impl Tool for GalleryProjectTool {
                             "reorder_artworks 需要提供 album_id 和 ordered_ids",
                         ));
                     }
+                    let prev_ids: Vec<String> = self
+                        .gallery
+                        .list_items(&album_id, false, None, 0, "manual")
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|it| it["id"].as_str().map(str::to_string))
+                        .collect();
                     match self.gallery.reorder_items(&album_id, &ids) {
-                        Ok(items) => Ok(ToolResult::ok(json!({
-                            "albumId": album_id,
-                            "count": items.len(),
-                        }))),
+                        Ok(items) => {
+                            if let Some(rec) = &self.recorder {
+                                rec.record_ctx(
+                                    invocation.context,
+                                    TOOL_NAME,
+                                    "artwork_reorder",
+                                    format!("调整目录内 {} 张图片顺序", items.len()),
+                                    Some(&json!({ "albumId": album_id, "orderedIds": prev_ids })),
+                                    Some(&json!({ "albumId": album_id, "orderedIds": ids })),
+                                );
+                            }
+                            Ok(ToolResult::ok(json!({
+                                "albumId": album_id,
+                                "count": items.len(),
+                            })))
+                        }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
                 }

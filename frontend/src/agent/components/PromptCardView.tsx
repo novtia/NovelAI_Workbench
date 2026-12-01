@@ -18,6 +18,8 @@ import {
 } from "@/data";
 import type { Character, GenderId } from "@/data/types";
 import { getSelectedStudioForm, handleStudioRpc } from "@/state/agentBridge";
+import { setJobTab } from "@/state/jobTabs";
+import { activeTab } from "@/state/scoped";
 import { pushToast } from "@/state/toast";
 import { LayoutCanvasView, parseLayoutXml } from "./LayoutCanvasView";
 
@@ -225,8 +227,13 @@ export const PromptCardView = memo(function PromptCardView({ data }: { data: Pro
         ...(typeof data.width === "number" ? { width: Math.round(data.width / 64) * 64 } : {}),
         ...(typeof data.height === "number" ? { height: Math.round(data.height / 64) * 64 } : {}),
       };
-      const req = formToPayload(next);
-      await generationApi.submitJob(req);
+      const tabId = activeTab();
+      const req = {
+        ...formToPayload(next),
+        client: { tabId },
+      };
+      const job = await generationApi.submitJob(req);
+      if (job?.id) setJobTab(job.id, tabId);
       pushToast("已沿用生图室参数直接提交生图队列");
     } catch (err) {
       pushToast(`直接生图失败：${(err as Error).message || "未知错误"}`);

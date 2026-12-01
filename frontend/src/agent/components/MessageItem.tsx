@@ -250,7 +250,7 @@ export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessag
   const regenerate = useAgentStore((s) => s.regenerate);
   const deleteMessage = useAgentStore((s) => s.deleteMessage);
   const editMessage = useAgentStore((s) => s.editMessage);
-  const withdrawMessage = useAgentStore((s) => s.withdrawMessage);
+  const requestWithdraw = useAgentStore((s) => s.requestWithdraw);
   const activeId = useAgentStore((s) => s.activeId);
   const busy = useAgentSharedStore((s) => (activeId ? Boolean(s.busyBySession[activeId]) : false));
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -286,8 +286,8 @@ export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessag
             </button>
             <button
               type="button"
-              title="撤回并放回输入框修改（会移除此条及后续回复）"
-              onClick={() => void withdrawMessage(msg.id)}
+              title="撤回并放回输入框修改（自动保存快照，可选回滚工作台改动）"
+              onClick={() => void requestWithdraw(msg.id)}
             >
               <Undo2 />
             </button>

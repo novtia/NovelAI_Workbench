@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
+  getAlbumPathLabel,
   isComicProjectAlbum,
   isSingleArtistAlbum,
   type Album,
@@ -188,7 +189,16 @@ export function AlbumSidebar() {
           onDragStart={(e) => {
             if (locked) return;
             e.dataTransfer.setData("application/x-wb-album", a.id);
-            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData(
+              "application/x-wb-album-ref",
+              JSON.stringify({
+                id: a.id,
+                name: a.name,
+                path: getAlbumPathLabel(albums, a.id),
+                kind: a.kind || "",
+              }),
+            );
+            e.dataTransfer.effectAllowed = "copyMove";
           }}
           onDragOver={(e) => {
             if (locked) return;

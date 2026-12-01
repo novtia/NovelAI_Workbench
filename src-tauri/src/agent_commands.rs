@@ -211,12 +211,83 @@ pub fn agent_edit_message(s: S<'_>, id: String, text: String) -> R {
 }
 
 #[tauri::command(async)]
-pub fn agent_withdraw_message(s: S<'_>, session_id: String, message_id: String) -> R {
-    let (text, attachments) = s
+pub fn agent_preview_withdraw(s: S<'_>, session_id: String, message_id: String) -> R {
+    let preview = s
         .agent
-        .withdraw_message(&session_id, &message_id)
+        .preview_withdraw(&session_id, &message_id)
         .map_err(DomainError::from)?;
-    Ok(json!({ "text": text, "attachments": attachments }))
+    Ok(serde_json::to_value(preview).unwrap_or_default())
+}
+
+#[tauri::command(async)]
+pub fn agent_withdraw_message(
+    s: S<'_>,
+    session_id: String,
+    message_id: String,
+    rollback_workbench: Option<bool>,
+    studio_state: Option<Value>,
+) -> R {
+    let res = s
+        .agent
+        .withdraw_message(
+            &session_id,
+            &message_id,
+            rollback_workbench.unwrap_or(false),
+            studio_state.as_ref(),
+        )
+        .map_err(DomainError::from)?;
+    Ok(serde_json::to_value(res).unwrap_or_default())
+}
+
+#[tauri::command(async)]
+pub fn agent_list_snapshots(s: S<'_>, session_id: String) -> R {
+    let snapshots = s
+        .agent
+        .list_snapshots(&session_id)
+        .map_err(DomainError::from)?;
+    Ok(json!({ "snapshots": snapshots }))
+}
+
+#[tauri::command(async)]
+pub fn agent_create_snapshot(
+    s: S<'_>,
+    session_id: String,
+    label: Option<String>,
+    studio_state: Option<Value>,
+) -> R {
+    let snapshot = s
+        .agent
+        .create_snapshot(&session_id, label.as_deref(), studio_state.as_ref())
+        .map_err(DomainError::from)?;
+    Ok(json!({ "snapshot": snapshot }))
+}
+
+#[tauri::command(async)]
+pub fn agent_restore_snapshot(
+    s: S<'_>,
+    session_id: String,
+    snapshot_id: String,
+    restore_workbench: Option<bool>,
+    current_studio_state: Option<Value>,
+) -> R {
+    let res = s
+        .agent
+        .restore_snapshot(
+            &session_id,
+            &snapshot_id,
+            restore_workbench.unwrap_or(false),
+            current_studio_state.as_ref(),
+        )
+        .map_err(DomainError::from)?;
+    Ok(serde_json::to_value(res).unwrap_or_default())
+}
+
+#[tauri::command(async)]
+pub fn agent_delete_snapshot(s: S<'_>, session_id: String, snapshot_id: String) -> R {
+    s.agent
+        .delete_snapshot(&session_id, &snapshot_id)
+        .map_err(DomainError::from)?;
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command(async)]

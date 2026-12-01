@@ -205,6 +205,30 @@ pub fn render_typeset_item(
         (inset_box(spec.bbox, 0.08), dark)
     };
 
+    render_typeset_into_rect(img, font, spec, safe_rect, is_dark)
+}
+
+/// 直接在指定 `spec.bbox` 内精确居中嵌字（不做二次 `inset_box` 内缩），供矢量气泡引擎精确排版使用。
+pub fn render_typeset_exact(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    spec: &TypesetSpec,
+) -> f32 {
+    let is_dark = if spec.color.is_some() {
+        false
+    } else {
+        super::cleaner::estimate_bubble_bg(img, spec.bbox).1
+    };
+    render_typeset_into_rect(img, font, spec, spec.bbox, is_dark)
+}
+
+fn render_typeset_into_rect(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    spec: &TypesetSpec,
+    safe_rect: [u32; 4],
+    is_dark: bool,
+) -> f32 {
     let text = spec.text.trim();
     if text.is_empty() {
         return 0.0;
@@ -242,6 +266,61 @@ pub fn render_typeset_item(
             color,
             spec.stroke.then_some(stroke_color),
         ),
+    }
+}
+
+/// 精确测量给定字号与最大约束框下，文字实际排版占据的像素宽高 `(total_w, total_h)`。
+/// 与 `render_vertical` / `render_horizontal` 使用完全一致的折行/分列算法。
+pub fn measure_typeset_block(
+    font: &FontArc,
+    raw_text: &str,
+    direction: TextDirection,
+    font_size: f32,
+    max_w: f32,
+    max_h: f32,
+) -> (f32, f32) {
+    match direction {
+        TextDirection::Vertical => {
+            let clean = collapse_vertical_ellipsis(&sanitize_text_for_font(font, raw_text));
+            let text = clean.trim();
+            if text.is_empty() {
+                return (font_size, font_size);
+            }
+            let char_step = font_size * 1.04;
+            let col_step = font_size * 1.20;
+            let max_per_col = ((max_h.max(font_size) / char_step).floor() as usize).max(1);
+            let cols = layout_vertical_columns(text, max_per_col);
+            if cols.is_empty() {
+                return (font_size, font_size);
+            }
+            let max_col_len = cols.iter().map(Vec::len).max().unwrap_or(1) as f32;
+            let total_w = (cols.len() as f32 - 1.0) * col_step + font_size;
+            let total_h = (max_col_len - 1.0) * char_step + font_size;
+            (total_w, total_h)
+        }
+        TextDirection::Horizontal => {
+            let clean = sanitize_text_for_font(font, raw_text);
+            let text = clean.trim();
+            if text.is_empty() {
+                return (font_size, font_size);
+            }
+            let lines = layout_horizontal_lines(font, text, font_size, max_w.max(font_size));
+            if lines.is_empty() {
+                return (font_size, font_size);
+            }
+            let scaled = font.as_scaled(PxScale::from(font_size));
+            let total_w = lines
+                .iter()
+                .map(|line| {
+                    line.chars()
+                        .map(|ch| scaled.h_advance(font.glyph_id(ch)).max(font_size * 0.35))
+                        .sum::<f32>()
+                })
+                .fold(font_size, f32::max);
+            let line_step = font_size * 1.18;
+            let total_h = (lines.len() as f32 - 1.0) * line_step + font_size;
+            (total_w, total_h)
+        }
     }
 }
 

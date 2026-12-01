@@ -9,6 +9,7 @@ use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::{AppError, AppResult};
+use crate::contexts::agent::rollback::TurnOpRecorder;
 use crate::contexts::gallery::application::GalleryService;
 use crate::contexts::settings::application::SettingsService;
 
@@ -19,6 +20,7 @@ pub struct ArtistBasketTool {
     gallery: Arc<GalleryService>,
     settings: Arc<SettingsService>,
     app: Arc<RwLock<Option<AppHandle>>>,
+    recorder: Option<TurnOpRecorder>,
 }
 
 impl ArtistBasketTool {
@@ -26,6 +28,7 @@ impl ArtistBasketTool {
         gallery: Arc<GalleryService>,
         settings: Arc<SettingsService>,
         app: Arc<RwLock<Option<AppHandle>>>,
+        recorder: Option<TurnOpRecorder>,
     ) -> Self {
         Self {
             spec: ToolSpec {
@@ -57,6 +60,7 @@ impl ArtistBasketTool {
             gallery,
             settings,
             app,
+            recorder,
         }
     }
 
@@ -127,6 +131,11 @@ impl Tool for ArtistBasketTool {
                 .and_then(Value::as_str)
                 .unwrap_or("get");
 
+            let prev_basket = if action != "get" {
+                self.gallery.basket().ok()
+            } else {
+                None
+            };
             let artists = match action {
                 "get" => self.gallery.basket(),
                 "add" => {
@@ -136,8 +145,18 @@ impl Tool for ArtistBasketTool {
                         .cloned()
                         .unwrap_or_else(|| json!([]));
                     let res = self.gallery.basket_add(&names);
-                    if res.is_ok() {
+                    if let Ok(ref next_list) = res {
                         self.emit_sync();
+                        if let (Some(rec), Some(prev)) = (&self.recorder, prev_basket.as_ref()) {
+                            rec.record_ctx(
+                                invocation.context,
+                                TOOL_NAME,
+                                "basket_change",
+                                format!("更新画师串篮子（当前 {} 位画师）", next_list.len()),
+                                Some(&json!({ "artists": prev })),
+                                Some(&json!({ "artists": next_list })),
+                            );
+                        }
                     }
                     res
                 }
@@ -148,15 +167,35 @@ impl Tool for ArtistBasketTool {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let res = self.gallery.basket_remove(key);
-                    if res.is_ok() {
+                    if let Ok(ref next_list) = res {
                         self.emit_sync();
+                        if let (Some(rec), Some(prev)) = (&self.recorder, prev_basket.as_ref()) {
+                            rec.record_ctx(
+                                invocation.context,
+                                TOOL_NAME,
+                                "basket_change",
+                                format!("从画师串篮子移除「{key}」"),
+                                Some(&json!({ "artists": prev })),
+                                Some(&json!({ "artists": next_list })),
+                            );
+                        }
                     }
                     res
                 }
                 "clear" => {
                     let res = self.gallery.basket_clear();
-                    if res.is_ok() {
+                    if let Ok(ref next_list) = res {
                         self.emit_sync();
+                        if let (Some(rec), Some(prev)) = (&self.recorder, prev_basket.as_ref()) {
+                            rec.record_ctx(
+                                invocation.context,
+                                TOOL_NAME,
+                                "basket_change",
+                                "清空画师串篮子",
+                                Some(&json!({ "artists": prev })),
+                                Some(&json!({ "artists": next_list })),
+                            );
+                        }
                     }
                     res
                 }

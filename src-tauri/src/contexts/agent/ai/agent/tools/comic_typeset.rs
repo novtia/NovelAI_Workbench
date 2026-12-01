@@ -14,11 +14,13 @@ use image::{DynamicImage, ImageFormat};
 use serde_json::{json, Value};
 
 use crate::assets;
+use crate::contexts::agent::ai::agent::core::context::ToolUseContext;
 use crate::contexts::agent::ai::agent::tools::read_image::prepare_image_bytes;
 use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::AppResult;
+use crate::contexts::agent::rollback::TurnOpRecorder;
 use crate::contexts::comic::bubble_draw::{
     draw_bubble_and_typeset, draw_coord_grid, BubbleStyle, DrawBubbleSpec,
 };
@@ -43,6 +45,7 @@ pub struct ComicTypesetTool {
     settings: Arc<SettingsService>,
     kernel: Arc<Kernel>,
     data_dir: PathBuf,
+    recorder: Option<TurnOpRecorder>,
 }
 
 impl ComicTypesetTool {
@@ -52,6 +55,7 @@ impl ComicTypesetTool {
         settings: Arc<SettingsService>,
         kernel: Arc<Kernel>,
         data_dir: PathBuf,
+        recorder: Option<TurnOpRecorder>,
     ) -> Self {
         Self {
             spec: ToolSpec {
@@ -182,13 +186,13 @@ impl ComicTypesetTool {
                                         "type": "number",
                                         "minimum": 0.05,
                                         "maximum": 0.85,
-                                        "description": "可选气泡归一化宽度；省略则按字数与方向自动计算。"
+                                        "description": "可选气泡最大归一化宽度上限；默认请省略，引擎会自动以全页统一漫画字号紧贴文字生成饱满气泡。"
                                     },
                                     "height": {
                                         "type": "number",
                                         "minimum": 0.05,
                                         "maximum": 0.85,
-                                        "description": "可选气泡归一化高度；省略则按字数与方向自动计算。"
+                                        "description": "可选气泡最大归一化高度上限；默认请省略，引擎会自动紧贴文字生成饱满气泡。"
                                     },
                                     "tail_x": {
                                         "type": "number",
@@ -232,7 +236,7 @@ impl ComicTypesetTool {
                                         "type": "number",
                                         "minimum": 10,
                                         "maximum": 96,
-                                        "description": "可选固定字号（px）；省略则自动计算最佳字号。"
+                                        "description": "可选字号（px）；默认请省略，引擎会按图幅自动采用全页统一的清晰漫画字号并自动贴合气泡，仅在需要特大/特小情绪字时填写。"
                                     },
                                     "stroke": {
                                         "type": "boolean",
@@ -251,6 +255,7 @@ impl ComicTypesetTool {
             settings,
             kernel,
             data_dir,
+            recorder,
         }
     }
 
@@ -504,6 +509,7 @@ impl Tool for ComicTypesetTool {
                     }
                     let out_png = copy_png_text_chunks(&raw_bytes, &encode_rgba_png(&rgba));
                     self.store_and_return_image(
+                        invocation.context,
                         &out_png,
                         "comic_clean",
                         source_hash.as_deref(),
@@ -613,6 +619,7 @@ impl Tool for ComicTypesetTool {
 
                     let out_png = copy_png_text_chunks(&raw_bytes, &encode_rgba_png(&rgba));
                     self.store_and_return_image(
+                        invocation.context,
                         &out_png,
                         "comic_typeset",
                         source_hash.as_deref(),
@@ -752,6 +759,7 @@ impl Tool for ComicTypesetTool {
 
                     let out_png = copy_png_text_chunks(&raw_bytes, &encode_rgba_png(&rgba));
                     self.store_and_return_image(
+                        invocation.context,
                         &out_png,
                         "comic_draw_bubbles",
                         source_hash.as_deref(),
@@ -772,6 +780,7 @@ impl Tool for ComicTypesetTool {
 impl ComicTypesetTool {
     fn store_and_return_image(
         &self,
+        ctx: &ToolUseContext,
         png: &[u8],
         request_type: &str,
         source_hash: Option<&str>,
@@ -832,6 +841,22 @@ impl ComicTypesetTool {
                         obj.insert("savedAlbumId".into(), json!(target_album));
                         if let Some(id) = saved["id"].as_str() {
                             obj.insert("savedArtworkId".into(), json!(id));
+                            if let Some(rec) = &self.recorder {
+                                let label_name = saved["name"].as_str().unwrap_or("嵌字成图");
+                                rec.record_ctx(
+                                    ctx,
+                                    TOOL_NAME,
+                                    "artwork_create",
+                                    format!("嵌字并归档「{label_name}」"),
+                                    None,
+                                    Some(&json!({
+                                        "artworkId": id,
+                                        "albumId": target_album,
+                                        "blobHash": digest,
+                                        "name": label_name,
+                                    })),
+                                );
+                            }
                         }
                     }
                     Err(e) => {

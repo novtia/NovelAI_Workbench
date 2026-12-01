@@ -12,7 +12,7 @@ import {
   useAgentSharedStore,
   useAgentStore,
 } from "./agentStore";
-import { handleStudioRpc } from "./agentBridge";
+import { applyStudioSnapshot, captureStudioSnapshot, handleStudioRpc } from "./agentBridge";
 import { useStudioStore } from "./studioStore";
 import { useTabs } from "./tabs";
 
@@ -80,7 +80,7 @@ describe("StudioWorkspace RPC bridge", () => {
     expect(readBack.isActiveTabStudio).toBe(true);
   });
 
-  it("reads the user-selected studio tab even with multiple studio tabs or after switching away", async () => {
+  it("isolates each tab's studio form and never falls back across tabs when switching views", async () => {
     const { openTab, activateTab } = useTabs.getState();
     const tabA = openTab("studio");
     await handleStudioRpc({ requestId: "a-1", action: "update", prompt: "prompt A" });
@@ -93,13 +93,13 @@ describe("StudioWorkspace RPC bridge", () => {
     expect(readB.tabId).toBe(tabB);
     expect((readB.form as { prompt: string }).prompt).toBe("prompt B");
 
-    // 切到非生图室标签（如 gallery）→ 仍应读取最近选中的 tabB，而不是第一个 tabA
+    // 切到独立的 gallery 标签（第 2 标签）→ 只能读该标签自身表单，绝不能跨标签去读 tabB
     const galleryTab = openTab("gallery");
     activateTab(galleryTab);
-    const readAfterSwitch = await handleStudioRpc({ requestId: "get-recent", action: "get" });
-    expect(readAfterSwitch.tabId).toBe(tabB);
-    expect(readAfterSwitch.isActiveTabStudio).toBe(false);
-    expect((readAfterSwitch.form as { prompt: string }).prompt).toBe("prompt B");
+    const readGallery = await handleStudioRpc({ requestId: "get-gallery", action: "get" });
+    expect(readGallery.tabId).toBe(galleryTab);
+    expect(readGallery.isActiveTabStudio).toBe(false);
+    expect((readGallery.form as { prompt: string }).prompt).not.toBe("prompt B");
 
     // 重新选中 tabA → 读取 tabA
     activateTab(tabA);
@@ -109,36 +109,64 @@ describe("StudioWorkspace RPC bridge", () => {
     expect((readA.form as { prompt: string }).prompt).toBe("prompt A");
   });
 
-  it("routes StudioWorkspace RPC by sessionId to the owning studio tab without stealing focus", async () => {
+  it("routes StudioWorkspace RPC by sessionId to the owning tab even when that tab is in gallery view", async () => {
     const { openTab, activateTab } = useTabs.getState();
-    const tabA = openTab("studio");
-    const tabB = openTab("studio");
+    const galleryTab = openTab("gallery");
+    const studioTab = openTab("studio");
 
-    // 模拟 sess-A 归属 tabA，但当前用户已切换到 tabB
-    useAgentSharedStore.getState().bindSessionTab("sess-A", tabA);
-    activateTab(tabB);
-
+    // 第 3 标签（生图室）写入另一套提示词
+    activateTab(studioTab);
     await handleStudioRpc({
-      requestId: "sess-upd",
+      requestId: "studio-upd",
       action: "update",
-      sessionId: "sess-A",
-      open_studio: true,
-      prompt: "from session A",
+      prompt: "from tab 3 studio",
     });
 
-    // 精准写入 tabA，不覆盖 tabB，且不强行切走当前激活的 tabB
-    expect(useTabs.getState().activeId).toBe(tabB);
-    expect(useStudioStore.forTab(tabA).getState().form.prompt).toBe("from session A");
-    expect(useStudioStore.forTab(tabB).getState().form.prompt).not.toBe("from session A");
+    // sess-2 归属第 2 标签（当前是 gallery 视图）
+    useAgentSharedStore.getState().bindSessionTab("sess-2", galleryTab);
+    useStudioStore.forTab(galleryTab).getState().patchForm({ prompt: "from tab 2 own studio" });
 
-    const readA = await handleStudioRpc({
-      requestId: "sess-get",
+    // 无论当前停留在第 2 标签还是第 3 标签，sess-2 都只能读到第 2 标签自身，绝不跨到第 3 标签
+    const readFromTab3 = await handleStudioRpc({
+      requestId: "sess-get-1",
       action: "get",
-      sessionId: "sess-A",
+      sessionId: "sess-2",
     });
-    expect(readA.tabId).toBe(tabA);
-    expect(readA.isActiveTabStudio).toBe(false);
-    expect((readA.form as { prompt: string }).prompt).toBe("from session A");
+    expect(readFromTab3.tabId).toBe(galleryTab);
+    expect(readFromTab3.isActiveTabStudio).toBe(false);
+    expect((readFromTab3.form as { prompt: string }).prompt).toBe("from tab 2 own studio");
+
+    activateTab(galleryTab);
+    const readFromTab2 = await handleStudioRpc({
+      requestId: "sess-get-2",
+      action: "get",
+      sessionId: "sess-2",
+    });
+    expect(readFromTab2.tabId).toBe(galleryTab);
+    expect((readFromTab2.form as { prompt: string }).prompt).toBe("from tab 2 own studio");
+  });
+
+  it("returns previousForm on studio update and restores it via applyStudioSnapshot", async () => {
+    const { openTab, activateTab } = useTabs.getState();
+    const tab = openTab("studio");
+    activateTab(tab);
+
+    await handleStudioRpc({ requestId: "snap-1", action: "update", prompt: "before prompt" });
+    const snapBefore = captureStudioSnapshot(tab);
+    expect(snapBefore?.form.prompt).toBe("before prompt");
+
+    const upd = await handleStudioRpc({
+      requestId: "snap-2",
+      action: "update",
+      prompt: "after prompt",
+    });
+    expect((upd.previousForm as { prompt: string }).prompt).toBe("before prompt");
+    expect((upd.form as { prompt: string }).prompt).toBe("after prompt");
+    expect(useStudioStore.forTab(tab).getState().form.prompt).toBe("after prompt");
+
+    const ok = applyStudioSnapshot({ tabId: tab, form: upd.previousForm });
+    expect(ok).toBe(true);
+    expect(useStudioStore.forTab(tab).getState().form.prompt).toBe("before prompt");
   });
 });
 

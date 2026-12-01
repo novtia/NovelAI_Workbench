@@ -44,6 +44,7 @@ use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::{AppError, AppResult};
+use crate::contexts::agent::rollback::TurnOpRecorder;
 use crate::contexts::gallery::application::GalleryService;
 use crate::contexts::generation::application::GenerationService;
 use crate::kernel::bus::Kernel;
@@ -56,6 +57,7 @@ pub struct NovelAITool {
     gallery: Arc<GalleryService>,
     kernel: Arc<Kernel>,
     studio_rpc: Arc<StudioRpcRegistry>,
+    recorder: Option<TurnOpRecorder>,
 }
 
 impl NovelAITool {
@@ -64,6 +66,7 @@ impl NovelAITool {
         gallery: Arc<GalleryService>,
         kernel: Arc<Kernel>,
         studio_rpc: Arc<StudioRpcRegistry>,
+        recorder: Option<TurnOpRecorder>,
     ) -> Self {
         Self {
             spec: ToolSpec {
@@ -82,7 +85,7 @@ impl NovelAITool {
                         },
                         "uc": {
                             "type": "string",
-                            "description": "全局负向提示词（留空沿用工作台默认预设；有对白时勿加 no text）。"
+                            "description": "可选全局负向提示词。默认务必省略（自动 100% 原样继承生图室当前全局 UC 与画风+画师串共同锁死画风；修复漫画单图或普通生图严禁传入/删改全局 UC，仅在用户明确要求修改全局 UC 时填写；局部排除请写角色槽 characters[].uc）。"
                         },
                         "prepend_basket": {
                             "type": "boolean",
@@ -164,6 +167,7 @@ impl NovelAITool {
             gallery,
             kernel,
             studio_rpc,
+            recorder,
         }
     }
 }
@@ -275,11 +279,16 @@ impl Tool for NovelAITool {
             ) {
                 obj.insert("sessionId".into(), json!(sid));
             }
-            let studio_form: Option<Value> = self
-                .studio_rpc
-                .call(rpc_req)
-                .await
-                .ok()
+            let studio_resp: Option<Value> = self.studio_rpc.call(rpc_req).await.ok();
+            let studio_tab_id: Option<String> = studio_resp
+                .as_ref()
+                .and_then(|resp| resp.get("tabId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let studio_form: Option<Value> = studio_resp
+                .as_ref()
                 .and_then(|resp| resp.get("form").cloned())
                 .filter(|v| v.is_object());
 
@@ -524,6 +533,9 @@ impl Tool for NovelAITool {
                 if let Some(v) = studio_bool("decrisper") {
                     obj.insert("decrisper".into(), json!(v));
                 }
+                if let Some(tid) = studio_tab_id.as_deref() {
+                    obj.insert("client".into(), json!({ "tabId": tid }));
+                }
             }
 
             let job = match self.generation.enqueue(&payload) {
@@ -614,6 +626,22 @@ impl Tool for NovelAITool {
                                     Ok(saved) => {
                                         if let Some(id) = saved["id"].as_str() {
                                             saved_ids.push(id.to_string());
+                                            if let Some(rec) = &self.recorder {
+                                                let label_name = saved["name"].as_str().unwrap_or("生图");
+                                                rec.record_ctx(
+                                                    invocation.context,
+                                                    TOOL_NAME,
+                                                    "artwork_create",
+                                                    format!("生图并归档「{label_name}」"),
+                                                    None,
+                                                    Some(&json!({
+                                                        "artworkId": id,
+                                                        "albumId": target_album,
+                                                        "blobHash": hash,
+                                                        "name": label_name,
+                                                    })),
+                                                );
+                                            }
                                         }
                                     }
                                     Err(e) => save_warnings.push(e.to_string()),

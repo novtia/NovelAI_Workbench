@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
-import { ArrowLeft, BarChart3, ChevronDown, PanelRightClose, Plus, Settings, Trash2 } from "lucide-react";
+import { ArrowLeft, BarChart3, ChevronDown, History, PanelRightClose, Plus, RotateCcw, Settings, Trash2 } from "lucide-react";
 import { clearStudioShotDrag, fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
 import { useAgentSharedStore, useAgentStore } from "@/state/agentStore";
 import { useSession } from "@/state/session";
@@ -8,6 +8,7 @@ import { AgentAskUserBar } from "./AgentAskUserBar";
 import { AgentComposer } from "./AgentComposer";
 import { AgentStatsView } from "./AgentStatsView";
 import { ActiveStreamMessage, MessageItem } from "./components/MessageItem";
+import { WithdrawConfirmModal } from "./components/WithdrawConfirmModal";
 
 const QUICK_PROMPTS = [
   "先查看当前生图室表单和画师串篮子，帮我优化主体提示词并设计双角色提示卡填入生图室。",
@@ -23,6 +24,7 @@ export function AgentPanel() {
   const activeId = useAgentStore((s) => s.activeId);
   const activeSession = useAgentStore((s) => s.activeSession);
   const messages = useAgentStore((s) => s.messages);
+  const snapshots = useAgentStore((s) => s.snapshots);
   const parentReturnId = useAgentStore((s) => s.parentReturnId);
   const busy = useAgentSharedStore((s) => (activeId ? Boolean(s.busyBySession[activeId]) : false));
   const pendingAsk = useAgentSharedStore((s) =>
@@ -38,9 +40,14 @@ export function AgentPanel() {
   const send = useAgentStore((s) => s.send);
   const addBlobAttachment = useAgentStore((s) => s.addBlobAttachment);
   const addFileAttachment = useAgentStore((s) => s.addFileAttachment);
+  const createSnapshot = useAgentStore((s) => s.createSnapshot);
+  const restoreSnapshot = useAgentStore((s) => s.restoreSnapshot);
+  const deleteSnapshot = useAgentStore((s) => s.deleteSnapshot);
+  const refreshSnapshots = useAgentStore((s) => s.refreshSnapshots);
   const setView = useSession((s) => s.setView);
 
   const [sessOpen, setSessOpen] = useState(false);
+  const [snapOpen, setSnapOpen] = useState(false);
   const [statsOpen, setStatsOpen] = useState(false);
   const popRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -75,15 +82,16 @@ export function AgentPanel() {
   }, [open, hydrate]);
 
   useEffect(() => {
-    if (!sessOpen) return;
+    if (!sessOpen && !snapOpen) return;
     const onDoc = (e: MouseEvent) => {
       if (popRef.current && !popRef.current.contains(e.target as Node)) {
         setSessOpen(false);
+        setSnapOpen(false);
       }
     };
     window.addEventListener("mousedown", onDoc);
     return () => window.removeEventListener("mousedown", onDoc);
-  }, [sessOpen]);
+  }, [sessOpen, snapOpen]);
 
   // 切换会话或新消息落袋时贴底（使用 rAF 避免同步触发布局重排）
   useEffect(() => {
@@ -174,6 +182,7 @@ export function AgentPanel() {
             title="新建对话"
             onClick={() => {
               setSessOpen(false);
+              setSnapOpen(false);
               setStatsOpen(false);
               void createSession();
             }}
@@ -182,10 +191,27 @@ export function AgentPanel() {
           </button>
           <button
             type="button"
+            className={`icon-btn ag-snap-btn${snapOpen ? " active" : ""}`}
+            title="会话快照与恢复"
+            disabled={!activeId}
+            onClick={() => {
+              setSessOpen(false);
+              setStatsOpen(false);
+              const next = !snapOpen;
+              setSnapOpen(next);
+              if (next && activeId) void refreshSnapshots(activeId);
+            }}
+          >
+            <History />
+            {snapshots.length > 0 ? <span className="ag-snap-badge">{snapshots.length}</span> : null}
+          </button>
+          <button
+            type="button"
             className={`icon-btn${statsOpen ? " active" : ""}`}
             title={statsOpen ? "返回对话" : "Token 消耗统计"}
             onClick={() => {
               setSessOpen(false);
+              setSnapOpen(false);
               setStatsOpen((v) => !v);
             }}
           >
@@ -242,6 +268,94 @@ export function AgentPanel() {
                     </button>
                   </div>
                 ))
+              )}
+            </div>
+          </div>
+        ) : null}
+        {snapOpen ? (
+          <div className="ag-sess-pop ag-snap-pop">
+            <div className="ag-snap-pop-head">
+              <span>会话快照（{snapshots.length}）</span>
+              <button
+                type="button"
+                className="mini"
+                disabled={!activeId || busy}
+                onClick={() => void createSnapshot()}
+              >
+                <Plus /> 保存当前快照
+              </button>
+            </div>
+            <div className="ag-sess-list">
+              {snapshots.length === 0 ? (
+                <div style={{ padding: "14px 8px", color: "var(--ink-4)", fontSize: 12, textAlign: "center" }}>
+                  暂无快照（撤回消息时会自动创建，也可手动保存）
+                </div>
+              ) : (
+                snapshots.map((sn) => {
+                  const tagText =
+                    sn.triggerKind === "manual"
+                      ? "手动"
+                      : sn.triggerKind === "auto_before_restore"
+                        ? "恢复前"
+                        : "撤回前";
+                  const timeStr = new Date(sn.createdAt).toLocaleString("zh-CN", {
+                    month: "2-digit",
+                    day: "2-digit",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  });
+                  return (
+                    <div key={sn.id} className="ag-snap-item">
+                      <div className="ag-snap-item-top">
+                        <span className={`ag-snap-tag kind-${sn.triggerKind}`}>{tagText}</span>
+                        <span className="ag-snap-label" title={sn.label}>
+                          {sn.label}
+                        </span>
+                        <button
+                          type="button"
+                          className="ag-sess-item-del"
+                          title="删除快照"
+                          onClick={() => void deleteSnapshot(sn.id)}
+                        >
+                          <Trash2 />
+                        </button>
+                      </div>
+                      <div className="ag-snap-item-meta">
+                        <span>{sn.messageCount} 条消息</span>
+                        {sn.workbenchChangeCount > 0 ? (
+                          <span>· {sn.workbenchChangeCount} 项工作台记录</span>
+                        ) : null}
+                        <span>· {timeStr}</span>
+                      </div>
+                      <div className="ag-snap-item-ops">
+                        <button
+                          type="button"
+                          className="mini"
+                          disabled={busy}
+                          onClick={() => {
+                            setSnapOpen(false);
+                            void restoreSnapshot(sn.id, false);
+                          }}
+                        >
+                          <RotateCcw /> 仅恢复对话
+                        </button>
+                        {sn.rolledBackWorkbench || sn.workbenchChangeCount > 0 ? (
+                          <button
+                            type="button"
+                            className="mini primary"
+                            disabled={busy}
+                            onClick={() => {
+                              setSnapOpen(false);
+                              void restoreSnapshot(sn.id, true);
+                            }}
+                          >
+                            <RotateCcw /> 恢复对话+工作台
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
@@ -329,6 +443,7 @@ export function AgentPanel() {
           {!parentReturnId ? <AgentComposer /> : null}
         </>
       )}
+      <WithdrawConfirmModal />
     </aside>
   );
 }

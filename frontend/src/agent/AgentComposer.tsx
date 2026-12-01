@@ -188,6 +188,9 @@ export function AgentComposer() {
     const types = [...dt.types];
     return (
       hasStudioShotPayload(dt) ||
+      types.includes("application/x-wb-artworks-blobs") ||
+      types.includes("application/x-wb-doc-ref") ||
+      types.includes("application/x-wb-album-ref") ||
       types.includes("Files") ||
       types.includes("text/uri-list") ||
       types.includes("text/html")
@@ -216,11 +219,99 @@ export function AgentComposer() {
     }
   };
 
+  const appendDraftRef = (refText: string) => {
+    const cur = useAgentStore.getState().draftText || "";
+    const sep = cur.trim().length > 0 && !cur.endsWith("\n") && !cur.endsWith(" ") ? "\n" : "";
+    setDraftText(`${cur}${sep}${refText} `);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+    });
+  };
+
   const onDrop = async (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     setDragOver(false);
     useUiStore.getState().hideOverlay();
+
+    // 1) 工作台多选图片批量拖入
+    const rawBatchBlobs = e.dataTransfer.getData("application/x-wb-artworks-blobs");
+    if (rawBatchBlobs) {
+      try {
+        const list = JSON.parse(rawBatchBlobs) as Array<{
+          id?: string;
+          blobHash?: string;
+          url?: string;
+          name?: string;
+        }>;
+        if (Array.isArray(list) && list.length > 0) {
+          clearStudioShotDrag();
+          for (const item of list) {
+            const hash = item.blobHash || extractBlobHash(item.url);
+            if (hash) {
+              void addBlobAttachment(hash);
+            } else if (item.url) {
+              const file = await fileFromShotRef({
+                id: item.id || "",
+                blobHash: item.blobHash,
+                url: item.url,
+                name: item.name,
+              });
+              if (file) void addFileAttachment(file);
+            }
+          }
+          textareaRef.current?.focus();
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    // 2) 工作台项目文档拖入
+    const rawDocRef = e.dataTransfer.getData("application/x-wb-doc-ref");
+    if (rawDocRef) {
+      try {
+        const doc = JSON.parse(rawDocRef) as {
+          id?: string;
+          albumId?: string;
+          name?: string;
+          path?: string;
+        };
+        if (doc?.id) {
+          const loc = doc.path ? `${doc.path}/${doc.name || "文档"}` : doc.name || "文档";
+          appendDraftRef(`[项目文档: ${loc} (doc_id: ${doc.id}, album_id: ${doc.albumId || ""})]`);
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    // 3) 工作台目录 / 漫画项目拖入
+    const rawAlbumRef = e.dataTransfer.getData("application/x-wb-album-ref");
+    if (rawAlbumRef) {
+      try {
+        const folder = JSON.parse(rawAlbumRef) as {
+          id?: string;
+          name?: string;
+          path?: string;
+          kind?: string;
+        };
+        if (folder?.id) {
+          const label = folder.kind === "comicProject" ? "漫画项目" : "图库目录";
+          appendDraftRef(`[${label}: ${folder.path || folder.name || "目录"} (album_id: ${folder.id})]`);
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
     const shot = readStudioShotDrag(e.dataTransfer);
     clearStudioShotDrag();
     if (shot) {
