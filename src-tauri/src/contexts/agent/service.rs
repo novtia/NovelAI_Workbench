@@ -1604,6 +1604,41 @@ impl AgentService {
             _ => {}
         }
 
+        // 若当前会话在输入框绑定了有效的漫画项目，则注入 `<bound_project>` 项目提示词并透传给工具上下文
+        let bound_project_id = session
+            .llm_params
+            .resolved_project_id()
+            .and_then(|pid| match self.gallery.get_active_comic_project(&pid) {
+                Ok(Some(proj)) => {
+                    let tree_summary = self
+                        .gallery
+                        .get_album_tree(Some(&pid))
+                        .map(|t| super::ai::agent::config::prompts::format_project_tree_summary(&t))
+                        .unwrap_or_default();
+                    let info = super::ai::agent::config::prompts::BoundProjectPromptInfo {
+                        project_id: pid.clone(),
+                        name: proj["name"].as_str().unwrap_or("未命名项目").to_string(),
+                        description: proj["meta"]["description"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string(),
+                        reading_direction: proj["meta"]["readingDirection"]
+                            .as_str()
+                            .unwrap_or("rtl")
+                            .to_string(),
+                        tree_summary,
+                    };
+                    let project_block =
+                        super::ai::agent::config::prompts::render_bound_project_prompt(&info);
+                    if !definition.system_prompt.trim().is_empty() {
+                        definition.system_prompt.push('\n');
+                    }
+                    definition.system_prompt.push_str(&project_block);
+                    Some(pid)
+                }
+                _ => None,
+            });
+
         // 构造过滤后的工具池（保留 TodoList 句柄）
         let worker_pool = Arc::new(ToolPool::new());
         for (_, tool) in self
@@ -1695,6 +1730,7 @@ impl AgentService {
                 abort_signal: None,
                 session_id: Some(sid.clone()),
                 role_state_scope_id: None,
+                project_id: bound_project_id,
                 correlation_id: Some(uid.clone()),
                 rollback_session_id: Some(sid),
                 rollback_request_id: Some(uid),

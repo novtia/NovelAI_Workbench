@@ -80,6 +80,60 @@ impl GalleryService {
         }
     }
 
+    /// 返回指定 ID 对应的未删除漫画项目（`kind == "comicProject"`）；不存在或已删除则返回 `Ok(None)`。
+    pub fn get_active_comic_project(&self, project_id: &str) -> Res<Option<Value>> {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return Ok(None);
+        }
+        let Some(album) = self.get_album(pid)? else {
+            return Ok(None);
+        };
+        if album["deleted"].as_bool().unwrap_or(false) {
+            return Ok(None);
+        }
+        if album["kind"].as_str() != Some(COMIC_PROJECT_KIND) {
+            return Ok(None);
+        }
+        Ok(Some(album))
+    }
+
+    /// 判断目标目录 `album_id` 是否属于项目 `project_id` 自身或其任意后代子目录。
+    pub fn is_album_within_project(&self, album_id: &str, project_id: &str) -> Res<bool> {
+        let aid = album_id.trim();
+        let pid = project_id.trim();
+        if aid.is_empty() || pid.is_empty() {
+            return Ok(false);
+        }
+        let Some(root) = self.get_album(pid)? else {
+            return Ok(false);
+        };
+        if root["deleted"].as_bool().unwrap_or(false) {
+            return Ok(false);
+        }
+        if aid == pid {
+            return Ok(true);
+        }
+        let mut cursor = aid.to_string();
+        for _ in 0..32 {
+            let Some(album) = self.get_album(&cursor)? else {
+                return Ok(false);
+            };
+            if album["deleted"].as_bool().unwrap_or(false) {
+                return Ok(false);
+            }
+            let parent = album["parentId"].as_str().unwrap_or("").trim();
+            if parent.is_empty() {
+                return Ok(false);
+            }
+            if parent == pid {
+                return Ok(true);
+            }
+            cursor = parent.to_string();
+        }
+        Ok(false)
+    }
+
     pub fn active_album_count(&self) -> Res<i64> {
         let conn = self.k.store.connect()?;
         Ok(conn.query_row(
@@ -1591,5 +1645,86 @@ mod tests {
         svc.delete_album(&proj_id).unwrap();
         assert!(svc.get_album(&raw_id).unwrap().is_none());
         assert!(svc.get_doc(&doc_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn album_within_project_and_active_comic_project_checks() {
+        let (_dir, svc) = make_service();
+
+        let p1 = svc
+            .create_comic_project("项目A", "简介A", "rtl", true)
+            .unwrap();
+        let p1_id = p1["album"]["id"].as_str().unwrap().to_string();
+        let p1_raw_id = p1["folders"]["chapter01Raw"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let p2 = svc
+            .create_comic_project("项目B", "简介B", "ltr", true)
+            .unwrap();
+        let p2_id = p2["album"]["id"].as_str().unwrap().to_string();
+        let p2_raw_id = p2["folders"]["chapter01Raw"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let plain = svc
+            .create_album_ex("普通图库", "", "", json!({}), None, false, false)
+            .unwrap();
+        let plain_id = plain["id"].as_str().unwrap().to_string();
+
+        // get_active_comic_project 仅命中未删除的 comicProject
+        assert!(svc.get_active_comic_project(&p1_id).unwrap().is_some());
+        assert!(svc.get_active_comic_project(&plain_id).unwrap().is_none());
+        assert!(svc.get_active_comic_project("not_exist").unwrap().is_none());
+
+        // is_album_within_project 校验项目根与多层后代
+        assert!(svc.is_album_within_project(&p1_id, &p1_id).unwrap());
+        assert!(svc.is_album_within_project(&p1_raw_id, &p1_id).unwrap());
+        assert!(!svc.is_album_within_project(&p2_id, &p1_id).unwrap());
+        assert!(!svc.is_album_within_project(&p2_raw_id, &p1_id).unwrap());
+        assert!(!svc.is_album_within_project(&plain_id, &p1_id).unwrap());
+        assert!(!svc.is_album_within_project("not_exist", &p1_id).unwrap());
+
+        // ensure_album_in_bound_project 公共工具校验
+        let ctx_unbound = crate::contexts::agent::ai::agent::core::context::ToolUseContext::builder(
+            crate::contexts::agent::ai::agent::types::AgentId::new(),
+            std::path::PathBuf::from("."),
+        )
+        .build()
+        .0;
+        assert!(crate::contexts::agent::ai::agent::tools::ensure_album_in_bound_project(
+            &svc,
+            ctx_unbound.as_ref(),
+            &p2_raw_id
+        )
+        .is_ok());
+
+        let ctx_bound = crate::contexts::agent::ai::agent::core::context::ToolUseContext::builder(
+            crate::contexts::agent::ai::agent::types::AgentId::new(),
+            std::path::PathBuf::from("."),
+        )
+        .project_id(&p1_id)
+        .build()
+        .0;
+        assert!(crate::contexts::agent::ai::agent::tools::ensure_album_in_bound_project(
+            &svc,
+            ctx_bound.as_ref(),
+            &p1_raw_id
+        )
+        .is_ok());
+        assert!(crate::contexts::agent::ai::agent::tools::ensure_album_in_bound_project(
+            &svc,
+            ctx_bound.as_ref(),
+            &p2_raw_id
+        )
+        .is_err());
+        assert!(crate::contexts::agent::ai::agent::tools::ensure_album_in_bound_project(
+            &svc,
+            ctx_bound.as_ref(),
+            &plain_id
+        )
+        .is_err());
     }
 }

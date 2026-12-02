@@ -35,6 +35,11 @@ pub struct ToolUseContext {
     /// the session id. Set alongside `session_id` for main/sub-agent runs.
     pub role_state_scope_id: Option<String>,
 
+    /// Bound comic project album id selected in the composer. When `Some`,
+    /// project management and album archiving tools are restricted to this
+    /// project and its descendant folders.
+    pub project_id: Option<String>,
+
     /// Correlates all token events within one user send / assistant reply turn.
     pub correlation_id: Option<String>,
 
@@ -126,6 +131,7 @@ impl ToolUseContext {
             cwd: self.cwd.clone(),
             session_id: self.session_id.clone(),
             role_state_scope_id: self.role_state_scope_id.clone(),
+            project_id: self.project_id.clone(),
             correlation_id: self.correlation_id.clone(),
             rollback_session_id: self.rollback_session_id.clone(),
             rollback_request_id: self.rollback_request_id.clone(),
@@ -300,6 +306,7 @@ pub struct ToolUseContextBuilder {
     parent_system_prompt: Option<String>,
     session_id: Option<String>,
     role_state_scope_id: Option<String>,
+    project_id: Option<String>,
     correlation_id: Option<String>,
     rollback_session_id: Option<String>,
     rollback_request_id: Option<String>,
@@ -321,6 +328,7 @@ impl ToolUseContextBuilder {
             parent_system_prompt: None,
             session_id: None,
             role_state_scope_id: None,
+            project_id: None,
             correlation_id: None,
             rollback_session_id: None,
             rollback_request_id: None,
@@ -343,6 +351,11 @@ impl ToolUseContextBuilder {
 
     pub fn role_state_scope_id(mut self, scope_id: impl Into<String>) -> Self {
         self.role_state_scope_id = Some(scope_id.into());
+        self
+    }
+
+    pub fn project_id(mut self, project_id: impl Into<String>) -> Self {
+        self.project_id = Some(project_id.into());
         self
     }
 
@@ -406,6 +419,7 @@ impl ToolUseContextBuilder {
             cwd: self.cwd,
             session_id: self.session_id,
             role_state_scope_id: self.role_state_scope_id,
+            project_id: self.project_id,
             correlation_id: self.correlation_id,
             rollback_session_id: self.rollback_session_id,
             rollback_request_id: self.rollback_request_id,

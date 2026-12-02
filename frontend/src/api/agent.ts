@@ -10,6 +10,7 @@ export type ModelParamSettings = {
   thinkingEffort?: string | null;
   persona?: string | null;
   nsfwInputMode?: boolean;
+  projectId?: string | null;
 };
 
 export type ModelServiceModel = {

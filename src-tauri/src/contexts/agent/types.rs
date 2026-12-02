@@ -28,11 +28,22 @@ pub struct ModelParamSettings {
     /// 是否开启 `/NSFW` 文件阅读模式（用户输入写入 `input.txt`，由模型调用 `ReadUserInput` 读取）。
     #[serde(default, alias = "nsfw_input_mode")]
     pub nsfw_input_mode: bool,
+    /// 当前会话绑定的漫画项目 ID（为空表示不限制项目范围）。
+    #[serde(default, alias = "project_id", skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 impl ModelParamSettings {
     pub fn resolved_persona(&self) -> Option<String> {
         self.persona
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn resolved_project_id(&self) -> Option<String> {
+        self.project_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())

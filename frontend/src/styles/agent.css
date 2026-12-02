@@ -1762,6 +1762,60 @@ html[data-ui="dark"] .ag-lightbox-img {
   padding: 0 4px;
 }
 
+.ag-project-group {
+  flex: 0 1 auto;
+  min-width: 66px;
+  max-width: 132px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 4px 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: 2px;
+  background: var(--paper-3);
+  overflow: hidden;
+}
+
+.ag-project-group.active {
+  border-color: var(--zhu);
+  background: var(--zhu-soft);
+}
+
+.ag-project-ico {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  color: var(--ink-3);
+}
+
+.ag-project-group.active .ag-project-ico {
+  color: var(--zhu);
+}
+
+.ag-project-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  padding: 0 2px;
+  outline: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.ag-project-group.active .ag-project-select {
+  color: var(--zhu);
+}
+
+.ag-project-select option {
+  background: var(--paper-2);
+  color: var(--ink-1);
+}
+
 .ag-think-group {
   flex: 0 0 auto;
   display: inline-flex;

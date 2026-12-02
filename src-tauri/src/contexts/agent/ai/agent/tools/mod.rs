@@ -170,6 +170,37 @@ pub fn forced_tool_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Validate that `album_id` belongs to the session's bound comic project
+/// (the project root itself or any of its descendant folders).
+/// When no project is bound (`ctx.project_id` is `None`), always allows.
+pub fn ensure_album_in_bound_project(
+    gallery: &crate::contexts::gallery::application::GalleryService,
+    ctx: &ToolUseContext,
+    album_id: &str,
+) -> Result<(), String> {
+    let Some(bound_pid) = ctx
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let aid = album_id.trim();
+    if aid.is_empty() {
+        return Err(format!(
+            "当前会话已锁定漫画项目（project_id: {bound_pid}），目标目录不能为空，必须指定该项目或其子目录。"
+        ));
+    }
+    match gallery.is_album_within_project(aid, bound_pid) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "权限拒绝：当前会话已锁定漫画项目（project_id: {bound_pid}），禁止访问或写入项目外目录（album_id: {aid}）。请仅在当前项目及其子目录内操作。"
+        )),
+        Err(e) => Err(format!("校验项目归属失败: {e}")),
+    }
+}
+
 /// Async return type used by tools without `async-trait`.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = AppResult<ToolResult>> + Send + 'a>>;
 

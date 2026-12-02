@@ -439,6 +439,8 @@ impl AgentTool {
             session_id,
             // Role board stays on the parent/project scope, not the temp id.
             role_state_scope_id: parent_ctx.and_then(|c| c.role_state_scope_id.clone()),
+            // Sub-agents inherit the parent's bound comic project scope.
+            project_id: parent_ctx.and_then(|c| c.project_id.clone()),
             correlation_id,
             // Writes made by the sub-agent roll back with the parent's turn.
             rollback_session_id: parent_ctx.and_then(|c| c.owner_session_id().map(str::to_string)),

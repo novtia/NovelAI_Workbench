@@ -378,6 +378,21 @@ impl Tool for ComicTypesetTool {
                 ));
             }
 
+            if let Some(target_album) = input
+                .get("save_to_album_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err(msg) = super::ensure_album_in_bound_project(
+                    &self.gallery,
+                    invocation.context,
+                    target_album,
+                ) {
+                    return Ok(ToolResult::error(msg));
+                }
+            }
+
             let (raw_bytes, source_hash) = match self.load_source_bytes(&input) {
                 Ok(v) => v,
                 Err(e) => return Ok(ToolResult::error(e)),

@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
-import { Brain, FileText, ImagePlus, Loader2, Scissors, Send, Square } from "lucide-react";
+import { Brain, FileText, FolderKanban, ImagePlus, Loader2, Scissors, Send, Square } from "lucide-react";
 import { clearStudioShotDrag, fileFromShotRef, hasStudioShotPayload, readStudioShotDrag } from "@/data";
 import { useAgentSharedStore, useAgentStore } from "@/state/agentStore";
+import { useAlbumsQuery } from "@/state/queries";
 import { useUiStore } from "@/state/uiStore";
 import { getThinkingControlSpec, resolveEffortForSpec } from "./thinkingCapabilities";
 
@@ -111,6 +112,28 @@ export function AgentComposer() {
     "";
   const currentValue = currentProviderId && currentModel ? `${currentProviderId}::${currentModel}` : "";
   const agentType = activeSession?.agentType || "general-purpose";
+
+  const { data: allAlbums = [] } = useAlbumsQuery();
+  const comicProjects = useMemo(
+    () => allAlbums.filter((a) => !a.deleted && a.kind === "comicProject"),
+    [allAlbums],
+  );
+  const rawProjectId = activeSession?.llmParams?.projectId?.trim() || "";
+  const currentProject = useMemo(
+    () => comicProjects.find((p) => p.id === rawProjectId) || null,
+    [comicProjects, rawProjectId],
+  );
+  const currentProjectId = currentProject ? currentProject.id : "";
+
+  const onProjectChange = (nextProjectId: string) => {
+    const cur = activeSession?.llmParams ?? {};
+    void updateModel({
+      llmParams: {
+        ...cur,
+        projectId: nextProjectId.trim() ? nextProjectId.trim() : null,
+      },
+    });
+  };
 
   const thinkingSpec = getThinkingControlSpec(currentProvider, currentModel);
   const thinkingOn = Boolean(activeSession?.llmParams?.thinkingEnabled);
@@ -506,6 +529,30 @@ export function AgentComposer() {
               </option>
             ))}
           </select>
+
+          <div
+            className={`ag-project-group${currentProject ? " active" : ""}`}
+            title={
+              currentProject
+                ? `当前已锁定漫画项目「${currentProject.name}」：项目管理与归档写入工具仅限该项目内操作`
+                : "选择要锁定的漫画项目（选「无项目」则不限制工具操作范围）"
+            }
+          >
+            <FolderKanban className="ag-project-ico" aria-hidden="true" />
+            <select
+              className="ag-project-select"
+              value={currentProjectId}
+              onChange={(e) => onProjectChange(e.target.value)}
+              aria-label="选择漫画项目"
+            >
+              <option value="">无项目</option>
+              {comicProjects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
 
           {effectiveNsfwOn ? (
             <button

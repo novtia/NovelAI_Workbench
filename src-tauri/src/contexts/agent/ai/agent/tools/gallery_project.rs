@@ -185,14 +185,36 @@ impl Tool for GalleryProjectTool {
                     .to_string()
             };
             let action = s("action");
+            let bound_project_id = invocation
+                .context
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let ensure_album = |aid: &str| -> Result<(), String> {
+                super::ensure_album_in_bound_project(&self.gallery, invocation.context, aid)
+            };
             match action.as_str() {
                 "get_tree" => {
                     let root = s("project_id");
-                    let root_opt = if root.is_empty() {
+                    let requested = if root.is_empty() {
                         let a = s("album_id");
                         if a.is_empty() { None } else { Some(a) }
                     } else {
                         Some(root)
+                    };
+                    let root_opt = if let Some(bound_pid) = bound_project_id {
+                        match requested {
+                            Some(req_id) => {
+                                if let Err(msg) = ensure_album(&req_id) {
+                                    return Ok(ToolResult::error(msg));
+                                }
+                                Some(req_id)
+                            }
+                            None => Some(bound_pid.to_string()),
+                        }
+                    } else {
+                        requested
                     };
                     match self.gallery.get_album_tree(root_opt.as_deref()) {
                         Ok(tree) => Ok(ToolResult::ok(tree)),
@@ -200,6 +222,11 @@ impl Tool for GalleryProjectTool {
                     }
                 }
                 "create_project" => {
+                    if let Some(bound_pid) = bound_project_id {
+                        return Ok(ToolResult::error(format!(
+                            "权限拒绝：当前会话已锁定漫画项目（project_id: {bound_pid}），禁止新建其他漫画项目。如需创建新项目，请先在输入框将项目切换为「无项目」。"
+                        )));
+                    }
                     let name = s("name");
                     if name.is_empty() {
                         return Ok(ToolResult::error("create_project 需要提供 name"));
@@ -248,7 +275,14 @@ impl Tool for GalleryProjectTool {
                     if name.is_empty() {
                         return Ok(ToolResult::error("create_folder 需要提供 name"));
                     }
-                    let parent_id = s("parent_id");
+                    let mut parent_id = s("parent_id");
+                    if let Some(bound_pid) = bound_project_id {
+                        if parent_id.is_empty() {
+                            parent_id = bound_pid.to_string();
+                        } else if let Err(msg) = ensure_album(&parent_id) {
+                            return Ok(ToolResult::error(msg));
+                        }
+                    }
                     match self.gallery.create_album_ex(
                         &name,
                         &parent_id,
@@ -287,6 +321,9 @@ impl Tool for GalleryProjectTool {
                     if album_id.is_empty() || name.is_empty() {
                         return Ok(ToolResult::error("rename_folder 需要提供 album_id 和 name"));
                     }
+                    if let Err(msg) = ensure_album(&album_id) {
+                        return Ok(ToolResult::error(msg));
+                    }
                     let prev_name = self
                         .gallery
                         .get_album(&album_id)
@@ -315,7 +352,22 @@ impl Tool for GalleryProjectTool {
                     if album_id.is_empty() {
                         return Ok(ToolResult::error("move_folder 需要提供 album_id"));
                     }
-                    let parent_id = s("parent_id");
+                    let mut parent_id = s("parent_id");
+                    if let Some(bound_pid) = bound_project_id {
+                        if album_id == bound_pid {
+                            return Ok(ToolResult::error(
+                                "权限拒绝：禁止移动当前已锁定的漫画项目根目录本身。",
+                            ));
+                        }
+                        if let Err(msg) = ensure_album(&album_id) {
+                            return Ok(ToolResult::error(msg));
+                        }
+                        if parent_id.is_empty() {
+                            parent_id = bound_pid.to_string();
+                        } else if let Err(msg) = ensure_album(&parent_id) {
+                            return Ok(ToolResult::error(msg));
+                        }
+                    }
                     let prev = self.gallery.get_album(&album_id).ok().flatten();
                     let prev_parent = prev
                         .as_ref()
@@ -349,6 +401,16 @@ impl Tool for GalleryProjectTool {
                     if album_id.is_empty() {
                         return Ok(ToolResult::error("delete_folder 需要提供 album_id"));
                     }
+                    if let Some(bound_pid) = bound_project_id {
+                        if album_id == bound_pid {
+                            return Ok(ToolResult::error(
+                                "权限拒绝：禁止删除当前已锁定的漫画项目根目录本身。",
+                            ));
+                        }
+                        if let Err(msg) = ensure_album(&album_id) {
+                            return Ok(ToolResult::error(msg));
+                        }
+                    }
                     let before_subtree = capture_album_subtree(&self.gallery, &album_id);
                     let folder_name = before_subtree
                         .as_ref()
@@ -373,9 +435,16 @@ impl Tool for GalleryProjectTool {
                     }
                 }
                 "list_docs" => {
-                    let album_id = s("album_id");
+                    let mut album_id = s("album_id");
                     if album_id.is_empty() {
-                        return Ok(ToolResult::error("list_docs 需要提供 album_id"));
+                        if let Some(bound_pid) = bound_project_id {
+                            album_id = bound_pid.to_string();
+                        } else {
+                            return Ok(ToolResult::error("list_docs 需要提供 album_id"));
+                        }
+                    }
+                    if let Err(msg) = ensure_album(&album_id) {
+                        return Ok(ToolResult::error(msg));
                     }
                     match self.gallery.list_docs(&album_id) {
                         Ok(docs) => Ok(ToolResult::ok(json!({ "albumId": album_id, "docs": docs }))),
@@ -388,7 +457,12 @@ impl Tool for GalleryProjectTool {
                         return Ok(ToolResult::error("read_doc 需要提供 doc_id"));
                     }
                     match self.gallery.get_doc(&doc_id) {
-                        Ok(Some(doc)) => Ok(ToolResult::ok(json!({ "doc": doc }))),
+                        Ok(Some(doc)) => {
+                            if let Err(msg) = ensure_album(doc["albumId"].as_str().unwrap_or("")) {
+                                return Ok(ToolResult::error(msg));
+                            }
+                            Ok(ToolResult::ok(json!({ "doc": doc })))
+                        }
                         Ok(None) => Ok(ToolResult::error("文档不存在")),
                         Err(e) => Ok(ToolResult::error(e.to_string())),
                     }
@@ -400,6 +474,15 @@ impl Tool for GalleryProjectTool {
                     let content = inp.get("content").and_then(Value::as_str);
                     if !doc_id.is_empty() {
                         let before_doc = self.gallery.get_doc(&doc_id).ok().flatten();
+                        if let Some(ref existing) = before_doc {
+                            if let Err(msg) =
+                                ensure_album(existing["albumId"].as_str().unwrap_or(""))
+                            {
+                                return Ok(ToolResult::error(msg));
+                            }
+                        } else if bound_project_id.is_some() {
+                            return Ok(ToolResult::error("文档不存在"));
+                        }
                         match self.gallery.update_doc(
                             &doc_id,
                             if name.is_empty() { None } else { Some(&name) },
@@ -444,6 +527,9 @@ impl Tool for GalleryProjectTool {
                         return Ok(ToolResult::error(
                             "write_doc 新建文档需要提供 album_id 和 name（或提供 doc_id 更新已有文档）",
                         ));
+                    }
+                    if let Err(msg) = ensure_album(&album_id) {
+                        return Ok(ToolResult::error(msg));
                     }
                     // 若同目录已有同名文档，自动更新以避免重复创建
                     if let Ok(existing_list) = self.gallery.list_docs(&album_id) {
@@ -525,6 +611,13 @@ impl Tool for GalleryProjectTool {
                         return Ok(ToolResult::error("delete_doc 需要提供 doc_id"));
                     }
                     let before_doc = self.gallery.get_doc(&doc_id).ok().flatten();
+                    if let Some(ref existing) = before_doc {
+                        if let Err(msg) = ensure_album(existing["albumId"].as_str().unwrap_or("")) {
+                            return Ok(ToolResult::error(msg));
+                        }
+                    } else if bound_project_id.is_some() {
+                        return Ok(ToolResult::error("文档不存在"));
+                    }
                     match self.gallery.delete_doc(&doc_id) {
                         Ok(()) => {
                             if let Some(rec) = &self.recorder {
@@ -553,6 +646,9 @@ impl Tool for GalleryProjectTool {
                         return Ok(ToolResult::error(
                             "archive_image 需要提供 album_id 和 blob_hash",
                         ));
+                    }
+                    if let Err(msg) = ensure_album(&album_id) {
+                        return Ok(ToolResult::error(msg));
                     }
                     let hash = if raw_hash.eq_ignore_ascii_case("latest") {
                         match self.resolve_latest_blob() {
@@ -603,7 +699,17 @@ impl Tool for GalleryProjectTool {
                             "move_artwork 需要提供 artwork_id 和 target_album_id",
                         ));
                     }
+                    if let Err(msg) = ensure_album(&target) {
+                        return Ok(ToolResult::error(msg));
+                    }
                     let prev_item = self.gallery.get_item(&artwork_id, false).ok().flatten();
+                    if let Some(ref prev) = prev_item {
+                        if let Err(msg) = ensure_album(prev["albumId"].as_str().unwrap_or("")) {
+                            return Ok(ToolResult::error(msg));
+                        }
+                    } else if bound_project_id.is_some() {
+                        return Ok(ToolResult::error("作品不存在"));
+                    }
                     match self.gallery.move_item(&artwork_id, &target) {
                         Ok(item) => {
                             if let (Some(rec), Some(prev)) = (&self.recorder, prev_item) {
@@ -630,11 +736,16 @@ impl Tool for GalleryProjectTool {
                             "rename_artwork 需要提供 artwork_id 和 name",
                         ));
                     }
-                    let prev_name = self
-                        .gallery
-                        .get_item(&artwork_id, false)
-                        .ok()
-                        .flatten()
+                    let prev_item = self.gallery.get_item(&artwork_id, false).ok().flatten();
+                    if let Some(ref prev) = prev_item {
+                        if let Err(msg) = ensure_album(prev["albumId"].as_str().unwrap_or("")) {
+                            return Ok(ToolResult::error(msg));
+                        }
+                    } else if bound_project_id.is_some() {
+                        return Ok(ToolResult::error("作品不存在"));
+                    }
+                    let prev_name = prev_item
+                        .as_ref()
                         .and_then(|it| it["name"].as_str().map(str::to_string));
                     match self.gallery.rename_item(&artwork_id, &name) {
                         Ok(item) => {
@@ -672,6 +783,9 @@ impl Tool for GalleryProjectTool {
                             "reorder_artworks 需要提供 album_id 和 ordered_ids",
                         ));
                     }
+                    if let Err(msg) = ensure_album(&album_id) {
+                        return Ok(ToolResult::error(msg));
+                    }
                     let prev_ids: Vec<String> = self
                         .gallery
                         .list_items(&album_id, false, None, 0, "manual")
@@ -702,5 +816,161 @@ impl Tool for GalleryProjectTool {
                 _ => Ok(ToolResult::error("未知操作")),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contexts::agent::ai::agent::core::context::ToolUseContext;
+    use crate::contexts::agent::ai::agent::types::{AgentId, MessageId};
+    use crate::contexts::gallery::projectors::GalleryProjector;
+    use crate::contexts::generation::accounts::AccountStore;
+    use crate::contexts::generation::nai_client::{NaiGateway, TokenVault};
+    use crate::contexts::settings::application::SettingsService;
+    use crate::kernel::blobs::BlobStore;
+    use crate::kernel::bus::Kernel;
+    use crate::kernel::logger::AppLogger;
+    use crate::kernel::store::EventStore;
+
+    fn make_tool() -> (tempfile::TempDir, Arc<GalleryService>, GalleryProjectTool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(&dir.path().join("test.db")).unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let kernel = Arc::new(Kernel::new(store, blobs, vec![Box::new(GalleryProjector)]));
+        let gallery = Arc::new(GalleryService::new(kernel.clone()));
+        let settings = Arc::new(SettingsService::new(kernel.clone()));
+        let vault = Arc::new(TokenVault::new(dir.path().join("token.txt")));
+        let accounts = Arc::new(AccountStore::new(dir.path().join("accounts.json"), vault.clone()));
+        let logger = AppLogger::new(false);
+        let gateway = Arc::new(NaiGateway::new(vault.clone()));
+        let generation = Arc::new(GenerationService::new(
+            kernel,
+            gallery.clone(),
+            gateway,
+            vault,
+            accounts,
+            settings,
+            logger,
+        ));
+        let tool = GalleryProjectTool::new(gallery.clone(), generation, None);
+        (dir, gallery, tool)
+    }
+
+    async fn call_tool(
+        tool: &GalleryProjectTool,
+        ctx: &ToolUseContext,
+        input: Value,
+    ) -> ToolResult {
+        tool.execute(ToolInvocation {
+            id: MessageId("test".into()),
+            input,
+            context: ctx,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bound_project_restricts_gallery_project_actions() {
+        let (_dir, gallery, tool) = make_tool();
+        let p1 = gallery
+            .create_comic_project("项目A", "", "rtl", true)
+            .unwrap();
+        let p1_id = p1["album"]["id"].as_str().unwrap().to_string();
+        let p1_scripts = p1["folders"]["scripts"]["id"].as_str().unwrap().to_string();
+
+        let p2 = gallery
+            .create_comic_project("项目B", "", "rtl", true)
+            .unwrap();
+        let p2_id = p2["album"]["id"].as_str().unwrap().to_string();
+        let p2_scripts = p2["folders"]["scripts"]["id"].as_str().unwrap().to_string();
+        let p2_doc = gallery
+            .create_doc(&p2_scripts, "外部脚本.md", "script", "secret")
+            .unwrap();
+        let p2_doc_id = p2_doc["id"].as_str().unwrap().to_string();
+
+        let ctx_bound = ToolUseContext::builder(AgentId::new(), std::path::PathBuf::from("."))
+            .project_id(&p1_id)
+            .build()
+            .0;
+
+        // 1. get_tree 不传参时自动收口到绑定项目 p1
+        let tree = call_tool(&tool, &ctx_bound, json!({ "action": "get_tree" })).await;
+        assert!(!tree.is_error);
+        assert_eq!(tree.content["id"].as_str(), Some(p1_id.as_str()));
+
+        // 2. get_tree 越界查 p2 被拒
+        let tree_p2 = call_tool(
+            &tool,
+            &ctx_bound,
+            json!({ "action": "get_tree", "project_id": p2_id }),
+        )
+        .await;
+        assert!(tree_p2.is_error);
+
+        // 3. create_project 在绑定状态下被拒
+        let create_p = call_tool(
+            &tool,
+            &ctx_bound,
+            json!({ "action": "create_project", "name": "项目C" }),
+        )
+        .await;
+        assert!(create_p.is_error);
+
+        // 4. create_folder 省略 parent_id 自动挂到 p1 下
+        let folder = call_tool(
+            &tool,
+            &ctx_bound,
+            json!({ "action": "create_folder", "name": "第02话" }),
+        )
+        .await;
+        assert!(!folder.is_error);
+        assert_eq!(
+            folder.content["album"]["parentId"].as_str(),
+            Some(p1_id.as_str())
+        );
+
+        // 5. 跨项目读/写/删文档被拒，项目内读写放行
+        let read_p2 = call_tool(
+            &tool,
+            &ctx_bound,
+            json!({ "action": "read_doc", "doc_id": p2_doc_id }),
+        )
+        .await;
+        assert!(read_p2.is_error);
+
+        let write_p2 = call_tool(
+            &tool,
+            &ctx_bound,
+            json!({ "action": "write_doc", "album_id": p2_scripts, "name": "越界.md", "content": "x" }),
+        )
+        .await;
+        assert!(write_p2.is_error);
+
+        let write_p1 = call_tool(
+            &tool,
+            &ctx_bound,
+            json!({ "action": "write_doc", "album_id": p1_scripts, "name": "第01话.md", "content": "ok" }),
+        )
+        .await;
+        assert!(!write_p1.is_error);
+
+        // 6. 禁止删除或移动绑定项目根目录本身
+        let del_root = call_tool(
+            &tool,
+            &ctx_bound,
+            json!({ "action": "delete_folder", "album_id": p1_id }),
+        )
+        .await;
+        assert!(del_root.is_error);
+
+        let move_root = call_tool(
+            &tool,
+            &ctx_bound,
+            json!({ "action": "move_folder", "album_id": p1_id, "parent_id": "" }),
+        )
+        .await;
+        assert!(move_root.is_error);
     }
 }

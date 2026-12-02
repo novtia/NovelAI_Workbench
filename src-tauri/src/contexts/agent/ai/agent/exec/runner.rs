@@ -75,6 +75,10 @@ pub struct RunAgentParams {
     /// Role-state scope (`project_id` or session id). Resolved by the host
     /// before the run starts.
     pub role_state_scope_id: Option<String>,
+    /// Bound comic project album id selected by the user. When `Some`,
+    /// project management and album archiving tools are restricted to this
+    /// project and its descendant folders.
+    pub project_id: Option<String>,
     /// User message id correlating token events for this generation turn.
     pub correlation_id: Option<String>,
     /// Session / user turn that owns this run's file mutations for rollback.
@@ -131,6 +135,7 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
         abort_signal,
         session_id,
         role_state_scope_id,
+        project_id,
         correlation_id,
         rollback_session_id,
         rollback_request_id,
@@ -195,6 +200,9 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
     }
     if let Some(scope) = role_state_scope_id {
         ctx_builder = ctx_builder.role_state_scope_id(scope);
+    }
+    if let Some(pid) = project_id {
+        ctx_builder = ctx_builder.project_id(pid);
     }
     if let Some(cid) = correlation_id {
         ctx_builder = ctx_builder.correlation_id(cid);
