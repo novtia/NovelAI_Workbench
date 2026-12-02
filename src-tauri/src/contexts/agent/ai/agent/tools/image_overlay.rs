@@ -24,6 +24,7 @@ use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::AppResult;
+use crate::contexts::agent::project_sync::{ProjectSyncChange, ProjectSyncHub};
 use crate::contexts::agent::rollback::TurnOpRecorder;
 use crate::contexts::comic::bubble_draw::draw_coord_grid;
 use crate::contexts::gallery::application::GalleryService;
@@ -39,6 +40,7 @@ pub struct ImageOverlayTool {
     gallery: Arc<GalleryService>,
     kernel: Arc<Kernel>,
     recorder: Option<TurnOpRecorder>,
+    project_sync: Option<Arc<ProjectSyncHub>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,7 +229,13 @@ impl ImageOverlayTool {
             gallery,
             kernel,
             recorder,
+            project_sync: None,
         }
+    }
+
+    pub fn with_project_sync(mut self, sync: Arc<ProjectSyncHub>) -> Self {
+        self.project_sync = Some(sync);
+        self
     }
 
     fn load_image_by_fields(
@@ -376,8 +384,18 @@ impl ImageOverlayTool {
                         obj.insert("savedAlbumId".into(), json!(target_album));
                         if let Some(id) = saved["id"].as_str() {
                             obj.insert("savedArtworkId".into(), json!(id));
+                            let label_name = saved["name"].as_str().unwrap_or("合成图");
+                            if let Some(sync) = &self.project_sync {
+                                sync.emit_agent_change(ProjectSyncChange {
+                                    kind: "artwork",
+                                    op: "archive",
+                                    album_id: Some(target_album.to_string()),
+                                    artwork_id: Some(id.to_string()),
+                                    summary: format!("修补合成并归档「{label_name}」"),
+                                    ..Default::default()
+                                });
+                            }
                             if let Some(rec) = &self.recorder {
-                                let label_name = saved["name"].as_str().unwrap_or("合成图");
                                 rec.record_ctx(
                                     ctx,
                                     TOOL_NAME,

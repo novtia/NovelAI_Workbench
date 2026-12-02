@@ -8,6 +8,7 @@ use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::{AppError, AppResult};
+use crate::contexts::agent::project_sync::{ProjectSyncChange, ProjectSyncHub};
 use crate::contexts::agent::rollback::{capture_album_subtree, TurnOpRecorder};
 use crate::contexts::gallery::application::GalleryService;
 use crate::contexts::generation::application::GenerationService;
@@ -20,6 +21,7 @@ pub struct GalleryProjectTool {
     gallery: Arc<GalleryService>,
     generation: Arc<GenerationService>,
     recorder: Option<TurnOpRecorder>,
+    project_sync: Option<Arc<ProjectSyncHub>>,
 }
 
 impl GalleryProjectTool {
@@ -123,6 +125,18 @@ impl GalleryProjectTool {
             gallery,
             generation,
             recorder,
+            project_sync: None,
+        }
+    }
+
+    pub fn with_project_sync(mut self, sync: Arc<ProjectSyncHub>) -> Self {
+        self.project_sync = Some(sync);
+        self
+    }
+
+    fn emit_sync(&self, change: ProjectSyncChange) {
+        if let Some(sync) = &self.project_sync {
+            sync.emit_agent_change(change);
         }
     }
 
@@ -265,6 +279,20 @@ impl Tool for GalleryProjectTool {
                                     Some(&after),
                                 );
                             }
+                            let root_id_sync = res["album"]["id"]
+                                .as_str()
+                                .or_else(|| res["project"]["id"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "album",
+                                op: "create",
+                                project_id: (!root_id_sync.is_empty()).then_some(root_id_sync.clone()),
+                                album_id: (!root_id_sync.is_empty()).then_some(root_id_sync),
+                                album_kind: Some("comicProject".into()),
+                                summary: format!("新建漫画项目「{name}」"),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(res))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -310,6 +338,14 @@ impl Tool for GalleryProjectTool {
                                     Some(&after),
                                 );
                             }
+                            let aid_sync = album["id"].as_str().unwrap_or("").to_string();
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "album",
+                                op: "create",
+                                album_id: (!aid_sync.is_empty()).then_some(aid_sync),
+                                summary: format!("新建目录「{name}」"),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "album": album })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -342,6 +378,13 @@ impl Tool for GalleryProjectTool {
                                     Some(&json!({ "albumId": album_id, "name": name })),
                                 );
                             }
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "album",
+                                op: "rename",
+                                album_id: Some(album_id.clone()),
+                                summary: format!("重命名目录为「{name}」"),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "album": album })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -391,6 +434,13 @@ impl Tool for GalleryProjectTool {
                                     Some(&json!({ "albumId": album_id, "parentId": parent_id })),
                                 );
                             }
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "album",
+                                op: "move",
+                                album_id: Some(album_id.clone()),
+                                summary: format!("移动目录「{prev_name}」"),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "album": album })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -429,6 +479,14 @@ impl Tool for GalleryProjectTool {
                                     Some(&json!({ "albumId": album_id })),
                                 );
                             }
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "album",
+                                op: "delete",
+                                project_id: bound_project_id.map(str::to_string),
+                                album_id: Some(album_id.clone()),
+                                summary: format!("删除目录「{folder_name}」"),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "deleted": true, "albumId": album_id })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -517,6 +575,22 @@ impl Tool for GalleryProjectTool {
                                         Some(&after_val),
                                     );
                                 }
+                                let sync_kind = if doc["docType"].as_str() == Some("rule") {
+                                    "rule"
+                                } else {
+                                    "doc"
+                                };
+                                self.emit_sync(ProjectSyncChange {
+                                    kind: sync_kind,
+                                    op: "update",
+                                    album_id: doc["albumId"].as_str().map(str::to_string),
+                                    doc_id: Some(doc_id.clone()),
+                                    summary: format!(
+                                        "修改文档「{}」",
+                                        doc["name"].as_str().unwrap_or(&doc_id)
+                                    ),
+                                    ..Default::default()
+                                });
                                 return Ok(ToolResult::ok(json!({ "doc": doc })));
                             }
                             Err(e) => return Ok(ToolResult::error(e.to_string())),
@@ -569,6 +643,19 @@ impl Tool for GalleryProjectTool {
                                                 Some(&after_val),
                                             );
                                         }
+                                        let sync_kind = if doc["docType"].as_str() == Some("rule") {
+                                            "rule"
+                                        } else {
+                                            "doc"
+                                        };
+                                        self.emit_sync(ProjectSyncChange {
+                                            kind: sync_kind,
+                                            op: "update",
+                                            album_id: Some(album_id.clone()),
+                                            doc_id: Some(eid.to_string()),
+                                            summary: format!("修改文档「{name}」"),
+                                            ..Default::default()
+                                        });
                                         return Ok(ToolResult::ok(json!({ "doc": doc, "updated": true })));
                                     }
                                     Err(e) => return Ok(ToolResult::error(e.to_string())),
@@ -600,6 +687,19 @@ impl Tool for GalleryProjectTool {
                                     Some(&after_val),
                                 );
                             }
+                            let sync_kind = if doc["docType"].as_str() == Some("rule") {
+                                "rule"
+                            } else {
+                                "doc"
+                            };
+                            self.emit_sync(ProjectSyncChange {
+                                kind: sync_kind,
+                                op: "create",
+                                album_id: Some(album_id.clone()),
+                                doc_id: doc["id"].as_str().map(str::to_string),
+                                summary: format!("新建文档「{name}」"),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "doc": doc, "created": true })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -634,6 +734,30 @@ impl Tool for GalleryProjectTool {
                                     Some(&json!({ "docId": doc_id })),
                                 );
                             }
+                            let sync_kind = if before_doc
+                                .as_ref()
+                                .and_then(|d| d["docType"].as_str())
+                                == Some("rule")
+                            {
+                                "rule"
+                            } else {
+                                "doc"
+                            };
+                            let label_name = before_doc
+                                .as_ref()
+                                .and_then(|d| d["name"].as_str())
+                                .unwrap_or(&doc_id);
+                            self.emit_sync(ProjectSyncChange {
+                                kind: sync_kind,
+                                op: "delete",
+                                album_id: before_doc
+                                    .as_ref()
+                                    .and_then(|d| d["albumId"].as_str())
+                                    .map(str::to_string),
+                                doc_id: Some(doc_id.clone()),
+                                summary: format!("删除文档「{label_name}」"),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "deleted": true, "docId": doc_id })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -683,6 +807,17 @@ impl Tool for GalleryProjectTool {
                                     Some(&after_val),
                                 );
                             }
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "artwork",
+                                op: "archive",
+                                album_id: Some(album_id.clone()),
+                                artwork_id: item["id"].as_str().map(str::to_string),
+                                summary: format!(
+                                    "归档图片「{}」",
+                                    item["name"].as_str().unwrap_or("图片")
+                                ),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "item": to_client(item) })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -723,6 +858,14 @@ impl Tool for GalleryProjectTool {
                                     Some(&json!({ "artworkId": artwork_id, "albumId": target })),
                                 );
                             }
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "artwork",
+                                op: "move",
+                                album_id: Some(target.clone()),
+                                artwork_id: Some(artwork_id.clone()),
+                                summary: "移动图片".into(),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "item": to_client(item) })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -759,6 +902,14 @@ impl Tool for GalleryProjectTool {
                                     Some(&json!({ "artworkId": artwork_id, "name": name })),
                                 );
                             }
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "artwork",
+                                op: "rename",
+                                album_id: item["albumId"].as_str().map(str::to_string),
+                                artwork_id: Some(artwork_id.clone()),
+                                summary: format!("重命名图片为「{name}」"),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({ "item": to_client(item) })))
                         }
                         Err(e) => Ok(ToolResult::error(e.to_string())),
@@ -805,6 +956,13 @@ impl Tool for GalleryProjectTool {
                                     Some(&json!({ "albumId": album_id, "orderedIds": ids })),
                                 );
                             }
+                            self.emit_sync(ProjectSyncChange {
+                                kind: "artwork",
+                                op: "reorder",
+                                album_id: Some(album_id.clone()),
+                                summary: format!("调整目录内 {} 张图片顺序", items.len()),
+                                ..Default::default()
+                            });
                             Ok(ToolResult::ok(json!({
                                 "albumId": album_id,
                                 "count": items.len(),

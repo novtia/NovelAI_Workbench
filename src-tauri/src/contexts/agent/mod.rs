@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod error;
+pub mod project_sync;
 pub mod providers_vault;
 pub mod rollback;
 pub mod service;

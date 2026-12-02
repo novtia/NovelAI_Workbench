@@ -44,6 +44,7 @@ use crate::contexts::agent::ai::agent::tools::{
     Tool, ToolFuture, ToolInvocation, ToolResult, ToolSpec,
 };
 use crate::contexts::agent::error::{AppError, AppResult};
+use crate::contexts::agent::project_sync::{ProjectSyncChange, ProjectSyncHub};
 use crate::contexts::agent::rollback::TurnOpRecorder;
 use crate::contexts::gallery::application::GalleryService;
 use crate::contexts::generation::application::GenerationService;
@@ -58,6 +59,7 @@ pub struct NovelAITool {
     kernel: Arc<Kernel>,
     studio_rpc: Arc<StudioRpcRegistry>,
     recorder: Option<TurnOpRecorder>,
+    project_sync: Option<Arc<ProjectSyncHub>>,
 }
 
 impl NovelAITool {
@@ -168,7 +170,13 @@ impl NovelAITool {
             kernel,
             studio_rpc,
             recorder,
+            project_sync: None,
         }
+    }
+
+    pub fn with_project_sync(mut self, sync: Arc<ProjectSyncHub>) -> Self {
+        self.project_sync = Some(sync);
+        self
     }
 }
 
@@ -642,8 +650,18 @@ impl Tool for NovelAITool {
                                     Ok(saved) => {
                                         if let Some(id) = saved["id"].as_str() {
                                             saved_ids.push(id.to_string());
+                                            let label_name = saved["name"].as_str().unwrap_or("生图");
+                                            if let Some(sync) = &self.project_sync {
+                                                sync.emit_agent_change(ProjectSyncChange {
+                                                    kind: "artwork",
+                                                    op: "archive",
+                                                    album_id: Some(target_album.to_string()),
+                                                    artwork_id: Some(id.to_string()),
+                                                    summary: format!("生图并归档「{label_name}」"),
+                                                    ..Default::default()
+                                                });
+                                            }
                                             if let Some(rec) = &self.recorder {
-                                                let label_name = saved["name"].as_str().unwrap_or("生图");
                                                 rec.record_ctx(
                                                     invocation.context,
                                                     TOOL_NAME,

@@ -4,6 +4,7 @@
 //! 返回给前端的 JSON 一律过一遍 `to_client`，把库里保存的旧式 `/api/blobs/...` 地址换成 `wb://` 协议地址。
 
 use crate::app::Services;
+use crate::contexts::agent::project_sync::ProjectSyncChange;
 use crate::contexts::gallery::application::ImportOptions;
 use crate::contexts::generation::nai_payload::uc_presets_json;
 use crate::kernel::bus::verify_chain;
@@ -429,6 +430,16 @@ pub fn gallery_create_album(
             dir,
             with_template.unwrap_or(true),
         )?;
+        let pid = res["album"]["id"].as_str().unwrap_or("").to_string();
+        s.agent.project_sync.record_user_change(ProjectSyncChange {
+            kind: "album",
+            op: "create",
+            project_id: (!pid.is_empty()).then_some(pid.clone()),
+            album_id: (!pid.is_empty()).then_some(pid),
+            album_kind: Some("comicProject".into()),
+            summary: format!("新建漫画项目「{}」", name.as_deref().unwrap_or("")),
+            ..Default::default()
+        });
         return out(res);
     }
     let album = s.gallery.create_album_ex(
@@ -440,6 +451,15 @@ pub fn gallery_create_album(
         false,
         false,
     )?;
+    let aid = album["id"].as_str().unwrap_or("").to_string();
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "album",
+        op: "create",
+        album_id: (!aid.is_empty()).then_some(aid),
+        album_kind: album["kind"].as_str().map(str::to_string),
+        summary: format!("新建目录「{}」", album["name"].as_str().unwrap_or("")),
+        ..Default::default()
+    });
     out(json!({"album": album}))
 }
 
@@ -453,6 +473,13 @@ pub fn gallery_move_album(
     let album = s
         .gallery
         .move_album(&id, parent_id.as_deref().unwrap_or(""), order)?;
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "album",
+        op: "move",
+        album_id: Some(id),
+        summary: format!("移动目录「{}」", album["name"].as_str().unwrap_or("")),
+        ..Default::default()
+    });
     out(json!({"album": album}))
 }
 
@@ -463,9 +490,30 @@ pub fn gallery_update_album_meta(
     kind: Option<String>,
     meta: Option<Value>,
 ) -> R {
+    let prev_project = s
+        .gallery
+        .find_owning_comic_project_id(&id)
+        .ok()
+        .flatten();
     let album = s
         .gallery
         .update_album_meta(&id, kind.as_deref(), meta)?;
+    let new_kind = album["kind"].as_str().unwrap_or("").to_string();
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "album",
+        op: "meta",
+        project_id: prev_project.or_else(|| {
+            if new_kind == crate::contexts::gallery::rules::COMIC_PROJECT_KIND {
+                Some(id.clone())
+            } else {
+                None
+            }
+        }),
+        album_id: Some(id),
+        album_kind: Some(new_kind),
+        summary: format!("更新项目属性「{}」", album["name"].as_str().unwrap_or("")),
+        ..Default::default()
+    });
     out(json!({"album": album}))
 }
 
@@ -515,12 +563,40 @@ pub fn gallery_create_test_set(s: S<'_>, name: Option<String>) -> R {
 
 #[tauri::command(async)]
 pub fn gallery_rename_album(s: S<'_>, id: String, name: Option<String>) -> R {
-    out(json!({"album": s.gallery.rename_album(&id, name.as_deref().unwrap_or(""))?}))
+    let album = s.gallery.rename_album(&id, name.as_deref().unwrap_or(""))?;
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "album",
+        op: "rename",
+        album_id: Some(id),
+        summary: format!("重命名目录为「{}」", album["name"].as_str().unwrap_or("")),
+        ..Default::default()
+    });
+    out(json!({"album": album}))
 }
 
 #[tauri::command(async)]
 pub fn gallery_delete_album(s: S<'_>, id: String) -> R {
+    let prev = s.gallery.get_album(&id).ok().flatten();
+    let prev_project = s.gallery.find_owning_comic_project_id(&id).ok().flatten();
     s.gallery.delete_album(&id)?;
+    let label = prev
+        .as_ref()
+        .and_then(|a| a["name"].as_str())
+        .unwrap_or(&id)
+        .to_string();
+    let kind_str = prev
+        .as_ref()
+        .and_then(|a| a["kind"].as_str())
+        .map(str::to_string);
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "album",
+        op: "delete",
+        project_id: prev_project,
+        album_id: Some(id),
+        album_kind: kind_str,
+        summary: format!("删除目录「{label}」"),
+        ..Default::default()
+    });
     Ok(Value::Null)
 }
 
@@ -595,17 +671,57 @@ pub fn gallery_import_item(s: S<'_>, request: Request<'_>) -> R {
             item_id: None,
         },
     )?;
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "artwork",
+        op: "create",
+        album_id: item["albumId"].as_str().map(str::to_string),
+        artwork_id: item["id"].as_str().map(str::to_string),
+        summary: format!("导入图片「{}」", item["name"].as_str().unwrap_or("图片")),
+        ..Default::default()
+    });
     out(json!({"item": item}))
 }
 
 #[tauri::command(async)]
 pub fn gallery_move_item(s: S<'_>, id: String, album_id: Option<String>) -> R {
-    out(json!({"item": s.gallery.move_item(&id, album_id.as_deref().unwrap_or(""))?}))
+    let target = album_id.as_deref().unwrap_or("");
+    let item = s.gallery.move_item(&id, target)?;
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "artwork",
+        op: "move",
+        album_id: Some(target.to_string()),
+        artwork_id: Some(id),
+        summary: format!("移动图片「{}」", item["name"].as_str().unwrap_or("图片")),
+        ..Default::default()
+    });
+    out(json!({"item": item}))
 }
 
 #[tauri::command(async)]
 pub fn gallery_delete_item(s: S<'_>, id: String) -> R {
+    let prev = s.gallery.get_item(&id, false).ok().flatten();
+    let prev_album = prev
+        .as_ref()
+        .and_then(|it| it["albumId"].as_str())
+        .map(str::to_string);
+    let prev_project = prev_album
+        .as_deref()
+        .and_then(|aid| s.gallery.find_owning_comic_project_id(aid).ok().flatten());
     s.gallery.delete_item(&id)?;
+    let label = prev
+        .as_ref()
+        .and_then(|it| it["name"].as_str())
+        .unwrap_or("图片")
+        .to_string();
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "artwork",
+        op: "delete",
+        project_id: prev_project,
+        album_id: prev_album,
+        artwork_id: Some(id),
+        summary: format!("删除图片「{label}」"),
+        ..Default::default()
+    });
     Ok(Value::Null)
 }
 
@@ -616,12 +732,29 @@ pub fn gallery_artwork_at(s: S<'_>, id: String, version: i64) -> R {
 
 #[tauri::command(async)]
 pub fn gallery_rename_item(s: S<'_>, id: String, name: String) -> R {
-    out(json!({"item": s.gallery.rename_item(&id, &name)?}))
+    let item = s.gallery.rename_item(&id, &name)?;
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "artwork",
+        op: "rename",
+        album_id: item["albumId"].as_str().map(str::to_string),
+        artwork_id: Some(id),
+        summary: format!("重命名图片为「{name}」"),
+        ..Default::default()
+    });
+    out(json!({"item": item}))
 }
 
 #[tauri::command(async)]
 pub fn gallery_reorder_items(s: S<'_>, album_id: String, ids: Vec<String>) -> R {
-    out(json!({"items": s.gallery.reorder_items(&album_id, &ids)?}))
+    let items = s.gallery.reorder_items(&album_id, &ids)?;
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "artwork",
+        op: "reorder",
+        album_id: Some(album_id),
+        summary: format!("调整目录内 {} 张图片页序", items.len()),
+        ..Default::default()
+    });
+    out(json!({"items": items}))
 }
 
 #[tauri::command(async)]
@@ -652,6 +785,19 @@ pub fn gallery_create_doc(
         doc_type.as_deref().unwrap_or("note"),
         content.as_deref().unwrap_or(""),
     )?;
+    let sync_kind = if doc["docType"].as_str() == Some("rule") {
+        "rule"
+    } else {
+        "doc"
+    };
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: sync_kind,
+        op: "create",
+        album_id: Some(album_id),
+        doc_id: doc["id"].as_str().map(str::to_string),
+        summary: format!("新建文档「{name}」"),
+        ..Default::default()
+    });
     out(json!({"doc": doc}))
 }
 
@@ -666,17 +812,71 @@ pub fn gallery_update_doc(
     let doc = s
         .gallery
         .update_doc(&id, name.as_deref(), doc_type.as_deref(), content.as_deref())?;
+    let sync_kind = if doc["docType"].as_str() == Some("rule") {
+        "rule"
+    } else {
+        "doc"
+    };
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: sync_kind,
+        op: "update",
+        album_id: doc["albumId"].as_str().map(str::to_string),
+        doc_id: Some(id),
+        summary: format!("编辑文档「{}」", doc["name"].as_str().unwrap_or("文档")),
+        ..Default::default()
+    });
     out(json!({"doc": doc}))
 }
 
 #[tauri::command(async)]
 pub fn gallery_move_doc(s: S<'_>, id: String, album_id: String) -> R {
-    out(json!({"doc": s.gallery.move_doc(&id, &album_id)?}))
+    let doc = s.gallery.move_doc(&id, &album_id)?;
+    let sync_kind = if doc["docType"].as_str() == Some("rule") {
+        "rule"
+    } else {
+        "doc"
+    };
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: sync_kind,
+        op: "move",
+        album_id: Some(album_id),
+        doc_id: Some(id),
+        summary: format!("移动文档「{}」", doc["name"].as_str().unwrap_or("文档")),
+        ..Default::default()
+    });
+    out(json!({"doc": doc}))
 }
 
 #[tauri::command(async)]
 pub fn gallery_delete_doc(s: S<'_>, id: String) -> R {
+    let prev = s.gallery.get_doc(&id).ok().flatten();
+    let prev_album = prev
+        .as_ref()
+        .and_then(|d| d["albumId"].as_str())
+        .map(str::to_string);
+    let prev_project = prev_album
+        .as_deref()
+        .and_then(|aid| s.gallery.find_owning_comic_project_id(aid).ok().flatten());
     s.gallery.delete_doc(&id)?;
+    let sync_kind = if prev.as_ref().and_then(|d| d["docType"].as_str()) == Some("rule") {
+        "rule"
+    } else {
+        "doc"
+    };
+    let label = prev
+        .as_ref()
+        .and_then(|d| d["name"].as_str())
+        .unwrap_or("文档")
+        .to_string();
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: sync_kind,
+        op: "delete",
+        project_id: prev_project,
+        album_id: prev_album,
+        doc_id: Some(id),
+        summary: format!("删除文档「{label}」"),
+        ..Default::default()
+    });
     Ok(Value::Null)
 }
 

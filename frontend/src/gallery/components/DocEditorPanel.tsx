@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
-import { ArrowLeft, Copy, Eye, Columns2, Pencil, Save, ShieldCheck, ShieldOff, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, ArrowLeft, Copy, Eye, Columns2, Pencil, Save, ShieldCheck, ShieldOff, Trash2 } from "lucide-react";
 import type { GalleryDoc, GalleryDocType } from "@/data/types";
 import { pushToast, useCommands } from "@/state";
+import { useProjectSyncStore } from "@/state/projectSync";
 import { ChatMarkdown } from "@/agent/components/ChatMarkdown";
 
 const DOC_TYPES: Array<{ value: GalleryDocType; label: string }> = [
@@ -52,25 +53,99 @@ type Mode = "edit" | "split" | "preview";
 
 export function DocEditorPanel({ doc }: { doc: GalleryDoc }) {
   const { saveDocById, deleteDocById, openDocById } = useCommands();
+  const externalNotice = useProjectSyncStore((s) => s.externalDocNotices[doc.id] ?? null);
+  const clearExternalDocNotice = useProjectSyncStore((s) => s.clearExternalDocNotice);
+
   const [name, setName] = useState(doc.name);
   const [docType, setDocType] = useState<GalleryDocType>(doc.docType);
   const [content, setContent] = useState(doc.content);
   const [mode, setMode] = useState<Mode>("split");
   const [saving, setSaving] = useState(false);
+  const [hasConflict, setHasConflict] = useState(false);
+
+  const baseRef = useRef({
+    id: doc.id,
+    version: doc.version,
+    name: doc.name,
+    docType: doc.docType,
+    content: doc.content,
+  });
 
   useEffect(() => {
+    const prev = baseRef.current;
+    // 切换了不同文档：直接重置编辑器
+    if (prev.id !== doc.id) {
+      baseRef.current = {
+        id: doc.id,
+        version: doc.version,
+        name: doc.name,
+        docType: doc.docType,
+        content: doc.content,
+      };
+      setName(doc.name);
+      setDocType(doc.docType);
+      setContent(doc.content);
+      setHasConflict(false);
+      return;
+    }
+
+    const remoteChanged =
+      prev.version !== doc.version ||
+      prev.name !== doc.name ||
+      prev.docType !== doc.docType ||
+      prev.content !== doc.content;
+    if (!remoteChanged) return;
+
+    const localDirty =
+      name !== prev.name || docType !== prev.docType || content !== prev.content;
+
+    baseRef.current = {
+      id: doc.id,
+      version: doc.version,
+      name: doc.name,
+      docType: doc.docType,
+      content: doc.content,
+    };
+
+    if (localDirty) {
+      // 用户本地有未保存改动：绝不静默覆盖，显示冲突提示条
+      setHasConflict(true);
+    } else {
+      setName(doc.name);
+      setDocType(doc.docType);
+      setContent(doc.content);
+      setHasConflict(false);
+      if (externalNotice) {
+        pushToast(`已实时同步外部更新（${externalNotice.summary}）`, "ok");
+        clearExternalDocNotice(doc.id);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc.id, doc.version, doc.name, doc.docType, doc.content]);
+
+  const dirty = name !== doc.name || docType !== doc.docType || content !== doc.content;
+
+  const acceptLatest = () => {
     setName(doc.name);
     setDocType(doc.docType);
     setContent(doc.content);
-  }, [doc.id, doc.version]);
+    setHasConflict(false);
+    clearExternalDocNotice(doc.id);
+    pushToast("已采用最新版本", "ok");
+  };
 
-  const dirty = name !== doc.name || docType !== doc.docType || content !== doc.content;
+  const keepMine = () => {
+    setHasConflict(false);
+    clearExternalDocNotice(doc.id);
+  };
 
   const handleSave = async () => {
     if (!dirty || saving) return;
     setSaving(true);
     try {
       await saveDocById(doc.id, { name: name.trim() || doc.name, docType, content }, doc.albumId);
+      setHasConflict(false);
+      clearExternalDocNotice(doc.id);
       pushToast("文档已保存", "ok");
     } finally {
       setSaving(false);
@@ -168,6 +243,40 @@ export function DocEditorPanel({ doc }: { doc: GalleryDoc }) {
           <Trash2 size={13} />
         </button>
       </div>
+
+      {hasConflict ? (
+        <div
+          className="wb-doc-conflict-bar"
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "6px 12px",
+            borderBottom: "1px solid var(--line-2)",
+            background: "rgba(217, 119, 6, 0.14)",
+            fontSize: 12,
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <AlertTriangle size={14} style={{ color: "#d97706" }} />
+            <span>
+              {externalNotice
+                ? `检测到外部更新（${externalNotice.summary}），与你当前的未保存编辑存在冲突。`
+                : "检测到文档在外部被更新，与你当前的未保存编辑存在冲突。"}
+            </span>
+          </span>
+          <div style={{ display: "inline-flex", gap: 6 }}>
+            <button type="button" className="mini" onClick={acceptLatest}>
+              采用最新版本
+            </button>
+            <button type="button" className="mini" onClick={keepMine}>
+              保留我的编辑
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {docType === "rule" ? (
         <div

@@ -134,6 +134,32 @@ impl GalleryService {
         Ok(false)
     }
 
+    /// 向上查找 `album_id` 所属的漫画项目根 ID（含自身就是漫画项目的情况）；
+    /// 若不属于任何未删除漫画项目则返回 `Ok(None)`。
+    pub fn find_owning_comic_project_id(&self, album_id: &str) -> Res<Option<String>> {
+        let mut cursor = album_id.trim().to_string();
+        if cursor.is_empty() {
+            return Ok(None);
+        }
+        for _ in 0..32 {
+            let Some(album) = self.get_album(&cursor)? else {
+                return Ok(None);
+            };
+            if album["deleted"].as_bool().unwrap_or(false) {
+                return Ok(None);
+            }
+            if album["kind"].as_str() == Some(COMIC_PROJECT_KIND) {
+                return Ok(Some(cursor));
+            }
+            let parent = album["parentId"].as_str().unwrap_or("").trim();
+            if parent.is_empty() {
+                return Ok(None);
+            }
+            cursor = parent.to_string();
+        }
+        Ok(None)
+    }
+
     /// 递归收集指定漫画项目（含根目录及其所有未删除子目录）下全部 `docType == "rule"` 的项目规则文档。
     /// 返回项在标准文档字段外额外附带 `folderPath`（相对项目根的路径，项目根为空串）。
     pub fn list_project_rule_docs(&self, project_id: &str) -> Res<Vec<Value>> {
@@ -1737,6 +1763,15 @@ mod tests {
         // is_album_within_project 校验项目根与多层后代
         assert!(svc.is_album_within_project(&p1_id, &p1_id).unwrap());
         assert!(svc.is_album_within_project(&p1_raw_id, &p1_id).unwrap());
+        assert_eq!(
+            svc.find_owning_comic_project_id(&p1_id).unwrap().as_deref(),
+            Some(p1_id.as_str())
+        );
+        assert_eq!(
+            svc.find_owning_comic_project_id(&p1_raw_id).unwrap().as_deref(),
+            Some(p1_id.as_str())
+        );
+        assert_eq!(svc.find_owning_comic_project_id(&plain_id).unwrap(), None);
         assert!(!svc.is_album_within_project(&p2_id, &p1_id).unwrap());
         assert!(!svc.is_album_within_project(&p2_raw_id, &p1_id).unwrap());
         assert!(!svc.is_album_within_project(&plain_id, &p1_id).unwrap());

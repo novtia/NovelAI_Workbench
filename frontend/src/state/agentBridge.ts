@@ -301,24 +301,6 @@ export function useAgentBridge() {
           void qc.invalidateQueries({ queryKey: queryKeys.docsRoot });
         }
       });
-      const u6 = await listen<{ sessionId?: string; status?: string; toolName?: string }>(
-        "agent://tool",
-        (e) => {
-          const name = e.payload?.toolName;
-          const status = e.payload?.status;
-          if (
-            status === "done" &&
-            (name === "GalleryProject" ||
-              name === "NovelAI" ||
-              name === "ComicTypeset" ||
-              name === "ImageOverlay")
-          ) {
-            void qc.invalidateQueries({ queryKey: queryKeys.albums });
-            void qc.invalidateQueries({ queryKey: queryKeys.itemsRoot });
-            void qc.invalidateQueries({ queryKey: queryKeys.docsRoot });
-          }
-        },
-      );
 
       if (cancelled) {
         u1();
@@ -326,9 +308,8 @@ export function useAgentBridge() {
         u3();
         u4();
         u5();
-        u6();
       } else {
-        unsubs.push(u1, u2, u3, u4, u5, u6);
+        unsubs.push(u1, u2, u3, u4, u5);
       }
     };
 

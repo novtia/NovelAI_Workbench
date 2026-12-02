@@ -8,6 +8,7 @@ import { useLotterySync } from "./lottery";
 import { useSession } from "./session";
 import { isViewId } from "./tabs";
 import { useAgentBridge } from "./agentBridge";
+import { useProjectSync } from "./projectSync";
 import { useStudioSync } from "./studio";
 import { getSettings, useSettingsStore } from "./settingsStore";
 import { useStudioStore } from "./studioStore";
@@ -20,6 +21,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   useLotterySync();
   useStudioSync();
   useAgentBridge();
+  useProjectSync();
   const hydrateSettings = useSettingsStore((s) => s.hydrate);
   const saveError = useSettingsStore((s) => s.saveError);
   useEffect(() => {

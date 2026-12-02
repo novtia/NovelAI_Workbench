@@ -49,6 +49,7 @@ use super::ai::providers::model_list::{fetch_models, RemoteModelInfo};
 use super::ai::router;
 use super::ai::stream_split::{strip_leaked_host_tool_log, StreamContentSplitter};
 use super::error::{AppError, AppResult};
+use super::project_sync::{format_project_sync_delta, ProjectSyncChange, ProjectSyncHub};
 use super::providers_vault::ProvidersVault;
 use super::rollback::{replay_ops, rollback_ops, TurnOpRecorder};
 use super::skills::{extract_explicit_skill_mentions, SaveSkillInput, SkillDetail, SkillStore, SkillSummary};
@@ -84,6 +85,7 @@ pub struct AgentService {
     pub gallery: Arc<GalleryService>,
     pub settings: Arc<SettingsService>,
     pub skills: Arc<SkillStore>,
+    pub project_sync: Arc<ProjectSyncHub>,
     input_root: PathBuf,
     aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     compacting_sessions: Mutex<std::collections::HashSet<String>>,
@@ -300,6 +302,15 @@ impl AgentService {
 
         let input_root = data_dir.join("agent_inputs");
         let skills = Arc::new(SkillStore::new(data_dir.join("skills")));
+        let app_for_sync = app.clone();
+        let sync_emitter: super::project_sync::ProjectSyncEmitter = Arc::new(move |evt| {
+            if let Ok(g) = app_for_sync.read() {
+                if let Some(handle) = g.as_ref() {
+                    let _ = handle.emit(super::project_sync::PROJECT_SYNC_EVENT, evt);
+                }
+            }
+        });
+        let project_sync = Arc::new(ProjectSyncHub::new(gallery.clone(), Some(sync_emitter)));
         let recorder = Some(TurnOpRecorder::new(store.clone()));
         let tools = Arc::new(ToolPool::new());
         // 1-6: 交互/任务/修正/读取用户输入/技能按需读取/结构化提示词卡片/生图工具
@@ -309,13 +320,16 @@ impl AgentService {
         tools.register(AskUserTool::new(prompt_registry.clone()));
         tools.register_todo_list(TodoListTool::new());
         tools.register(FixToolCallTool::new());
-        tools.register(NovelAITool::new(
-            generation.clone(),
-            gallery.clone(),
-            kernel.clone(),
-            studio_rpc.clone(),
-            recorder.clone(),
-        ));
+        tools.register(
+            NovelAITool::new(
+                generation.clone(),
+                gallery.clone(),
+                kernel.clone(),
+                studio_rpc.clone(),
+                recorder.clone(),
+            )
+            .with_project_sync(project_sync.clone()),
+        );
         // 5-8: 画师串工作台专属工具
         tools.register(StudioWorkspaceTool::new(studio_rpc.clone(), recorder.clone()));
         tools.register(ArtistBasketTool::new(
@@ -325,11 +339,14 @@ impl AgentService {
             recorder.clone(),
         ));
         tools.register(GallerySearchTool::new(gallery.clone(), settings.clone()));
-        tools.register(GalleryProjectTool::new(
-            gallery.clone(),
-            generation.clone(),
-            recorder.clone(),
-        ));
+        tools.register(
+            GalleryProjectTool::new(
+                gallery.clone(),
+                generation.clone(),
+                recorder.clone(),
+            )
+            .with_project_sync(project_sync.clone()),
+        );
         tools.register(MediaDanbooruTool::new(media.clone(), app.clone()));
         tools.register(ReadImageTool::new(
             gallery.clone(),
@@ -338,20 +355,26 @@ impl AgentService {
             media,
             data_dir.to_path_buf(),
         ));
-        tools.register(ComicTypesetTool::new(
-            generation.clone(),
-            gallery.clone(),
-            settings.clone(),
-            kernel.clone(),
-            data_dir.to_path_buf(),
-            recorder.clone(),
-        ));
-        tools.register(ImageOverlayTool::new(
-            generation,
-            gallery.clone(),
-            kernel.clone(),
-            recorder,
-        ));
+        tools.register(
+            ComicTypesetTool::new(
+                generation.clone(),
+                gallery.clone(),
+                settings.clone(),
+                kernel.clone(),
+                data_dir.to_path_buf(),
+                recorder.clone(),
+            )
+            .with_project_sync(project_sync.clone()),
+        );
+        tools.register(
+            ImageOverlayTool::new(
+                generation,
+                gallery.clone(),
+                kernel.clone(),
+                recorder,
+            )
+            .with_project_sync(project_sync.clone()),
+        );
 
         let resolver: Arc<dyn super::ai::agent::PermissionResolver> =
             Arc::new(PlanModeResolver::new(DefaultModeResolver));
@@ -394,6 +417,7 @@ impl AgentService {
             gallery,
             settings,
             skills,
+            project_sync,
             input_root,
             aborts: Mutex::new(HashMap::new()),
             compacting_sessions: Mutex::new(std::collections::HashSet::new()),
@@ -826,6 +850,12 @@ impl AgentService {
             studio_restore = outcome.studio_restore;
             if outcome.sync_gallery {
                 self.emit("agent://workbench-sync", json!({ "scope": "gallery" }));
+                self.project_sync.emit_rollback_change(ProjectSyncChange {
+                    kind: "album",
+                    op: "update",
+                    summary: "撤回/回滚图库项目变更".into(),
+                    ..Default::default()
+                });
             }
             if outcome.sync_basket {
                 self.emit("agent://workbench-sync", json!({ "scope": "basket" }));
@@ -1752,6 +1782,15 @@ impl AgentService {
                         );
                     definition.system_prompt.push('\n');
                     definition.system_prompt.push_str(&rules_block);
+
+                    // 若自上轮对话以来用户在图库中修改了当前项目，将增量变更注入本轮提示词
+                    let user_deltas = self
+                        .project_sync
+                        .take_user_deltas_for_session(session_id, &pid);
+                    let delta_block = format_project_sync_delta(&user_deltas);
+                    if !delta_block.is_empty() {
+                        prompt_for_model = format!("{delta_block}\n\n{prompt_for_model}");
+                    }
                     Some(pid)
                 }
                 _ => None,
