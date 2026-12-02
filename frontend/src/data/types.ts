@@ -21,7 +21,7 @@ export type Album = {
   kind?: "singleArtist" | "testSet" | "comicProject";
 };
 
-export type GalleryDocType = "script" | "storyboard" | "character" | "note";
+export type GalleryDocType = "script" | "storyboard" | "character" | "rule" | "note";
 
 export type GalleryDoc = {
   id: string;

@@ -113,6 +113,105 @@ pub fn agent_delete_custom_agent(s: S<'_>, agent_type: String) -> R {
     Ok(json!({ "ok": true }))
 }
 
+// ─── Local Progressive-Disclosure Skills ───────────────────────────────────
+
+#[tauri::command(async)]
+pub fn agent_list_skills(s: S<'_>) -> R {
+    let skills = s.agent.list_skills().map_err(DomainError::from)?;
+    Ok(json!({
+        "rootDir": s.agent.skills_root_dir(),
+        "skills": skills,
+    }))
+}
+
+#[tauri::command(async)]
+pub fn agent_get_skill(s: S<'_>, skill_id: String) -> R {
+    let skill = s.agent.get_skill(&skill_id).map_err(DomainError::from)?;
+    Ok(json!({ "skill": skill }))
+}
+
+#[tauri::command(async)]
+pub fn agent_save_skill(
+    s: S<'_>,
+    args: crate::contexts::agent::skills::SaveSkillInput,
+) -> R {
+    let skill = s.agent.save_skill(&args).map_err(DomainError::from)?;
+    Ok(json!({ "skill": skill }))
+}
+
+#[tauri::command(async)]
+pub fn agent_delete_skill(s: S<'_>, skill_id: String) -> R {
+    s.agent.delete_skill(&skill_id).map_err(DomainError::from)?;
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command(async)]
+pub fn agent_read_skill_resource(
+    s: S<'_>,
+    skill_id: String,
+    resource_path: String,
+) -> R {
+    let content = s
+        .agent
+        .read_skill_resource(&skill_id, &resource_path)
+        .map_err(DomainError::from)?;
+    Ok(json!({ "content": content }))
+}
+
+#[tauri::command(async)]
+pub fn agent_save_skill_resource(
+    s: S<'_>,
+    skill_id: String,
+    resource_path: String,
+    content: String,
+) -> R {
+    let skill = s
+        .agent
+        .save_skill_resource(&skill_id, &resource_path, &content)
+        .map_err(DomainError::from)?;
+    Ok(json!({ "skill": skill }))
+}
+
+#[tauri::command(async)]
+pub fn agent_delete_skill_resource(
+    s: S<'_>,
+    skill_id: String,
+    resource_path: String,
+) -> R {
+    let skill = s
+        .agent
+        .delete_skill_resource(&skill_id, &resource_path)
+        .map_err(DomainError::from)?;
+    Ok(json!({ "skill": skill }))
+}
+
+#[tauri::command(async)]
+pub fn agent_open_skills_dir(s: S<'_>) -> R {
+    let dir = s.agent.skills.ensure_root().map_err(DomainError::from)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| DomainError::internal(format!("打开目录失败: {e}")))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| DomainError::internal(format!("打开目录失败: {e}")))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| DomainError::internal(format!("打开目录失败: {e}")))?;
+    }
+    Ok(json!({ "ok": true, "rootDir": dir.to_string_lossy() }))
+}
+
 // ─── Sessions ──────────────────────────────────────────────────────────────
 
 #[tauri::command(async)]

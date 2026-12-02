@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, Copy, Eye, Columns2, Pencil, Save, Trash2 } from "lucide-react";
+import { ArrowLeft, Copy, Eye, Columns2, Pencil, Save, ShieldCheck, ShieldOff, Trash2 } from "lucide-react";
 import type { GalleryDoc, GalleryDocType } from "@/data/types";
 import { pushToast, useCommands } from "@/state";
 import { ChatMarkdown } from "@/agent/components/ChatMarkdown";
@@ -8,8 +8,45 @@ const DOC_TYPES: Array<{ value: GalleryDocType; label: string }> = [
   { value: "script", label: "脚本" },
   { value: "storyboard", label: "分镜" },
   { value: "character", label: "角色设定" },
+  { value: "rule", label: "项目规则" },
   { value: "note", label: "笔记" },
 ];
+
+function parseRuleEnabled(raw: string): boolean {
+  const norm = raw.replace(/\r\n/g, "\n").replace(/^\uFEFF/, "");
+  const m = norm.match(/^---\s*\n([\s\S]*?)\n---/);
+  if (!m) return true;
+  for (const line of m[1].split("\n")) {
+    const kv = line.match(/^\s*enabled\s*:\s*(.+?)\s*$/i);
+    if (kv) {
+      const v = kv[1].replace(/^["']|["']$/g, "").trim().toLowerCase();
+      if (v === "false" || v === "no" || v === "off" || v === "0") return false;
+      if (v === "true" || v === "yes" || v === "on" || v === "1") return true;
+    }
+  }
+  return true;
+}
+
+function setRuleEnabledInContent(raw: string, enabled: boolean): string {
+  const norm = raw.replace(/\r\n/g, "\n");
+  const m = norm.match(/^---\s*\n([\s\S]*?)\n---(\n*)/);
+  if (m) {
+    const lines = m[1].split("\n");
+    let found = false;
+    const nextLines = lines.map((line) => {
+      if (/^\s*enabled\s*:/i.test(line)) {
+        found = true;
+        return `enabled: ${enabled}`;
+      }
+      return line;
+    });
+    if (!found) nextLines.unshift(`enabled: ${enabled}`);
+    const rest = norm.slice(m[0].length);
+    return `---\n${nextLines.join("\n")}\n---\n${rest}`;
+  }
+  if (enabled) return norm;
+  return `---\nenabled: false\n---\n\n${norm}`;
+}
 
 type Mode = "edit" | "split" | "preview";
 
@@ -131,6 +168,42 @@ export function DocEditorPanel({ doc }: { doc: GalleryDoc }) {
           <Trash2 size={13} />
         </button>
       </div>
+
+      {docType === "rule" ? (
+        <div
+          className="wb-doc-rule-bar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "6px 12px",
+            borderBottom: "1px solid var(--line-2)",
+            background: parseRuleEnabled(content) ? "var(--zhu-soft)" : "var(--paper-3)",
+            fontSize: 12,
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            {parseRuleEnabled(content) ? (
+              <ShieldCheck size={14} style={{ color: "var(--zhu)" }} />
+            ) : (
+              <ShieldOff size={14} style={{ color: "var(--ink-3)" }} />
+            )}
+            <span>
+              {parseRuleEnabled(content)
+                ? "项目规则已启用 · 在 Agent 输入框绑定该项目对话时将自动注入系统提示词"
+                : "项目规则已停用 · 暂不会注入 Agent 系统提示词"}
+            </span>
+          </span>
+          <button
+            type="button"
+            className="mini"
+            onClick={() => setContent((cur) => setRuleEnabledInContent(cur, !parseRuleEnabled(cur)))}
+          >
+            {parseRuleEnabled(content) ? "停用规则" : "启用规则"}
+          </button>
+        </div>
+      ) : null}
 
       <div className={`wb-doc-body mode-${mode}`}>
         {mode !== "preview" && (

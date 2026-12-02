@@ -31,6 +31,7 @@ use super::ai::agent::tools::prompt_registry::{PromptAnswer, PromptAnswerItem, P
 use super::ai::agent::tools::comic_typeset::ComicTypesetTool;
 use super::ai::agent::tools::image_overlay::ImageOverlayTool;
 use super::ai::agent::tools::read_image::ReadImageTool;
+use super::ai::agent::tools::read_skill::ReadSkillTool;
 use super::ai::agent::tools::read_user_input::{write_user_input, ReadUserInputTool};
 use super::ai::agent::tools::studio_bridge::{StudioRpcRegistry, StudioWorkspaceTool};
 use super::ai::agent::tools::todo::TodoListTool;
@@ -50,6 +51,7 @@ use super::ai::stream_split::{strip_leaked_host_tool_log, StreamContentSplitter}
 use super::error::{AppError, AppResult};
 use super::providers_vault::ProvidersVault;
 use super::rollback::{replay_ops, rollback_ops, TurnOpRecorder};
+use super::skills::{extract_explicit_skill_mentions, SaveSkillInput, SkillDetail, SkillStore, SkillSummary};
 use super::storage::{now_ms, AgentStore};
 use super::types::{
     AgentAttachment, AgentMessage, AgentSession, AgentSessionSummary, AgentSettings,
@@ -81,6 +83,7 @@ pub struct AgentService {
     pub kernel: Arc<Kernel>,
     pub gallery: Arc<GalleryService>,
     pub settings: Arc<SettingsService>,
+    pub skills: Arc<SkillStore>,
     input_root: PathBuf,
     aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     compacting_sessions: Mutex<std::collections::HashSet<String>>,
@@ -296,10 +299,12 @@ impl AgentService {
         let studio_rpc = Arc::new(StudioRpcRegistry::new());
 
         let input_root = data_dir.join("agent_inputs");
+        let skills = Arc::new(SkillStore::new(data_dir.join("skills")));
         let recorder = Some(TurnOpRecorder::new(store.clone()));
         let tools = Arc::new(ToolPool::new());
-        // 1-6: 交互/任务/修正/读取用户输入/结构化提示词卡片/生图工具
+        // 1-6: 交互/任务/修正/读取用户输入/技能按需读取/结构化提示词卡片/生图工具
         tools.register(ReadUserInputTool::new(input_root.clone()));
+        tools.register(ReadSkillTool::new(skills.clone()));
         tools.register(PromptCardTool::new());
         tools.register(AskUserTool::new(prompt_registry.clone()));
         tools.register_todo_list(TodoListTool::new());
@@ -388,6 +393,7 @@ impl AgentService {
             kernel,
             gallery,
             settings,
+            skills,
             input_root,
             aborts: Mutex::new(HashMap::new()),
             compacting_sessions: Mutex::new(std::collections::HashSet::new()),
@@ -401,6 +407,49 @@ impl AgentService {
             *g = Some(handle.clone());
         }
         self.studio_rpc.set_app_handle(handle);
+    }
+
+    // ─── Local Progressive-Disclosure Skills ────────────────────────────────
+
+    pub fn skills_root_dir(&self) -> String {
+        self.skills.root_dir().to_string_lossy().to_string()
+    }
+
+    pub fn list_skills(&self) -> AppResult<Vec<SkillSummary>> {
+        self.skills.list_skills()
+    }
+
+    pub fn get_skill(&self, skill_id: &str) -> AppResult<SkillDetail> {
+        self.skills.get_skill(skill_id)
+    }
+
+    pub fn save_skill(&self, input: &SaveSkillInput) -> AppResult<SkillDetail> {
+        self.skills.save_skill(input)
+    }
+
+    pub fn delete_skill(&self, skill_id: &str) -> AppResult<()> {
+        self.skills.delete_skill(skill_id)
+    }
+
+    pub fn read_skill_resource(&self, skill_id: &str, resource_path: &str) -> AppResult<String> {
+        self.skills.read_resource(skill_id, resource_path)
+    }
+
+    pub fn save_skill_resource(
+        &self,
+        skill_id: &str,
+        resource_path: &str,
+        content: &str,
+    ) -> AppResult<SkillDetail> {
+        self.skills.save_resource(skill_id, resource_path, content)
+    }
+
+    pub fn delete_skill_resource(
+        &self,
+        skill_id: &str,
+        resource_path: &str,
+    ) -> AppResult<SkillDetail> {
+        self.skills.delete_resource(skill_id, resource_path)
     }
 
     pub fn sync_network_proxy(&self) {
@@ -1544,7 +1593,39 @@ impl AgentService {
             .unwrap_or_else(|| raw_user_text.clone());
 
         let att_ctx = self.format_attachments_context(&user_msg.attachments);
-        let prompt_for_model = if via_input_file && !file_content.trim().is_empty() {
+        // 检测用户显式 `/skill:<id>` 或 `/skill <id>` 触发的本地技能
+        let explicit_skills = extract_explicit_skill_mentions(if via_input_file {
+            &file_content
+        } else {
+            &raw_user_text
+        });
+        let skill_trigger_note = if !explicit_skills.is_empty() {
+            let valid: Vec<String> = explicit_skills
+                .into_iter()
+                .filter(|sid| {
+                    self.skills
+                        .get_skill(sid)
+                        .map(|d| d.summary.enabled)
+                        .unwrap_or(false)
+                })
+                .collect();
+            if !valid.is_empty() {
+                let joined = valid
+                    .iter()
+                    .map(|id| format!("`{id}`"))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                format!(
+                    "[系统提示：用户在本轮显式指定了本地技能 {joined}，请优先调用 `ReadSkill(skill_id)` 读取对应 `SKILL.md` 并遵循其指令执行。]"
+                )
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let mut prompt_for_model = if via_input_file && !file_content.trim().is_empty() {
             let full_file_content = if att_ctx.is_empty() {
                 file_content
             } else {
@@ -1564,6 +1645,9 @@ impl AgentService {
         } else {
             format!("{raw_user_text}\n\n{att_ctx}")
         };
+        if !skill_trigger_note.is_empty() {
+            prompt_for_model = format!("{skill_trigger_note}\n\n{prompt_for_model}");
+        }
 
         let chat_request = router::build_chat_request(
             &provider,
@@ -1634,10 +1718,79 @@ impl AgentService {
                         definition.system_prompt.push('\n');
                     }
                     definition.system_prompt.push_str(&project_block);
+
+                    // 递归收集当前绑定漫画项目下所有已启用的 `docType == "rule"` 项目规则并注入系统提示词
+                    let rule_items: Vec<super::ai::agent::config::prompts::ProjectRulePromptItem> =
+                        self.gallery
+                            .list_project_rule_docs(&pid)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|d| {
+                                let raw = d["content"].as_str().unwrap_or("");
+                                let (enabled, body) =
+                                    super::ai::agent::config::prompts::parse_rule_doc_frontmatter(
+                                        raw,
+                                    );
+                                if !enabled || body.trim().is_empty() {
+                                    return None;
+                                }
+                                Some(super::ai::agent::config::prompts::ProjectRulePromptItem {
+                                    doc_id: d["id"].as_str().unwrap_or("").to_string(),
+                                    name: d["name"].as_str().unwrap_or("未命名规则").to_string(),
+                                    folder_path: d["folderPath"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    body,
+                                })
+                            })
+                            .collect();
+                    let rules_block =
+                        super::ai::agent::config::prompts::render_project_rules_prompt(
+                            &pid,
+                            &rule_items,
+                        );
+                    definition.system_prompt.push('\n');
+                    definition.system_prompt.push_str(&rules_block);
                     Some(pid)
                 }
                 _ => None,
             });
+
+        // 注入本地渐进式披露 Skills 清单（Level 1）及 always_on 技能正文
+        if let Ok(all_skills) = self.skills.list_skills() {
+            let mut on_demand = Vec::new();
+            let mut always_on = Vec::new();
+            for s in all_skills {
+                if !s.enabled {
+                    continue;
+                }
+                if s.always_on {
+                    if let Ok(detail) = self.skills.get_skill(&s.id) {
+                        if !detail.body.trim().is_empty() {
+                            always_on.push((s.id.clone(), s.name.clone(), detail.body));
+                        }
+                    }
+                } else {
+                    on_demand.push(super::ai::agent::config::prompts::SkillPromptEntry {
+                        id: s.id,
+                        name: s.name,
+                        description: s.description,
+                        resource_count: s.resource_files.len(),
+                    });
+                }
+            }
+            let skills_block = super::ai::agent::config::prompts::render_available_skills_prompt(
+                &on_demand,
+                &always_on,
+            );
+            if !skills_block.is_empty() {
+                if !definition.system_prompt.trim().is_empty() {
+                    definition.system_prompt.push('\n');
+                }
+                definition.system_prompt.push_str(&skills_block);
+            }
+        }
 
         // 构造过滤后的工具池（保留 TodoList 句柄）
         let worker_pool = Arc::new(ToolPool::new());

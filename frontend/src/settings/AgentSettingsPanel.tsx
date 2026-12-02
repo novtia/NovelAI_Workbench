@@ -42,6 +42,7 @@ import { useAgentSharedStore } from "@/state/agentStore";
 import { confirmDialog } from "@/state/confirm";
 import { pushToast } from "@/state/toast";
 import { AgentToolDetailView, isToolCustomized, summarizeToolCustomization } from "./AgentToolDetailView";
+import { AgentSkillsTab } from "./AgentSkillsTab";
 import { Card, Switch } from "./controls";
 import { RemoteModelsModal } from "./RemoteModelsModal";
 import {
@@ -174,6 +175,12 @@ const TOOL_META: Record<string, ToolMeta> = {
     category: "核心",
     icon: FileText,
   },
+  ReadSkill: {
+    title: "读取本地技能",
+    summary: "按需渐进式加载本地 Skills 目录中的 SKILL.md 主指令与附属参考文档。",
+    category: "核心",
+    icon: Sparkles,
+  },
   StudioWorkspace: {
     title: "生图室联动",
     summary: "读取或回填生图室当前的提示词、分辨率与采样参数。",
@@ -200,7 +207,7 @@ function cleanFallbackDescription(raw: string): string {
   return `${plain.slice(0, 70).trim()}…`;
 }
 
-type AgentTab = "providers" | "chat" | "tools" | "agents";
+type AgentTab = "providers" | "chat" | "tools" | "skills" | "agents";
 type VertexAuthMode = "key" | "json";
 
 export function AgentSettingsPanel() {
@@ -732,6 +739,16 @@ export function AgentSettingsPanel() {
           <span className="ag-tab-badge">
             {stats.enabledTools}/{stats.totalTools}
           </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "skills"}
+          className={`ag-set-tab${tab === "skills" ? " active" : ""}`}
+          onClick={() => setTab("skills")}
+        >
+          <Sparkles />
+          <span>Skills 技能</span>
         </button>
         <button
           type="button"
@@ -1648,6 +1665,8 @@ export function AgentSettingsPanel() {
         </div>
         </div>
       ) : null}
+
+      {tab === "skills" ? <AgentSkillsTab /> : null}
 
       <RemoteModelsModal
         open={remoteModalOpen}

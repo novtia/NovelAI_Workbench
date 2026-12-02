@@ -594,6 +594,132 @@ pub fn render_bound_project_prompt(info: &BoundProjectPromptInfo) -> String {
     )
 }
 
+/// 系统提示词中的单个按需加载 Skill 清单项（Level 1 渐进式披露）。
+#[derive(Debug, Clone)]
+pub struct SkillPromptEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub resource_count: usize,
+}
+
+/// 组装注入系统提示词的本地渐进式披露 Skills 区块：
+/// - `on_demand`：仅输出轻量清单（id + name + description），由模型按需调用 `ReadSkill` 加载；
+/// - `always_on`：标记为 `always_on: true` 的启用技能直接内联正文。
+pub fn render_available_skills_prompt(
+    on_demand: &[SkillPromptEntry],
+    always_on: &[(String, String, String)],
+) -> String {
+    if on_demand.is_empty() && always_on.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if !on_demand.is_empty() {
+        out.push_str("\n<available_skills>\n");
+        out.push_str("# 可用本地技能（渐进式披露按需加载）\n\n");
+        out.push_str("当用户任务与以下某个技能高度相关，或用户使用 `/skill:<id>` 指定技能时，请先调用 `ReadSkill(skill_id: \"<id>\")` 读取其完整 `SKILL.md` 指南与可用附属文件列表；仅在确实需要查阅某份附属参考文档时，再调用 `ReadSkill(skill_id: \"<id>\", resource_path: \"...\")` 按需加载：\n");
+        for s in on_demand {
+            let extra = if s.resource_count > 0 {
+                format!("（含 {} 份可按需读取的附属参考文件）", s.resource_count)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "- `{}` — **{}**：{}{}\n",
+                s.id, s.name, s.description, extra
+            ));
+        }
+        out.push_str("</available_skills>");
+    }
+    if !always_on.is_empty() {
+        out.push_str("\n<always_on_skills>\n");
+        out.push_str("# 始终生效技能指南\n");
+        for (id, name, body) in always_on {
+            out.push_str(&format!("\n## {name} (`{id}`)\n{}\n", body.trim()));
+        }
+        out.push_str("</always_on_skills>");
+    }
+    out
+}
+
+/// 解析项目规则文档（`docType == "rule"`）顶部的轻量 YAML frontmatter：
+/// - 若包含 `enabled: false`（不区分大小写），返回 `(false, body)`；
+/// - 否则默认返回 `(true, body)`（自动剥离 frontmatter 头）。
+pub fn parse_rule_doc_frontmatter(raw: &str) -> (bool, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed_start = normalized.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed_start
+        .strip_prefix("---\n")
+        .or_else(|| trimmed_start.strip_prefix("--- \n"))
+    {
+        if let Some(end_idx) = rest.find("\n---") {
+            let fm = &rest[..end_idx];
+            let after = &rest[end_idx + 4..];
+            let body = after
+                .strip_prefix('\n')
+                .unwrap_or(after)
+                .trim_start_matches('\n')
+                .to_string();
+            let mut enabled = true;
+            for line in fm.lines() {
+                let line = line.trim();
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("enabled") {
+                        let val = v.trim().trim_matches('"').trim_matches('\'');
+                        if matches!(
+                            val.to_ascii_lowercase().as_str(),
+                            "false" | "no" | "off" | "0"
+                        ) {
+                            enabled = false;
+                        }
+                    }
+                }
+            }
+            return (enabled, body);
+        }
+    }
+    (true, trimmed_start.to_string())
+}
+
+/// 绑定项目的单条已启用项目规则。
+#[derive(Debug, Clone)]
+pub struct ProjectRulePromptItem {
+    pub doc_id: String,
+    pub name: String,
+    pub folder_path: String,
+    pub body: String,
+}
+
+/// 组装注入系统提示词的 `<project_rules>` 区块。
+pub fn render_project_rules_prompt(project_id: &str, rules: &[ProjectRulePromptItem]) -> String {
+    let mut out = String::new();
+    out.push_str("\n<project_rules>\n");
+    out.push_str("# 当前漫画项目规则（最高优先级遵守）\n\n");
+    if rules.is_empty() {
+        out.push_str(&format!(
+            "当前项目（`{project_id}`）暂无已启用的项目规则文档。若用户在对话中要求「记住一条项目规则」或新增/修改/停用项目规则，可直接调用 `GalleryProject(action: \"write_doc\", album_id: \"{project_id}\", doc_type: \"rule\", name: \"...\", content: \"...\")` 在本项目内维护（停用某条规则可在文档开头写入 `---\\nenabled: false\\n---`）。\n"
+        ));
+    } else {
+        out.push_str("以下规则来自当前漫画项目中所有已启用的「项目规则（`docType: rule`）」文档，创作提示词、分镜、台词与归档时**必须严格遵守**；当用户要求新增、修改或停用项目规则时，可调用 `GalleryProject(action: \"write_doc\", doc_type: \"rule\", ...)` 更新对应文档（停用时在正文开头写入 `---\\nenabled: false\\n---`）：\n");
+        for r in rules {
+            let loc = if r.folder_path.trim().is_empty() {
+                "项目根目录".to_string()
+            } else {
+                r.folder_path.clone()
+            };
+            out.push_str(&format!(
+                "\n## {} (doc_id: `{}`, 位置: {})\n{}\n",
+                r.name,
+                r.doc_id,
+                loc,
+                r.body.trim()
+            ));
+        }
+    }
+    out.push_str("</project_rules>");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,5 +880,45 @@ mod tests {
         assert!(rendered.contains("双女主短篇"));
         assert!(rendered.contains("save_to_album_id"));
         assert!(rendered.contains("GallerySearch"));
+    }
+
+    #[test]
+    fn renders_skills_and_project_rules_prompts() {
+        let skills_txt = render_available_skills_prompt(
+            &[SkillPromptEntry {
+                id: "manga-pacing".into(),
+                name: "漫画节奏".into(),
+                description: "控制4-6格节奏".into(),
+                resource_count: 2,
+            }],
+            &[("core-style".into(), "固定画风".into(), "始终保留画师串".into())],
+        );
+        assert!(skills_txt.contains("<available_skills>"));
+        assert!(skills_txt.contains("manga-pacing"));
+        assert!(skills_txt.contains("含 2 份可按需读取的附属参考文件"));
+        assert!(skills_txt.contains("<always_on_skills>"));
+        assert!(skills_txt.contains("始终保留画师串"));
+
+        let (en1, body1) = parse_rule_doc_frontmatter("---\nenabled: false\n---\n禁止改发型");
+        assert!(!en1);
+        assert_eq!(body1.trim(), "禁止改发型");
+
+        let (en2, body2) = parse_rule_doc_frontmatter("女主固定黑丝");
+        assert!(en2);
+        assert_eq!(body2.trim(), "女主固定黑丝");
+
+        let rules_txt = render_project_rules_prompt(
+            "alb_p1",
+            &[ProjectRulePromptItem {
+                doc_id: "doc_r1".into(),
+                name: "角色铁律".into(),
+                folder_path: "项目规则".into(),
+                body: body2,
+            }],
+        );
+        assert!(rules_txt.contains("<project_rules>"));
+        assert!(rules_txt.contains("角色铁律"));
+        assert!(rules_txt.contains("女主固定黑丝"));
+        assert!(rules_txt.contains("doc_type: \"rule\""));
     }
 }

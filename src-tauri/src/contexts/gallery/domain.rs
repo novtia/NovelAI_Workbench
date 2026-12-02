@@ -412,6 +412,7 @@ fn normalize_doc_type(raw: &str) -> &'static str {
         "script" => "script",
         "storyboard" => "storyboard",
         "character" => "character",
+        "rule" => "rule",
         _ => "note",
     }
 }

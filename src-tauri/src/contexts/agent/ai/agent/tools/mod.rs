@@ -31,6 +31,7 @@ pub mod novelai;
 pub mod prompt_card;
 pub mod prompt_registry;
 pub mod read_image;
+pub mod read_skill;
 pub mod read_user_input;
 pub mod studio_bridge;
 pub mod todo;

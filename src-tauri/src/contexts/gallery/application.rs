@@ -134,6 +134,61 @@ impl GalleryService {
         Ok(false)
     }
 
+    /// 递归收集指定漫画项目（含根目录及其所有未删除子目录）下全部 `docType == "rule"` 的项目规则文档。
+    /// 返回项在标准文档字段外额外附带 `folderPath`（相对项目根的路径，项目根为空串）。
+    pub fn list_project_rule_docs(&self, project_id: &str) -> Res<Vec<Value>> {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let albums: Vec<Value> = self
+            .list_albums(false)?
+            .into_iter()
+            .filter(|a| !is_test_set_album(Some(a)))
+            .collect();
+        if !albums.iter().any(|a| a["id"].as_str() == Some(pid)) {
+            return Ok(Vec::new());
+        }
+        fn collect(
+            svc: &GalleryService,
+            album_id: &str,
+            rel_path: &str,
+            all: &[Value],
+            depth: usize,
+            out: &mut Vec<Value>,
+        ) {
+            if depth > 16 {
+                return;
+            }
+            if let Ok(docs) = svc.list_docs(album_id) {
+                for mut d in docs {
+                    if d["docType"].as_str() == Some("rule") {
+                        if let Some(obj) = d.as_object_mut() {
+                            obj.insert("folderPath".into(), json!(rel_path));
+                        }
+                        out.push(d);
+                    }
+                }
+            }
+            for child in all {
+                if child["parentId"].as_str() == Some(album_id) {
+                    if let Some(cid) = child["id"].as_str() {
+                        let cname = child["name"].as_str().unwrap_or("");
+                        let next_path = if rel_path.is_empty() {
+                            cname.to_string()
+                        } else {
+                            format!("{rel_path}/{cname}")
+                        };
+                        collect(svc, cid, &next_path, all, depth + 1, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(self, pid, "", &albums, 0, &mut out);
+        Ok(out)
+    }
+
     pub fn active_album_count(&self) -> Res<i64> {
         let conn = self.k.store.connect()?;
         Ok(conn.query_row(
@@ -1726,5 +1781,27 @@ mod tests {
             &plain_id
         )
         .is_err());
+
+        // list_project_rule_docs 递归收集本项目下全部 rule 文档，不混入其他项目或非 rule 文档
+        let r_root = svc
+            .create_doc(&p1_id, "总规则.md", "rule", "全局画风不可变更")
+            .unwrap();
+        let p1_scripts = p1["folders"]["scripts"]["id"].as_str().unwrap().to_string();
+        let r_sub = svc
+            .create_doc(&p1_scripts, "台词规则.md", "rule", "禁止书面腔")
+            .unwrap();
+        let _non_rule = svc
+            .create_doc(&p1_scripts, "普通脚本.md", "script", "第一幕")
+            .unwrap();
+        let _other_proj_rule = svc
+            .create_doc(&p2_id, "B项目规则.md", "rule", "其他项目")
+            .unwrap();
+
+        let rules = svc.list_project_rule_docs(&p1_id).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["id"], r_root["id"]);
+        assert_eq!(rules[0]["folderPath"].as_str(), Some(""));
+        assert_eq!(rules[1]["id"], r_sub["id"]);
+        assert_eq!(rules[1]["folderPath"].as_str(), Some("脚本分镜"));
     }
 }

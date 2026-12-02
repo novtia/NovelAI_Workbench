@@ -125,6 +125,7 @@ export function AlbumDialog() {
                 <option value="script">脚本</option>
                 <option value="storyboard">分镜表</option>
                 <option value="character">角色设定</option>
+                <option value="rule">项目规则（自动注入 Agent 系统提示词）</option>
                 <option value="note">创作笔记</option>
               </select>
             </label>

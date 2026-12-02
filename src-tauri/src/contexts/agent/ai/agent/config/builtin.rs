@@ -35,6 +35,7 @@ fn chat() -> AgentDefinition {
     d.when_to_use = prompts::CHAT_WHEN_TO_USE.into();
     d.tools = vec![
         "ReadUserInput".into(),
+        "ReadSkill".into(),
         "WritePromptCard".into(),
         "AskUser".into(),
         "NovelAI".into(),

@@ -91,8 +91,8 @@ impl GalleryProjectTool {
                         },
                         "doc_type": {
                             "type": "string",
-                            "enum": ["script", "storyboard", "character", "note"],
-                            "description": "文档类型：script=脚本、storyboard=分镜、character=角色设定、note=笔记。"
+                            "enum": ["script", "storyboard", "character", "rule", "note"],
+                            "description": "文档类型：script=脚本、storyboard=分镜、character=角色设定、rule=项目规则（选中该项目对话时自动注入系统提示词）、note=笔记。"
                         },
                         "content": {
                             "type": "string",

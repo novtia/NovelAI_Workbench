@@ -213,6 +213,24 @@ export type CustomAgent = {
   updatedAt: number;
 };
 
+export type SkillSummary = {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  alwaysOn: boolean;
+  tags: string[];
+  resourceFiles: string[];
+  dirPath: string;
+  updatedAt: number;
+};
+
+export type SkillDetail = {
+  summary: SkillSummary;
+  body: string;
+  rawContent: string;
+};
+
 export type AskUserOption = {
   id?: string;
   label: string;
@@ -366,6 +384,27 @@ export const agentApi = {
       },
     }).then((r) => r.agent),
   deleteCustomAgent: (agentType: string) => call<{ ok: boolean }>("agent_delete_custom_agent", { agentType }),
+
+  listSkills: () => call<{ rootDir: string; skills: SkillSummary[] }>("agent_list_skills"),
+  getSkill: (skillId: string) =>
+    call<{ skill: SkillDetail }>("agent_get_skill", { skillId }).then((r) => r.skill),
+  saveSkill: (args: {
+    id: string;
+    name: string;
+    description: string;
+    enabled: boolean;
+    alwaysOn: boolean;
+    tags: string[];
+    body: string;
+  }) => call<{ skill: SkillDetail }>("agent_save_skill", { args }).then((r) => r.skill),
+  deleteSkill: (skillId: string) => call<{ ok: boolean }>("agent_delete_skill", { skillId }),
+  readSkillResource: (skillId: string, resourcePath: string) =>
+    call<{ content: string }>("agent_read_skill_resource", { skillId, resourcePath }).then((r) => r.content),
+  saveSkillResource: (skillId: string, resourcePath: string, content: string) =>
+    call<{ skill: SkillDetail }>("agent_save_skill_resource", { skillId, resourcePath, content }).then((r) => r.skill),
+  deleteSkillResource: (skillId: string, resourcePath: string) =>
+    call<{ skill: SkillDetail }>("agent_delete_skill_resource", { skillId, resourcePath }).then((r) => r.skill),
+  openSkillsDir: () => call<{ ok: boolean; rootDir: string }>("agent_open_skills_dir"),
 
   listSessions: () => call<{ sessions: AgentSessionSummary[] }>("agent_list_sessions").then((r) => r.sessions),
   usageStats: (args?: { days?: number | null; sessionId?: string | null }) =>

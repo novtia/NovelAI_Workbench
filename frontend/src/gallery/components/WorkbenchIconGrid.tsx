@@ -47,6 +47,7 @@ const DOC_TYPE_LABEL: Record<GalleryDocType, string> = {
   script: "脚本",
   storyboard: "分镜",
   character: "角色设定",
+  rule: "项目规则",
   note: "笔记",
 };
 
@@ -267,6 +268,12 @@ export function WorkbenchIconGrid() {
             label: "角色设定文档",
             icon: <FilePlus size={13} />,
             onSelect: () => openCreateDocDialog(albumId, "character"),
+          },
+          {
+            id: "new-rule",
+            label: "项目规则文档",
+            icon: <FilePlus size={13} />,
+            onSelect: () => openCreateDocDialog(albumId, "rule"),
           },
           {
             id: "new-note",
