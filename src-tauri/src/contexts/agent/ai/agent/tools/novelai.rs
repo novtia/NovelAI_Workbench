@@ -538,7 +538,9 @@ impl Tool for NovelAITool {
                 "scale": scale,
                 "cfgRescale": cfg_rescale,
                 "seed": seed,
-                "nSamples": n_samples,
+                // 单次 NovelAI 请求固定 nSamples=1，多张图拆分为多条独立排队任务，
+                // 既确保排队数量与出图数量一致，又遵守单张排队随机节流防封控策略与 Opus 免费额度规则。
+                "nSamples": 1,
                 "useCoords": !characters.is_empty(),
             });
             if let Some(obj) = payload.as_object_mut() {
@@ -562,169 +564,225 @@ impl Tool for NovelAITool {
                 }
             }
 
-            let job = match self.generation.enqueue(&payload) {
-                Ok(j) => j,
-                Err(e) => return Ok(ToolResult::error(format!("提交生图任务失败：{e}"))),
-            };
-            let job_id = job["id"].as_str().unwrap_or("").to_string();
-            if job_id.is_empty() {
-                return Ok(ToolResult::error("生图任务缺少 job_id"));
+            let mut job_ids: Vec<String> = Vec::with_capacity(n_samples as usize);
+            for i in 0..n_samples {
+                let mut single_payload = payload.clone();
+                if let Some(obj) = single_payload.as_object_mut() {
+                    obj.insert("nSamples".into(), json!(1));
+                    let single_seed = if seed >= 0 { seed.saturating_add(i) } else { -1 };
+                    obj.insert("seed".into(), json!(single_seed));
+                }
+                match self.generation.enqueue(&single_payload) {
+                    Ok(j) => {
+                        let jid = j["id"].as_str().unwrap_or("").to_string();
+                        if jid.is_empty() {
+                            for prev in &job_ids {
+                                let _ = self.generation.cancel(prev);
+                            }
+                            return Ok(ToolResult::error("生图任务缺少 job_id"));
+                        }
+                        job_ids.push(jid);
+                    }
+                    Err(e) => {
+                        for prev in &job_ids {
+                            let _ = self.generation.cancel(prev);
+                        }
+                        return Ok(ToolResult::error(format!("提交生图任务失败：{e}")));
+                    }
+                }
             }
+            let primary_job_id = job_ids[0].clone();
 
-            // 轮询等待任务结束，同时响应用户中止信号
+            // 轮询等待全部拆分任务结束，同时响应用户中止信号
             let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
             loop {
-                let current = match self.generation.get_job(&job_id) {
-                    Ok(Some(j)) => j,
-                    Ok(None) => return Ok(ToolResult::error("生图任务已被移除")),
-                    Err(e) => return Ok(ToolResult::error(format!("查询任务失败：{e}"))),
-                };
-                let status = current["status"].as_str().unwrap_or("");
-                match status {
-                    "done" | "completed" => {
-                        let items = current["items"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        let mut images: Vec<Value> = Vec::new();
-                        let mut atts = Vec::new();
-                        for it in &items {
+                let mut all_terminal = true;
+                let mut items: Vec<Value> = Vec::new();
+                let mut errors: Vec<String> = Vec::new();
+                let mut cancelled_count = 0usize;
+
+                for jid in &job_ids {
+                    let current = match self.generation.get_job(jid) {
+                        Ok(Some(j)) => j,
+                        Ok(None) => {
+                            errors.push(format!("生图任务 {jid} 已被移除"));
+                            continue;
+                        }
+                        Err(e) => {
+                            errors.push(format!("查询任务 {jid} 失败：{e}"));
+                            continue;
+                        }
+                    };
+                    match current["status"].as_str().unwrap_or("") {
+                        "done" | "completed" => {
+                            if let Some(arr) = current["items"].as_array() {
+                                items.extend(arr.iter().cloned());
+                            }
+                        }
+                        "failed" | "error" => {
+                            let err = current["error"]
+                                .as_str()
+                                .unwrap_or("NovelAI 生图失败")
+                                .to_string();
+                            errors.push(err);
+                        }
+                        "cancelled" | "canceled" => {
+                            cancelled_count += 1;
+                        }
+                        _ => {
+                            all_terminal = false;
+                        }
+                    }
+                }
+
+                if all_terminal {
+                    if items.is_empty() {
+                        if let Some(first_err) = errors.first() {
+                            return Ok(ToolResult::error(first_err.clone()));
+                        }
+                        if cancelled_count > 0 {
+                            return Ok(ToolResult::error("生图任务已取消"));
+                        }
+                        return Ok(ToolResult::error("NovelAI 未返回生图结果"));
+                    }
+
+                    let mut images: Vec<Value> = Vec::new();
+                    let mut atts = Vec::new();
+                    for it in &items {
+                        let Some(hash) = it["blobHash"].as_str() else {
+                            continue;
+                        };
+                        images.push(json!({
+                            "blobHash": hash,
+                            "url": format!("{}/blobs/{hash}", assets::base()),
+                            "width": it["width"],
+                            "height": it["height"],
+                        }));
+                        if let Some(p) = self.kernel.blobs.find(hash) {
+                            if let Ok(raw) = std::fs::read(&p) {
+                                if let Ok((att, _, _)) = prepare_image_bytes(&raw) {
+                                    atts.push(att);
+                                }
+                            }
+                        }
+                    }
+                    let mut out_payload = json!({
+                        "jobId": primary_job_id,
+                        "jobIds": job_ids,
+                        "status": "done",
+                        "images": images,
+                        "attachedToVision": !atts.is_empty(),
+                        "model": model,
+                        "width": width,
+                        "height": height,
+                    });
+                    if !errors.is_empty() {
+                        out_payload["partialErrors"] = json!(errors);
+                    }
+                    if let Some(target_album) = invocation
+                        .input
+                        .get("save_to_album_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let base_name = invocation
+                            .input
+                            .get("save_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let mut saved_ids = Vec::new();
+                        let mut save_warnings = Vec::new();
+                        for (idx, it) in items.iter().enumerate() {
                             let Some(hash) = it["blobHash"].as_str() else {
                                 continue;
                             };
-                            images.push(json!({
-                                "blobHash": hash,
-                                "url": format!("{}/blobs/{hash}", assets::base()),
-                                "width": it["width"],
-                                "height": it["height"],
-                            }));
-                            if let Some(p) = self.kernel.blobs.find(hash) {
-                                if let Ok(raw) = std::fs::read(&p) {
-                                    if let Ok((att, _, _)) = prepare_image_bytes(&raw) {
-                                        atts.push(att);
-                                    }
+                            let fname = base_name.map(|n| {
+                                if items.len() > 1 {
+                                    format!("{}_{}", n.trim_end_matches(".png"), idx + 1)
+                                } else {
+                                    n.to_string()
                                 }
-                            }
-                        }
-                        let mut payload = json!({
-                            "jobId": job_id,
-                            "status": "done",
-                            "images": images,
-                            "attachedToVision": !atts.is_empty(),
-                            "model": model,
-                            "width": width,
-                            "height": height,
-                        });
-                        if let Some(target_album) = invocation
-                            .input
-                            .get("save_to_album_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let base_name = invocation
-                                .input
-                                .get("save_name")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            let mut saved_ids = Vec::new();
-                            let mut save_warnings = Vec::new();
-                            for (idx, it) in items.iter().enumerate() {
-                                let Some(hash) = it["blobHash"].as_str() else {
-                                    continue;
-                                };
-                                let fname = base_name.map(|n| {
-                                    if items.len() > 1 {
-                                        format!("{}_{}", n.trim_end_matches(".png"), idx + 1)
-                                    } else {
-                                        n.to_string()
-                                    }
-                                });
-                                match self.gallery.import_existing_blob(
-                                    target_album,
-                                    hash,
-                                    fname.as_deref(),
-                                    None,
-                                ) {
-                                    Ok(saved) => {
-                                        if let Some(id) = saved["id"].as_str() {
-                                            saved_ids.push(id.to_string());
-                                            let label_name = saved["name"].as_str().unwrap_or("生图");
-                                            if let Some(sync) = &self.project_sync {
-                                                sync.emit_agent_change(ProjectSyncChange {
-                                                    kind: "artwork",
-                                                    op: "archive",
-                                                    album_id: Some(target_album.to_string()),
-                                                    artwork_id: Some(id.to_string()),
-                                                    summary: format!("生图并归档「{label_name}」"),
-                                                    ..Default::default()
-                                                });
-                                            }
-                                            if let Some(rec) = &self.recorder {
-                                                rec.record_ctx(
-                                                    invocation.context,
-                                                    TOOL_NAME,
-                                                    "artwork_create",
-                                                    format!("生图并归档「{label_name}」"),
-                                                    None,
-                                                    Some(&json!({
-                                                        "artworkId": id,
-                                                        "albumId": target_album,
-                                                        "blobHash": hash,
-                                                        "name": label_name,
-                                                    })),
-                                                );
-                                            }
+                            });
+                            match self.gallery.import_existing_blob(
+                                target_album,
+                                hash,
+                                fname.as_deref(),
+                                None,
+                            ) {
+                                Ok(saved) => {
+                                    if let Some(id) = saved["id"].as_str() {
+                                        saved_ids.push(id.to_string());
+                                        let label_name = saved["name"].as_str().unwrap_or("生图");
+                                        if let Some(sync) = &self.project_sync {
+                                            sync.emit_agent_change(ProjectSyncChange {
+                                                kind: "artwork",
+                                                op: "archive",
+                                                album_id: Some(target_album.to_string()),
+                                                artwork_id: Some(id.to_string()),
+                                                summary: format!("生图并归档「{label_name}」"),
+                                                ..Default::default()
+                                            });
+                                        }
+                                        if let Some(rec) = &self.recorder {
+                                            rec.record_ctx(
+                                                invocation.context,
+                                                TOOL_NAME,
+                                                "artwork_create",
+                                                format!("生图并归档「{label_name}」"),
+                                                None,
+                                                Some(&json!({
+                                                    "artworkId": id,
+                                                    "albumId": target_album,
+                                                    "blobHash": hash,
+                                                    "name": label_name,
+                                                })),
+                                            );
                                         }
                                     }
-                                    Err(e) => save_warnings.push(e.to_string()),
                                 }
-                            }
-                            payload["savedAlbumId"] = json!(target_album);
-                            payload["savedArtworkIds"] = json!(saved_ids);
-                            if let Some(first) = saved_ids.first() {
-                                payload["savedArtworkId"] = json!(first);
-                            }
-                            if !save_warnings.is_empty() {
-                                payload["saveWarning"] = json!(save_warnings.join("; "));
+                                Err(e) => save_warnings.push(e.to_string()),
                             }
                         }
-                        if let Some(src_id) = &reused_from_job_id {
-                            payload["reusedFromJobId"] = json!(src_id);
+                        out_payload["savedAlbumId"] = json!(target_album);
+                        out_payload["savedArtworkIds"] = json!(saved_ids);
+                        if let Some(first) = saved_ids.first() {
+                            out_payload["savedArtworkId"] = json!(first);
                         }
-                        let mut res = if atts.is_empty() {
-                            ToolResult::ok(payload)
-                        } else {
-                            ToolResult::ok_with_images(payload, atts)
-                        };
-                        res.metadata = Some(json!({
-                            "kind": "novelai",
-                            "jobId": job_id,
-                            "count": images.len(),
-                        }));
-                        return Ok(res);
+                        if !save_warnings.is_empty() {
+                            out_payload["saveWarning"] = json!(save_warnings.join("; "));
+                        }
                     }
-                    "failed" | "error" => {
-                        let err = current["error"]
-                            .as_str()
-                            .unwrap_or("NovelAI 生图失败");
-                        return Ok(ToolResult::error(err));
+                    if let Some(src_id) = &reused_from_job_id {
+                        out_payload["reusedFromJobId"] = json!(src_id);
                     }
-                    "cancelled" | "canceled" => {
-                        return Ok(ToolResult::error("生图任务已取消"));
-                    }
-                    _ => {}
+                    let mut res = if atts.is_empty() {
+                        ToolResult::ok(out_payload)
+                    } else {
+                        ToolResult::ok_with_images(out_payload, atts)
+                    };
+                    res.metadata = Some(json!({
+                        "kind": "novelai",
+                        "jobId": primary_job_id,
+                        "jobIds": job_ids,
+                        "count": images.len(),
+                    }));
+                    return Ok(res);
                 }
 
                 if tokio::time::Instant::now() >= deadline {
-                    let _ = self.generation.cancel(&job_id);
+                    for jid in &job_ids {
+                        let _ = self.generation.cancel(jid);
+                    }
                     return Ok(ToolResult::error("等待 NovelAI 生图超时"));
                 }
 
                 tokio::select! {
                     _ = invocation.context.abort.wait_aborted() => {
-                        let _ = self.generation.cancel(&job_id);
+                        for jid in &job_ids {
+                            let _ = self.generation.cancel(jid);
+                        }
                         return Ok(ToolResult::error("生图已中止"));
                     }
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}

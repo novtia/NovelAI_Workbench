@@ -1,6 +1,8 @@
 import { BookOpen, FileCode2, Folder } from "lucide-react";
+import { BubbleEditorWorkspace } from "@/comic/BubbleEditorWorkspace";
 import { isComicProjectAlbum } from "@/data";
 import { useCollection, useCommands, useSession } from "@/state";
+import { useBubbleEditorStore } from "@/state/bubbleEditorStore";
 import { AlbumSidebar } from "../components/AlbumSidebar";
 import { ArtworkGrid } from "../components/ArtworkGrid";
 import { ComicReaderView } from "../components/ComicReaderView";
@@ -46,6 +48,7 @@ function GridSubItemsStrip() {
 export function GallerySkeleton() {
   const view = useSession((s) => s.view);
   const { layoutMode, openDoc } = useCollection();
+  const bubbleEditorOpen = useBubbleEditorStore((s) => s.open);
   return (
     <section className={`view${view === "gallery" ? " active" : ""}`} id="view-gallery">
       <AlbumSidebar />
@@ -54,6 +57,8 @@ export function GallerySkeleton() {
         <TestSetBar />
         {openDoc ? (
           <DocEditorPanel doc={openDoc} />
+        ) : bubbleEditorOpen ? (
+          <BubbleEditorWorkspace />
         ) : layoutMode === "icons" ? (
           <WorkbenchIconGrid />
         ) : layoutMode === "reader" ? (

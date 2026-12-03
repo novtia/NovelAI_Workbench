@@ -1,8 +1,10 @@
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { parseComicBubblesProject } from "@/api/comic";
 import { artistText, asMeta, charCaptions, copyText, negativeText, promptText, sourceLabel, writeStudioShotDrag } from "@/data";
 import type { Artwork } from "@/data/types";
 import { IconCopy, IconDownload, IconX } from "@/generation/components/icons";
 import { pushToast } from "@/state";
+import { openBubbleEditorInGallery } from "@/state/bubbleEditorStore";
 import { ArtistHoverTrigger } from "./ArtistHover";
 import { BasketAddButton } from "./BasketAddButton";
 import { DownloadMenu, downloadArtwork, useDownloadPop } from "./DownloadMenu";
@@ -49,6 +51,11 @@ export function ImageDetail({ item, onClose, onGenerate, onDelete, albumId, albu
   const p = asMeta(item?.params);
   const download = useDownloadPop();
   const [loadedRatio, setLoadedRatio] = useState<{ id: string; ratio: number } | null>(null);
+
+  const comicBubbles = useMemo(() => {
+    const rawParams = item?.params as Record<string, unknown> | undefined;
+    return parseComicBubblesProject(rawParams?.comicBubbles);
+  }, [item?.params]);
 
   useEffect(() => {
     download.close();
@@ -218,6 +225,23 @@ export function ImageDetail({ item, onClose, onGenerate, onDelete, albumId, albu
             <button className="btn" type="button" disabled={!item} onClick={() => void copyPrompt()}>
               复制 Prompt
             </button>
+            {item && (
+              <button
+                className="btn"
+                type="button"
+                onClick={() => {
+                  onClose();
+                  openBubbleEditorInGallery({
+                    project: comicBubbles,
+                    previewUrl: item.imageUrl,
+                    albumId: item.albumId || undefined,
+                    artworkId: item.albumId ? item.id : undefined,
+                  });
+                }}
+              >
+                编辑气泡
+              </button>
+            )}
             <button className="btn btn-primary" type="button" disabled={!item} onClick={onGenerate}>
               用此参数生图
             </button>

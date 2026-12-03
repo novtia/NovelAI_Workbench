@@ -1557,6 +1557,170 @@ impl AgentStore {
         }
         self.load_session(session_id)
     }
+
+    /// 从历史 Agent 对话记录中回溯某张图库作品对应的 `ComicTypeset(draw_bubbles)` 气泡参数。
+    /// 用于兼容旧版本已嵌字但尚未在 `artwork.params.comicBubbles` 落盘的图库作品。
+    pub fn find_comic_bubbles_for_artwork(
+        &self,
+        artwork_id: Option<&str>,
+        blob_hash: Option<&str>,
+    ) -> Option<Value> {
+        let aid = artwork_id.map(str::trim).filter(|s| !s.is_empty());
+        let bhash = blob_hash
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        if aid.is_none() && bhash.is_none() {
+            return None;
+        }
+        let conn = self.conn.lock().ok()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT params_json FROM agent_messages
+                 WHERE role = 'assistant'
+                   AND params_json IS NOT NULL
+                   AND params_json LIKE '%ComicTypeset%'
+                   AND params_json LIKE '%draw_bubbles%'
+                 ORDER BY created_at DESC
+                 LIMIT 300",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .ok()?;
+
+        for row in rows.flatten() {
+            let Ok(val) = serde_json::from_str::<Value>(&row) else {
+                continue;
+            };
+            let Some(blocks) = val.get("blocks").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks.iter().rev() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let raw_tool = block.get("tool").and_then(Value::as_str).unwrap_or("");
+                let output = block.get("output");
+                let input = block.get("input");
+                let (effective_tool, effective_input) = if raw_tool == "FixToolCall" {
+                    let amended = output
+                        .and_then(|o| o.get("amended_tool"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let set_in = input.and_then(|i| i.get("set"));
+                    (amended, set_in)
+                } else {
+                    (raw_tool, input)
+                };
+                if effective_tool != "ComicTypeset" {
+                    continue;
+                }
+                let act = effective_input
+                    .and_then(|i| i.get("action"))
+                    .and_then(Value::as_str)
+                    .or_else(|| output.and_then(|o| o.get("action")).and_then(Value::as_str))
+                    .unwrap_or("");
+                if act != "draw_bubbles" {
+                    continue;
+                }
+
+                let mut matched = false;
+                if let Some(target_aid) = aid {
+                    if output
+                        .and_then(|o| o.get("savedArtworkId"))
+                        .and_then(Value::as_str)
+                        == Some(target_aid)
+                    {
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    if let Some(ref target_hash) = bhash {
+                        let out_hash = output
+                            .and_then(|o| o.get("blobHash"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase());
+                        if out_hash.as_deref() == Some(target_hash.as_str()) {
+                            matched = true;
+                        }
+                        if !matched {
+                            if let Some(u) = output.and_then(|o| o.get("url")).and_then(Value::as_str) {
+                                if u.to_ascii_lowercase().contains(target_hash.as_str()) {
+                                    matched = true;
+                                }
+                            }
+                        }
+                        if !matched {
+                            if let Some(imgs) = output
+                                .and_then(|o| o.get("images"))
+                                .and_then(Value::as_array)
+                            {
+                                for img in imgs {
+                                    if let Some(u) = img.get("url").and_then(Value::as_str) {
+                                        if u.to_ascii_lowercase().contains(target_hash.as_str()) {
+                                            matched = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !matched {
+                    continue;
+                }
+
+                if let Some(cb) = output
+                    .and_then(|o| o.get("comicBubbles"))
+                    .filter(|v| v.is_object())
+                {
+                    return Some(cb.clone());
+                }
+
+                let bubbles = effective_input
+                    .and_then(|i| i.get("bubbles"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if bubbles.is_empty() {
+                    continue;
+                }
+                let src_hash = output
+                    .and_then(|o| o.get("sourceBlobHash"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        effective_input
+                            .and_then(|i| i.get("blob_hash"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let src_artwork_id = effective_input
+                    .and_then(|i| i.get("artwork_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let font = effective_input
+                    .and_then(|i| i.get("font"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                return Some(serde_json::json!({
+                    "sourceBlobHash": src_hash,
+                    "sourceArtworkId": src_artwork_id,
+                    "font": font,
+                    "bubbles": bubbles,
+                }));
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1637,5 +1801,49 @@ mod tests {
         assert_eq!(restored.messages[0].id, m1.id);
         assert_eq!(restored.messages[2].id, m2.id);
         assert_eq!(store.list_turn_ops_for_session(&sess.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn find_comic_bubbles_recovers_from_legacy_tool_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentStore::open(dir.path()).unwrap();
+        let sess = store
+            .create_session(Some("嵌字回溯测试"), Some("openai"), Some("gpt-4.1"), None, None, false)
+            .unwrap();
+        let params = serde_json::json!({
+            "blocks": [
+                {
+                    "type": "tool_use",
+                    "tool": "ComicTypeset",
+                    "input": {
+                        "action": "draw_bubbles",
+                        "blob_hash": "clean_base_hash_123",
+                        "bubbles": [
+                            { "x": 0.25, "y": 0.3, "text": "旧版台词", "style": "speech" }
+                        ]
+                    },
+                    "output": {
+                        "action": "draw_bubbles",
+                        "blobHash": "rendered_out_hash_456",
+                        "savedArtworkId": "art_legacy_1",
+                        "images": [{ "url": "/api/blobs/rendered_out_hash_456" }]
+                    }
+                }
+            ]
+        });
+        store
+            .insert_message(&sess.id, "assistant", Some("完成嵌字"), Some(&params))
+            .unwrap();
+
+        let by_id = store
+            .find_comic_bubbles_for_artwork(Some("art_legacy_1"), None)
+            .expect("should recover by artwork id");
+        assert_eq!(by_id["sourceBlobHash"], "clean_base_hash_123");
+        assert_eq!(by_id["bubbles"].as_array().unwrap().len(), 1);
+
+        let by_hash = store
+            .find_comic_bubbles_for_artwork(None, Some("rendered_out_hash_456"))
+            .expect("should recover by output blob hash");
+        assert_eq!(by_hash["sourceBlobHash"], "clean_base_hash_123");
     }
 }

@@ -139,6 +139,12 @@ const TOOL_META: Record<string, ToolMeta> = {
     category: "生图",
     icon: Sparkles,
   },
+  NovelAIInpaint: {
+    title: "NovelAI 局部重绘",
+    summary: "基于归一化坐标区域（矩形/椭圆/多边形）生成蒙版并调用 NovelAI 原生 Inpainting 局部修补画面。",
+    category: "生图",
+    icon: Wand2,
+  },
   WritePromptCard: {
     title: "提示词卡片",
     summary: "生成结构化的正面/负面提示词卡片，支持一键复制或导入生图室。",

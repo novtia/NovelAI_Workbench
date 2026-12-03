@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Bot,
   Brush,
@@ -13,12 +13,15 @@ import {
   Layers,
   LayoutTemplate,
   ListTodo,
+  MessageSquareText,
   ShoppingBasket,
   Sparkles,
   Wrench,
 } from "lucide-react";
 import type { AssistantBlock } from "@/api/agent";
+import { parseComicBubblesProject, type ComicBubblesProject } from "@/api/comic";
 import { useAgentStore } from "@/state/agentStore";
+import { openBubbleEditorInGallery } from "@/state/bubbleEditorStore";
 import { useTabs } from "@/state/tabs";
 import { ImageLightbox } from "./ImageLightbox";
 import { parsePromptCard, PromptCardView } from "./PromptCardView";
@@ -28,6 +31,7 @@ type ToolBlock = Extract<AssistantBlock, { type: "tool_use" }>;
 const TOOL_LABELS: Record<string, string> = {
   StudioWorkspace: "生图室联动",
   NovelAI: "NovelAI 生图",
+  NovelAIInpaint: "NovelAI 局部重绘",
   ArtistBasket: "画师串篮子",
   GallerySearch: "本地图库检索",
   MediaDanbooru: "Danbooru / 媒体",
@@ -48,6 +52,8 @@ function toolIcon(tool: string) {
       return <Brush />;
     case "NovelAI":
       return <Sparkles />;
+    case "NovelAIInpaint":
+      return <Brush />;
     case "ArtistBasket":
       return <ShoppingBasket />;
     case "GallerySearch":
@@ -78,6 +84,7 @@ function toolIcon(tool: string) {
 const AUTO_OPEN_TOOLS = new Set([
   "WritePromptCard",
   "NovelAI",
+  "NovelAIInpaint",
   "ReadImage",
   "ComicTypeset",
   "ImageOverlay",
@@ -114,6 +121,25 @@ function summarize(
         return `复用微调${n} · ${promptPreview}`;
       }
       return promptPreview ? `${promptPreview}${n}` : `生成图片${n}`;
+    }
+    case "NovelAIInpaint": {
+      const act = String(inp.action || outObj?.action || "inpaint");
+      if (act === "grid") return "生成坐标定位网格";
+      const regionCount = Array.isArray(inp.regions)
+        ? inp.regions.length
+        : typeof outObj?.regionCount === "number"
+          ? outObj.regionCount
+          : 0;
+      const strength =
+        typeof inp.inpaint_strength === "number"
+          ? inp.inpaint_strength
+          : typeof outObj?.inpaintStrength === "number"
+            ? outObj.inpaintStrength
+            : null;
+      const parts: string[] = [];
+      if (regionCount > 0) parts.push(`${regionCount} 处遮罩区域`);
+      if (strength !== null) parts.push(`幅度 ${strength}`);
+      return parts.length ? parts.join(" · ") : "局部重绘";
     }
     case "ArtistBasket":
       return `${String(inp.action || "get")}`;
@@ -196,8 +222,34 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
     AUTO_OPEN_TOOLS.has(effectiveTool) || block.status === "error",
   );
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [editedBubbles, setEditedBubbles] = useState<ComicBubblesProject | null>(null);
+  const [editedImageUrl, setEditedImageUrl] = useState<string | null>(null);
   const selectSession = useAgentStore((s) => s.selectSession);
   const activeId = useAgentStore((s) => s.activeId);
+
+  const comicBubblesProject = useMemo<ComicBubblesProject | null>(() => {
+    if (effectiveTool !== "ComicTypeset" || block.status === "error") return null;
+    const act = String(effectiveInput.action || outObj?.action || "");
+    if (act !== "draw_bubbles") return null;
+    const fromOut = parseComicBubblesProject(outObj?.comicBubbles);
+    if (fromOut) return fromOut;
+    return parseComicBubblesProject({
+      sourceBlobHash: outObj?.sourceBlobHash ?? effectiveInput.blob_hash,
+      font: effectiveInput.font,
+      bubbles: effectiveInput.bubbles,
+    });
+  }, [effectiveTool, block.status, effectiveInput, outObj]);
+
+  const savedAlbumId =
+    typeof outObj?.savedAlbumId === "string" && outObj.savedAlbumId
+      ? outObj.savedAlbumId
+      : typeof effectiveInput.save_to_album_id === "string" && effectiveInput.save_to_album_id
+        ? effectiveInput.save_to_album_id
+        : undefined;
+  const savedArtworkId =
+    typeof outObj?.savedArtworkId === "string" && outObj.savedArtworkId
+      ? outObj.savedArtworkId
+      : undefined;
 
   useEffect(() => {
     if (amendedTool && AUTO_OPEN_TOOLS.has(amendedTool)) {
@@ -215,11 +267,19 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
 
   const novelAiImages =
     (effectiveTool === "NovelAI" ||
+      effectiveTool === "NovelAIInpaint" ||
       effectiveTool === "ReadImage" ||
       effectiveTool === "ComicTypeset" ||
       effectiveTool === "ImageOverlay") &&
     Array.isArray(outObj?.images)
-      ? (outObj!.images as Array<{ url?: string; width?: number; height?: number }>).filter((i) => i.url)
+      ? (
+          outObj!.images as Array<{
+            url?: string;
+            width?: number;
+            height?: number;
+            label?: string;
+          }>
+        ).filter((i) => i.url)
       : [];
 
   const todoItems =
@@ -252,20 +312,67 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
         <div className="ag-tool-body">
           {novelAiImages.length > 0 ? (
             <div className="ag-tool-imgs">
-              {novelAiImages.map((img, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  className="ag-tool-img"
-                  title="点击查看大图"
-                  onClick={() => img.url && setPreviewUrl(img.url)}
-                >
-                  <img src={img.url} alt="" loading="lazy" />
-                </button>
-              ))}
+              {novelAiImages.map((img, i) => {
+                const displayUrl = i === 0 && editedImageUrl ? editedImageUrl : img.url;
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    className="ag-tool-img"
+                    style={{ position: "relative" }}
+                    title={img.label ? `${img.label} · 点击查看大图` : "点击查看大图"}
+                    onClick={() => displayUrl && setPreviewUrl(displayUrl)}
+                  >
+                    <img src={displayUrl} alt={img.label || ""} loading="lazy" />
+                    {img.label ? (
+                      <span
+                        style={{
+                          position: "absolute",
+                          left: 4,
+                          bottom: 4,
+                          padding: "1px 5px",
+                          borderRadius: 2,
+                          fontSize: 10,
+                          lineHeight: 1.4,
+                          background: "rgba(18, 16, 14, 0.78)",
+                          color: "#f5efe6",
+                          pointerEvents: "none",
+                        }}
+                      >
+                        {img.label}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
           ) : null}
           {previewUrl ? <ImageLightbox src={previewUrl} onClose={() => setPreviewUrl(null)} /> : null}
+
+          {comicBubblesProject ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6 }}>
+              <button
+                type="button"
+                className="mini"
+                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                onClick={() =>
+                  openBubbleEditorInGallery({
+                    project: editedBubbles ?? comicBubblesProject,
+                    previewUrl: editedImageUrl ?? novelAiImages[0]?.url,
+                    albumId: savedAlbumId,
+                    artworkId: savedArtworkId,
+                    onSaved: (res) => {
+                      setEditedBubbles(res.comicBubbles);
+                      if (res.url) setEditedImageUrl(res.url);
+                    },
+                  })
+                }
+              >
+                <MessageSquareText style={{ width: 13, height: 13 }} />
+                在图库中二次编辑气泡
+              </button>
+            </div>
+          ) : null}
 
           {todoItems.length > 0 ? (
             <div className="ag-todo-list">

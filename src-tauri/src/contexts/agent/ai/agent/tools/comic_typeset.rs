@@ -7,10 +7,11 @@
 //! 3. `action: "clean"`：仅一键洗白指定或全部气泡。
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{DynamicImage, ImageFormat};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::assets;
@@ -38,6 +39,129 @@ use crate::kernel::bus::Kernel;
 use crate::util::to_client;
 
 pub const TOOL_NAME: &str = "ComicTypeset";
+
+/// 可持久化、可二次编辑的单条矢量漫画气泡规格（前后端与工具共用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditableBubbleItem {
+    #[serde(alias = "x")]
+    pub x: f32,
+    #[serde(alias = "y")]
+    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    #[serde(default, alias = "tail_x", skip_serializing_if = "Option::is_none")]
+    pub tail_x: Option<f32>,
+    #[serde(default, alias = "tail_y", skip_serializing_if = "Option::is_none")]
+    pub tail_y: Option<f32>,
+    #[serde(default = "default_bubble_style")]
+    pub style: String,
+    pub text: String,
+    #[serde(default = "default_bubble_direction")]
+    pub direction: String,
+    #[serde(default = "default_fill_color", alias = "fill_color")]
+    pub fill_color: String,
+    #[serde(default = "default_border_color", alias = "border_color")]
+    pub border_color: String,
+    #[serde(default, alias = "color", alias = "text_color", skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, alias = "font_size", skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<bool>,
+    #[serde(default, alias = "exact_size", skip_serializing_if = "Option::is_none")]
+    pub exact_size: Option<bool>,
+}
+
+fn default_bubble_style() -> String {
+    "speech".into()
+}
+fn default_bubble_direction() -> String {
+    "auto".into()
+}
+fn default_fill_color() -> String {
+    "#ffffff".into()
+}
+fn default_border_color() -> String {
+    "#141414".into()
+}
+
+/// 共用矢量气泡绘制与嵌字内核（供 `ComicTypesetTool` 与前端二次编辑命令 `comic_render_bubbles` 共同调用）。
+pub fn render_comic_bubbles_png(
+    src_bytes: &[u8],
+    bubbles: &[EditableBubbleItem],
+    font_choice: &str,
+    default_dir: &str,
+    default_stroke: bool,
+    data_dir: &Path,
+) -> Result<(Vec<u8>, u32, u32, Vec<Value>), String> {
+    let img = image::load_from_memory(src_bytes).map_err(|e| format!("无法解码底图：{e}"))?;
+    let font = load_font_by_choice(data_dir, font_choice)?;
+    let mut rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut drawn_info = Vec::new();
+
+    for item in bubbles {
+        let text = normalize_comic_text(item.text.trim());
+        if text.is_empty() {
+            continue;
+        }
+        let style = match item.style.trim().to_ascii_lowercase().as_str() {
+            "monologue" | "thought" => BubbleStyle::Monologue,
+            "shout" => BubbleStyle::Shout,
+            "flash" => BubbleStyle::Flash,
+            "narration" => BubbleStyle::Narration,
+            _ => BubbleStyle::Speech,
+        };
+        let direction = match item.direction.trim().to_ascii_lowercase().as_str() {
+            "vertical" => TextDirection::Vertical,
+            "horizontal" => TextDirection::Horizontal,
+            _ => match default_dir {
+                "horizontal" => TextDirection::Horizontal,
+                "vertical" => TextDirection::Vertical,
+                _ => {
+                    if style == BubbleStyle::Narration {
+                        TextDirection::Horizontal
+                    } else {
+                        TextDirection::Vertical
+                    }
+                }
+            },
+        };
+        let tail = match (item.tail_x, item.tail_y) {
+            (Some(tx), Some(ty)) if style != BubbleStyle::Narration => Some((tx, ty)),
+            _ => None,
+        };
+        let spec = DrawBubbleSpec {
+            cx: item.x,
+            cy: item.y,
+            width: item.width,
+            height: item.height,
+            tail,
+            style,
+            text,
+            direction,
+            fill_color: parse_hex_color(&item.fill_color).unwrap_or([255, 255, 255]),
+            border_color: parse_hex_color(&item.border_color).unwrap_or([20, 20, 20]),
+            text_color: item
+                .text_color
+                .as_deref()
+                .and_then(parse_hex_color),
+            font_size: item.font_size,
+            stroke: item.stroke.unwrap_or(default_stroke),
+            exact_size: item.exact_size.unwrap_or(false),
+        };
+        drawn_info.push(
+            serde_json::to_value(draw_bubble_and_typeset(&mut rgba, &font, &spec))
+                .unwrap_or_default(),
+        );
+    }
+
+    let out_png = copy_png_text_chunks(src_bytes, &encode_rgba_png(&rgba));
+    Ok((out_png, w, h, drawn_info))
+}
 
 pub struct ComicTypesetTool {
     spec: ToolSpec,
@@ -682,14 +806,15 @@ impl Tool for ComicTypesetTool {
                             "draw_bubbles 模式必须提供非空的 bubbles 数组",
                         ));
                     }
-                    let font = match load_font_by_choice(&self.data_dir, &cfg_font) {
-                        Ok(f) => f,
-                        Err(e) => return Ok(ToolResult::error(e)),
-                    };
+                    let font_choice = input
+                        .get("font")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| cfg_font.clone());
 
-                    let mut rgba = img.to_rgba8();
-                    let mut drawn_info = Vec::new();
-
+                    let mut editable_bubbles: Vec<EditableBubbleItem> = Vec::new();
                     for item in &bubbles_arr {
                         let text = normalize_comic_text(
                             item.get("text")
@@ -712,83 +837,115 @@ impl Tool for ComicTypesetTool {
                                 "气泡 \"{text}\" 缺少有效的 y 坐标"
                             )));
                         };
-
-                        let style = match item.get("style").and_then(Value::as_str) {
-                            Some("monologue") | Some("thought") => BubbleStyle::Monologue,
-                            Some("shout") => BubbleStyle::Shout,
-                            Some("flash") => BubbleStyle::Flash,
-                            Some("narration") => BubbleStyle::Narration,
-                            _ => BubbleStyle::Speech,
+                        let style_str = match item.get("style").and_then(Value::as_str) {
+                            Some("monologue") | Some("thought") => "monologue",
+                            Some("shout") => "shout",
+                            Some("flash") => "flash",
+                            Some("narration") => "narration",
+                            _ => "speech",
                         };
-                        let direction = match item.get("direction").and_then(Value::as_str) {
-                            Some("vertical") => TextDirection::Vertical,
-                            Some("horizontal") => TextDirection::Horizontal,
-                            _ => match cfg_default_dir.as_str() {
-                                "horizontal" => TextDirection::Horizontal,
-                                "vertical" => TextDirection::Vertical,
-                                _ => {
-                                    if style == BubbleStyle::Narration {
-                                        TextDirection::Horizontal
-                                    } else {
-                                        TextDirection::Vertical
-                                    }
-                                }
-                            },
+                        let dir_str = match item.get("direction").and_then(Value::as_str) {
+                            Some("vertical") => "vertical",
+                            Some("horizontal") => "horizontal",
+                            _ => "auto",
                         };
-                        let tail = match (
-                            item.get("tail_x").and_then(Value::as_f64),
-                            item.get("tail_y").and_then(Value::as_f64),
-                        ) {
-                            (Some(tx), Some(ty)) => Some((tx as f32, ty as f32)),
-                            _ => None,
-                        };
-                        let spec = DrawBubbleSpec {
-                            cx,
-                            cy,
+                        editable_bubbles.push(EditableBubbleItem {
+                            x: cx,
+                            y: cy,
                             width: item.get("width").and_then(Value::as_f64).map(|v| v as f32),
                             height: item
                                 .get("height")
                                 .and_then(Value::as_f64)
                                 .map(|v| v as f32),
-                            tail,
-                            style,
-                            text,
-                            direction,
-                            fill_color: item
-                                .get("fill_color")
-                                .and_then(Value::as_str)
-                                .and_then(parse_hex_color)
-                                .unwrap_or([255, 255, 255]),
-                            border_color: item
-                                .get("border_color")
-                                .and_then(Value::as_str)
-                                .and_then(parse_hex_color)
-                                .unwrap_or([20, 20, 20]),
-                            text_color: item
-                                .get("color")
-                                .and_then(Value::as_str)
-                                .and_then(parse_hex_color),
-                            font_size: item
-                                .get("font_size")
+                            tail_x: item
+                                .get("tail_x")
+                                .or_else(|| item.get("tailX"))
                                 .and_then(Value::as_f64)
                                 .map(|v| v as f32),
-                            stroke: item
-                                .get("stroke")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(cfg_default_stroke),
-                        };
-                        drawn_info.push(draw_bubble_and_typeset(&mut rgba, &font, &spec));
+                            tail_y: item
+                                .get("tail_y")
+                                .or_else(|| item.get("tailY"))
+                                .and_then(Value::as_f64)
+                                .map(|v| v as f32),
+                            style: style_str.to_string(),
+                            text,
+                            direction: dir_str.to_string(),
+                            fill_color: item
+                                .get("fill_color")
+                                .or_else(|| item.get("fillColor"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("#ffffff")
+                                .to_string(),
+                            border_color: item
+                                .get("border_color")
+                                .or_else(|| item.get("borderColor"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("#141414")
+                                .to_string(),
+                            text_color: item
+                                .get("color")
+                                .or_else(|| item.get("textColor"))
+                                .or_else(|| item.get("text_color"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                            font_size: item
+                                .get("font_size")
+                                .or_else(|| item.get("fontSize"))
+                                .and_then(Value::as_f64)
+                                .map(|v| v as f32),
+                            stroke: item.get("stroke").and_then(Value::as_bool),
+                            exact_size: item
+                                .get("exactSize")
+                                .or_else(|| item.get("exact_size"))
+                                .and_then(Value::as_bool),
+                        });
                     }
 
-                    let out_png = copy_png_text_chunks(&raw_bytes, &encode_rgba_png(&rgba));
+                    let (out_png, _ow, _oh, drawn_info) = match render_comic_bubbles_png(
+                        &raw_bytes,
+                        &editable_bubbles,
+                        &font_choice,
+                        &cfg_default_dir,
+                        cfg_default_stroke,
+                        &self.data_dir,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(ToolResult::error(e)),
+                    };
+
+                    // 确保无字纯底图保存在 BlobStore 中，供用户随时打开气泡二次编辑器无损重绘
+                    let persisted_source_hash = match source_hash.clone() {
+                        Some(h) if !h.is_empty() => Some(h),
+                        _ => self
+                            .kernel
+                            .blobs
+                            .put(&crate::kernel::blobs::Bucket::Inputs, &raw_bytes)
+                            .ok(),
+                    };
+                    let comic_bubbles_project = persisted_source_hash.as_ref().map(|sh| {
+                        json!({
+                            "sourceBlobHash": sh,
+                            "font": font_choice,
+                            "bubbles": editable_bubbles,
+                        })
+                    });
+
                     self.store_and_return_image(
                         invocation.context,
                         &out_png,
                         "comic_draw_bubbles",
-                        source_hash.as_deref(),
+                        persisted_source_hash.as_deref(),
                         &input,
                         json!({
                             "action": "draw_bubbles",
+                            "sourceBlobHash": persisted_source_hash,
+                            "comicBubbles": comic_bubbles_project,
                             "drawn_count": drawn_info.len(),
                             "drawn": drawn_info,
                         }),
@@ -856,9 +1013,13 @@ impl ComicTypesetTool {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let meta_override = obj
+                    .get("comicBubbles")
+                    .filter(|v| v.is_object())
+                    .map(|cb| json!({ "params": { "comicBubbles": cb } }));
                 match self
                     .gallery
-                    .import_existing_blob(target_album, &digest, save_name, None)
+                    .import_existing_blob(target_album, &digest, save_name, meta_override)
                 {
                     Ok(saved) => {
                         obj.insert("savedAlbumId".into(), json!(target_album));
@@ -999,4 +1160,59 @@ fn copy_png_text_chunks(src_png: &[u8], dst_png: &[u8]) -> Vec<u8> {
         }
     }
     if inserted { out } else { dst_png.to_vec() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_comic_bubbles_png_draws_multiple_styles() {
+        let base = image::RgbaImage::from_pixel(512, 512, image::Rgba([240, 236, 228, 255]));
+        let src_png = encode_rgba_png(&base);
+        let bubbles = vec![
+            EditableBubbleItem {
+                x: 0.3,
+                y: 0.28,
+                width: None,
+                height: None,
+                tail_x: Some(0.42),
+                tail_y: Some(0.45),
+                style: "speech".to_string(),
+                text: "测试台词".to_string(),
+                direction: "auto".to_string(),
+                fill_color: "#FFFFFF".to_string(),
+                border_color: "#111111".to_string(),
+                text_color: Some("#111111".to_string()),
+                font_size: None,
+                stroke: Some(false),
+                exact_size: None,
+            },
+            EditableBubbleItem {
+                x: 0.72,
+                y: 0.76,
+                width: Some(0.28),
+                height: Some(0.14),
+                tail_x: None,
+                tail_y: None,
+                style: "narration".to_string(),
+                text: "旁白说明".to_string(),
+                direction: "horizontal".to_string(),
+                fill_color: "#FFFBEB".to_string(),
+                border_color: "#B45309".to_string(),
+                text_color: None,
+                font_size: Some(22.0),
+                stroke: None,
+                exact_size: Some(true),
+            },
+        ];
+        let tmp = std::env::temp_dir().join("moyan_comic_bubble_test");
+        let (out_png, w, h, drawn) =
+            render_comic_bubbles_png(&src_png, &bubbles, "", "auto", false, &tmp)
+                .expect("should render comic bubbles");
+        assert_eq!((w, h), (512, 512));
+        assert_eq!(drawn.len(), 2);
+        assert!(out_png.len() > 100);
+        assert_ne!(out_png, src_png);
+    }
 }

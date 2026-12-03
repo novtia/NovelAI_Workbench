@@ -26,6 +26,7 @@ use super::ai::agent::tools::gallery::GallerySearchTool;
 use super::ai::agent::tools::gallery_project::GalleryProjectTool;
 use super::ai::agent::tools::media::MediaDanbooruTool;
 use super::ai::agent::tools::novelai::NovelAITool;
+use super::ai::agent::tools::novelai_inpaint::NovelAIInpaintTool;
 use super::ai::agent::tools::prompt_card::PromptCardTool;
 use super::ai::agent::tools::prompt_registry::{PromptAnswer, PromptAnswerItem, PromptRegistry};
 use super::ai::agent::tools::comic_typeset::ComicTypesetTool;
@@ -322,6 +323,16 @@ impl AgentService {
         tools.register(FixToolCallTool::new());
         tools.register(
             NovelAITool::new(
+                generation.clone(),
+                gallery.clone(),
+                kernel.clone(),
+                studio_rpc.clone(),
+                recorder.clone(),
+            )
+            .with_project_sync(project_sync.clone()),
+        );
+        tools.register(
+            NovelAIInpaintTool::new(
                 generation.clone(),
                 gallery.clone(),
                 kernel.clone(),

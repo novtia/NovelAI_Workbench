@@ -216,6 +216,8 @@ pub fn run() {
             commands::comic_model_download,
             commands::comic_model_delete,
             commands::comic_open_dir,
+            commands::comic_render_bubbles,
+            commands::comic_lookup_bubbles,
             agent_commands::agent_get_settings,
             agent_commands::agent_put_settings,
             agent_commands::agent_list_providers,

@@ -25,6 +25,56 @@ pub fn valid_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// 自然文件名比较（支持 `P01 < P02 < P09 < P10 < P12`，相同前缀的页码会相邻排列）。
+fn natural_name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(&ac), Some(&bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut a_num = String::new();
+                while let Some(&c) = ai.peek() {
+                    if c.is_ascii_digit() {
+                        a_num.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_num = String::new();
+                while let Some(&c) = bi.peek() {
+                    if c.is_ascii_digit() {
+                        b_num.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let a_trim = a_num.trim_start_matches('0');
+                let b_trim = b_num.trim_start_matches('0');
+                let ord = a_trim
+                    .len()
+                    .cmp(&b_trim.len())
+                    .then_with(|| a_trim.cmp(b_trim));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(&ac), Some(&bc)) => {
+                let ord = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                ai.next();
+                bi.next();
+            }
+        }
+    }
+}
+
 pub struct GalleryService {
     pub k: Arc<Kernel>,
 }
@@ -694,6 +744,35 @@ impl GalleryService {
                 out.push(item);
             }
         }
+        if sort == "manual" && limit.is_none() {
+            out.sort_by(|a, b| {
+                let sa = a["sortOrder"].as_i64().unwrap_or(0);
+                let sb = b["sortOrder"].as_i64().unwrap_or(0);
+                let group_a = if sa > 0 { 0u8 } else { 1u8 };
+                let group_b = if sb > 0 { 0u8 } else { 1u8 };
+                group_a
+                    .cmp(&group_b)
+                    .then_with(|| sa.cmp(&sb))
+                    .then_with(|| {
+                        natural_name_cmp(
+                            a["name"].as_str().unwrap_or(""),
+                            b["name"].as_str().unwrap_or(""),
+                        )
+                    })
+                    .then_with(|| {
+                        a["addedAt"]
+                            .as_i64()
+                            .unwrap_or(0)
+                            .cmp(&b["addedAt"].as_i64().unwrap_or(0))
+                    })
+                    .then_with(|| {
+                        a["id"]
+                            .as_str()
+                            .unwrap_or("")
+                            .cmp(b["id"].as_str().unwrap_or(""))
+                    })
+            });
+        }
         Ok(out)
     }
 
@@ -1010,34 +1089,43 @@ impl GalleryService {
         let mut meta = meta_override
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({}));
-        let has_params = meta
+        let override_params = meta
             .get("params")
             .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-        if !has_params {
-            if let Ok(conn) = self.k.store.connect() {
-                if let Some(params_obj) = Self::lookup_job_params(&conn, &clean_hash) {
-                    let prompt = params_obj
-                        .get("prompt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let (artists, chain) = extract_artists(prompt);
-                    if !meta.get("artists").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-                        && !artists.is_empty()
-                    {
-                        meta["artists"] = json!(artists);
-                    }
-                    if !truthy(get(&meta, "artistLine")) && !chain.is_empty() {
-                        meta["artistLine"] = json!(chain);
-                    }
-                    if !has_value(&meta, "width") && params_obj.get("width").is_some_and(|v| !v.is_null()) {
-                        meta["width"] = params_obj["width"].clone();
-                    }
-                    if !has_value(&meta, "height") && params_obj.get("height").is_some_and(|v| !v.is_null()) {
-                        meta["height"] = params_obj["height"].clone();
-                    }
-                    meta["params"] = Value::Object(params_obj);
+            .cloned();
+        if let Ok(conn) = self.k.store.connect() {
+            if let Some(mut params_obj) = Self::lookup_job_params(&conn, &clean_hash) {
+                let prompt = params_obj
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let (artists, chain) = extract_artists(prompt);
+                if !meta
+                    .get("artists")
+                    .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                    && !artists.is_empty()
+                {
+                    meta["artists"] = json!(artists);
                 }
+                if !truthy(get(&meta, "artistLine")) && !chain.is_empty() {
+                    meta["artistLine"] = json!(chain);
+                }
+                if !has_value(&meta, "width")
+                    && params_obj.get("width").is_some_and(|v| !v.is_null())
+                {
+                    meta["width"] = params_obj["width"].clone();
+                }
+                if !has_value(&meta, "height")
+                    && params_obj.get("height").is_some_and(|v| !v.is_null())
+                {
+                    meta["height"] = params_obj["height"].clone();
+                }
+                if let Some(extra) = override_params {
+                    for (k, v) in extra {
+                        params_obj.insert(k, v);
+                    }
+                }
+                meta["params"] = Value::Object(params_obj);
             }
         }
         let ext = file_ext(&bytes);
@@ -1072,6 +1160,65 @@ impl GalleryService {
                 item_id: None,
             },
         )
+    }
+
+    /// 用新的 Blob 原位替换已有图库作品（保留原所属目录、原文件名、原有排序位置及附加元数据）。
+    pub fn replace_artwork_with_blob(
+        &self,
+        artwork_id: &str,
+        new_blob_hash: &str,
+        meta_override: Option<Value>,
+    ) -> Res<Value> {
+        let prev = self
+            .get_item(artwork_id, false)?
+            .ok_or_else(|| DomainError::not_found("待覆盖的原作品不存在"))?;
+        let album_id = prev["albumId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DomainError::bad("原作品缺少所属目录"))?
+            .to_string();
+        let prev_name = prev["name"].as_str().map(str::to_string);
+        let prev_order: Vec<String> = self
+            .list_items(&album_id, false, None, 0, "manual")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|it| it["id"].as_str().map(str::to_string))
+            .collect();
+
+        let mut merged_meta = meta_override
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        if let Some(prev_params) = prev.get("params").and_then(Value::as_object) {
+            let mut next_params = prev_params.clone();
+            if let Some(new_p) = merged_meta.get("params").and_then(Value::as_object) {
+                for (k, v) in new_p {
+                    next_params.insert(k.clone(), v.clone());
+                }
+            }
+            merged_meta["params"] = Value::Object(next_params);
+        }
+
+        let created = self.import_existing_blob(
+            &album_id,
+            new_blob_hash,
+            prev_name.as_deref(),
+            Some(merged_meta),
+        )?;
+        let new_id = created["id"].as_str().unwrap_or("").to_string();
+        if !new_id.is_empty() && new_id != artwork_id {
+            let _ = self.delete_item(artwork_id);
+            if !prev_order.is_empty() {
+                let mut replaced_order: Vec<String> = prev_order
+                    .into_iter()
+                    .map(|id| if id == artwork_id { new_id.clone() } else { id })
+                    .collect();
+                if !replaced_order.iter().any(|id| id == &new_id) {
+                    replaced_order.push(new_id.clone());
+                }
+                let _ = self.reorder_items(&album_id, &replaced_order);
+            }
+        }
+        Ok(created)
     }
 
     // ---------- 项目文本文档 ----------

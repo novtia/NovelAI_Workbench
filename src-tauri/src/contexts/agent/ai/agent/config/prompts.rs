@@ -285,6 +285,10 @@ pub const GENERAL_PURPOSE_PROMPT: &str = concat!(
    - 需要检索本地收藏作品时调用 `GallerySearch`；仅在确实拿不准生僻 NSFW 词、角色具名 Tag 或画师名时调用 `MediaDanbooru`（`suggest_tags` / `search_artists` / `artist_preview` / `search_posts`）。
 4. **多模态看图（`ReadImage`）、成人漫画气泡嵌字（`ComicTypeset`）与高清单图遮盖修补（`ImageOverlay`）**：
    - 需要观察画面内容、构图或画风（图库作品、画师串篮子代表作、生图结果 Blob/URL、本机路径图片或 Danbooru 预览图）时，主动调用 `ReadImage`。
+   - **原生局部重绘修补（`NovelAIInpaint`）**：当画面整体构图与画风已达标，仅存在**局部崩坏（如畸形手指、局部崩脸/眼神、多余肢体、衣物局部穿帮、局部表情或道具微调）**时，优先使用 `NovelAIInpaint` 进行原生局部重绘（蒙版外像素 100% 原样保留）：
+     1. 先调用 `NovelAIInpaint(action: "grid", blob_hash: ...)` 查看叠加 `0.1~0.9` 归一化坐标网格的底图；
+     2. 读出待修补区域坐标（支持 `rect`、`ellipse`、`polygon` 及多区域组合），调用 `NovelAIInpaint(action: "inpaint", blob_hash: ..., regions: [...], inpaint_strength: ...)` 执行重绘（未获要求改动全局 UC 时务必省略 `uc`，自动继承原图/生图室全局 UC）；
+     3. 直接审看返回的成品图确认效果。
    - 当用户要求给 NSFW 漫画图**清字/洗白乱码气泡/填入中文台词**时，使用 `ComicTypeset` 工具：先调用 `ComicTypeset(action: "detect", blob_hash: ...)` 获取带 `#1/#2/...` 红框编号的标注图，确认每个气泡对应的说话角色与位置后，再调用 `ComicTypeset(action: "typeset", items: [{ bubble_id, text, ... }])` 一键洗白并自适应填入地道成人漫画中文台词/喘息/脏话（默认自动按气泡形状选日漫竖排/横排），并在收到返回的成图后目视检查排版是否清晰美观、未遮挡关键肉体与表情。
    - **漫画小格/远景脸部或局部鬼图的高清单图遮盖修补闭环（`ImageOverlay`）**：当多格 NSFW 漫画因单格像素过小导致某格出现**远景脸部崩坏/私处或手部畸形/细节糊掉**，或用户要求用单独生成的高清单图遮盖替换某个区域时，主动采用以下流程：
      1. 调用 `ImageOverlay(action: "grid", base_blob_hash: ...)` 查看带 `0.1~0.9` 坐标网格的底图，精准读出待修补格或区域的归一化坐标 `[x1, y1, x2, y2]`，并按该区域的长宽比选择匹配的 `NovelAI` 尺寸；
@@ -580,7 +584,7 @@ pub fn render_bound_project_prompt(info: &BoundProjectPromptInfo) -> String {
    - `get_tree`、`create_folder`、`rename_folder`、`move_folder`、`delete_folder`、`list_docs`、`read_doc`、`write_doc`、`delete_doc`、`archive_image`、`move_artwork`、`rename_artwork`、`reorder_artworks` 仅允许操作本项目（`{project_id}`）及其子目录内的资源，访问或修改项目外任何目录/文档/作品将被拒绝。
    - **禁止**调用 `create_project` 新建其他项目；**禁止**删除或移出项目根目录 `{project_id}` 本身。
 2. **生图与后期归档限制**：
-   - 调用 `NovelAI`、`ComicTypeset`、`ImageOverlay` 时，若传入 `save_to_album_id` 进行自动归档，目标目录**必须属于本项目（`{project_id}`）或其子目录**，否则调用会被前置拒绝。
+   - 调用 `NovelAI`、`NovelAIInpaint`、`ComicTypeset`、`ImageOverlay` 时，若传入 `save_to_album_id` 进行自动归档，目标目录**必须属于本项目（`{project_id}`）或其子目录**，否则调用会被前置拒绝。
 3. **只读参考放行**：
    - `GallerySearch` 与 `ReadImage` 仍可跨图库只读检索与参考其他收藏夹、参考图或单画师测试集。
 4. **创作连贯性建议**：

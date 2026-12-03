@@ -10,7 +10,7 @@ pub const AGENT_CHAT: &str = "chat";
 pub const AGENT_PLAN: &str = "Plan";
 pub const AGENT_FORK: &str = "fork";
 
-const WRITE_TOOLS: &[&str] = &["NovelAI", "TodoList"];
+const WRITE_TOOLS: &[&str] = &["NovelAI", "NovelAIInpaint", "TodoList"];
 
 fn read_only_deny() -> Vec<String> {
     let mut v: Vec<String> = WRITE_TOOLS.iter().map(|s| s.to_string()).collect();
@@ -39,6 +39,7 @@ fn chat() -> AgentDefinition {
         "WritePromptCard".into(),
         "AskUser".into(),
         "NovelAI".into(),
+        "NovelAIInpaint".into(),
         "StudioWorkspace".into(),
         "ReadImage".into(),
         "ComicTypeset".into(),

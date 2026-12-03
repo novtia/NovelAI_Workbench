@@ -28,6 +28,7 @@ pub mod gallery_project;
 pub mod image_overlay;
 pub mod media;
 pub mod novelai;
+pub mod novelai_inpaint;
 pub mod prompt_card;
 pub mod prompt_registry;
 pub mod read_image;

@@ -1409,3 +1409,253 @@ pub fn comic_open_dir(s: S<'_>, kind: String) -> R {
     }
     Ok(json!({ "opened": true, "path": dir.to_string_lossy() }))
 }
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderComicBubblesArgs {
+    pub source_blob_hash: String,
+    #[serde(default)]
+    pub bubbles: Vec<crate::contexts::agent::ai::agent::tools::comic_typeset::EditableBubbleItem>,
+    #[serde(default)]
+    pub font: Option<String>,
+    /// `"preview"`（默认） | `"save_new"` | `"replace"`
+    #[serde(default)]
+    pub save_mode: Option<String>,
+    #[serde(default)]
+    pub target_album_id: Option<String>,
+    #[serde(default)]
+    pub replace_artwork_id: Option<String>,
+    #[serde(default)]
+    pub save_name: Option<String>,
+}
+
+#[tauri::command(async)]
+pub fn comic_render_bubbles(s: S<'_>, args: RenderComicBubblesArgs) -> R {
+    let clean_source = args
+        .source_blob_hash
+        .trim()
+        .trim_start_matches("wb://")
+        .trim_start_matches("/api/blobs/")
+        .trim_start_matches("api/blobs/")
+        .to_ascii_lowercase();
+    if clean_source.is_empty() {
+        return Err(DomainError::bad("缺少无字纯底图 sourceBlobHash"));
+    }
+    let src_bytes = s
+        .kernel
+        .blobs
+        .get(&clean_source)
+        .ok_or_else(|| DomainError::not_found("原底图 Blob 不存在，无法重绘气泡"))?;
+
+    let default_dir = s
+        .settings
+        .value("comic", "defaultDirection")
+        .as_str()
+        .unwrap_or("auto")
+        .to_string();
+    let cfg_font = s
+        .settings
+        .value("comic", "font")
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let default_stroke = s.settings.value_bool("comic", "defaultStroke", false);
+    let font_choice = args
+        .font
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or(cfg_font);
+
+    let (out_png, w, h, drawn_info) =
+        crate::contexts::agent::ai::agent::tools::comic_typeset::render_comic_bubbles_png(
+            &src_bytes,
+            &args.bubbles,
+            &font_choice,
+            &default_dir,
+            default_stroke,
+            &s.data_dir,
+        )
+        .map_err(DomainError::bad)?;
+
+    let comic_bubbles = json!({
+        "sourceBlobHash": clean_source,
+        "font": font_choice,
+        "bubbles": args.bubbles,
+    });
+    let mode = args
+        .save_mode
+        .as_deref()
+        .unwrap_or("preview")
+        .trim()
+        .to_ascii_lowercase();
+
+    if mode == "preview" {
+        let preview_hash = s
+            .kernel
+            .blobs
+            .put(&crate::kernel::blobs::Bucket::Inputs, &out_png)?;
+        let url = format!("{}/blobs/{preview_hash}", crate::assets::base());
+        return Ok(json!({
+            "blobHash": preview_hash,
+            "url": url,
+            "width": w,
+            "height": h,
+            "drawnCount": drawn_info.len(),
+            "drawn": drawn_info,
+            "comicBubbles": comic_bubbles,
+        }));
+    }
+
+    let (rec, _job) = s
+        .generation
+        .record_studio_derived_image(&out_png, "comic_draw_bubbles", Some(&clean_source))?;
+    let digest = rec["blobHash"].as_str().unwrap_or("").to_string();
+    let url = rec["url"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}/blobs/{digest}", crate::assets::base()));
+    let meta_override = Some(json!({ "params": { "comicBubbles": comic_bubbles } }));
+
+    if mode == "replace" {
+        let rid = args
+            .replace_artwork_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| DomainError::bad("覆盖更新需要提供 replaceArtworkId"))?;
+        let saved = s
+            .gallery
+            .replace_artwork_with_blob(rid, &digest, meta_override)?;
+        let album_id = saved["albumId"].as_str().map(str::to_string);
+        s.agent.project_sync.record_user_change(ProjectSyncChange {
+            kind: "artwork",
+            op: "update",
+            album_id: album_id.clone(),
+            artwork_id: saved["id"].as_str().map(str::to_string),
+            summary: format!("二次编辑气泡并更新「{}」", saved["name"].as_str().unwrap_or("嵌字成图")),
+            ..Default::default()
+        });
+        return out(json!({
+            "blobHash": digest,
+            "url": url,
+            "width": w,
+            "height": h,
+            "drawnCount": drawn_info.len(),
+            "drawn": drawn_info,
+            "comicBubbles": comic_bubbles,
+            "item": saved,
+        }));
+    }
+
+    // mode == "save_new"
+    let target_album = args
+        .target_album_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| DomainError::bad("另存到图库需要提供 targetAlbumId"))?;
+    let save_name = args
+        .save_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let saved = s
+        .gallery
+        .import_existing_blob(target_album, &digest, save_name, meta_override)?;
+    s.agent.project_sync.record_user_change(ProjectSyncChange {
+        kind: "artwork",
+        op: "create",
+        album_id: Some(target_album.to_string()),
+        artwork_id: saved["id"].as_str().map(str::to_string),
+        summary: format!("二次编辑气泡并另存「{}」", saved["name"].as_str().unwrap_or("嵌字成图")),
+        ..Default::default()
+    });
+    out(json!({
+        "blobHash": digest,
+        "url": url,
+        "width": w,
+        "height": h,
+        "drawnCount": drawn_info.len(),
+        "drawn": drawn_info,
+        "comicBubbles": comic_bubbles,
+        "item": saved,
+    }))
+}
+
+#[tauri::command(async)]
+pub fn comic_lookup_bubbles(
+    s: S<'_>,
+    artwork_id: Option<String>,
+    blob_hash: Option<String>,
+) -> R {
+    let aid = artwork_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let mut bhash = blob_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    if let Some(id) = aid {
+        if let Ok(Some(item)) = s.gallery.get_item(id, false) {
+            if let Some(cb) = item
+                .get("params")
+                .and_then(|p| p.get("comicBubbles"))
+                .filter(|v| v.is_object())
+            {
+                return Ok(json!({ "found": true, "comicBubbles": cb }));
+            }
+            if bhash.is_none() {
+                bhash = item
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+
+    if let Some(mut recovered) = s
+        .agent
+        .store
+        .find_comic_bubbles_for_artwork(aid, bhash.as_deref())
+    {
+        let mut src_hash = recovered
+            .get("sourceBlobHash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches("wb://")
+            .trim_start_matches("/api/blobs/")
+            .trim_start_matches("api/blobs/")
+            .to_ascii_lowercase();
+        if src_hash.is_empty() {
+            if let Some(src_aid) = recovered
+                .get("sourceArtworkId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if let Ok(Some(src_item)) = s.gallery.get_item(src_aid, false) {
+                    if let Some(h) = src_item.get("hash").and_then(Value::as_str) {
+                        src_hash = h.trim().to_ascii_lowercase();
+                    }
+                }
+            }
+        }
+        if !src_hash.is_empty() && s.kernel.blobs.get(&src_hash).is_some() {
+            if let Some(obj) = recovered.as_object_mut() {
+                obj.insert("sourceBlobHash".into(), json!(src_hash));
+                obj.remove("sourceArtworkId");
+            }
+            return Ok(json!({ "found": true, "comicBubbles": recovered }));
+        }
+    }
+
+    Ok(json!({ "found": false, "comicBubbles": null }))
+}

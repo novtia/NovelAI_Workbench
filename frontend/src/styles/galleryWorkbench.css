@@ -316,13 +316,30 @@
   opacity: 0.85;
 }
 
-/* ============ 顶部工作台工具栏 & 面包屑 ============ */
+/* ============ 顶部工作台工具栏 & 面包屑（双层自适应，永不竖排挤压） ============ */
+.g-main {
+  container-type: inline-size;
+  container-name: gallery-main;
+}
+
 .wb-toolbar {
-  flex-wrap: wrap;
-  row-gap: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 12px 24px 10px;
+}
+
+.wb-toolbar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
 }
 
 .wb-title-wrap {
+  flex: 1 1 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -330,6 +347,7 @@
 }
 
 .wb-up-btn {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -350,15 +368,23 @@
 .wb-crumbs {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 2px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .wb-crumb-item {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.wb-crumb-item.is-current {
+  flex: 0 1 auto;
+  min-width: 48px;
 }
 
 .wb-crumb-sep {
@@ -374,11 +400,59 @@
   padding: 2px 5px;
   border-radius: 4px;
   cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 180px;
 }
 
 .wb-crumb-link:hover {
   color: var(--ink);
   background: rgba(21, 20, 15, 0.06);
+}
+
+.wb-toolbar .album-title {
+  font-size: 22px;
+  line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-import-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  height: 30px;
+  padding: 0 12px;
+}
+
+.wb-toolbar-ops {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.wb-search {
+  flex: 1 1 160px;
+  min-width: 130px;
+  max-width: 280px;
+  height: 30px;
+}
+
+.wb-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wb-toolbar-ops .btn {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .wb-title-ico {
@@ -388,6 +462,7 @@
 }
 
 .wb-seg {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--line-2);
@@ -395,6 +470,59 @@
   background: var(--paper-3);
   padding: 2px;
   gap: 2px;
+}
+
+/* ============ 图库主区域容器级自适应（打开侧边 Agent 面板或窄窗口自动适配） ============ */
+@container gallery-main (max-width: 780px) {
+  .wb-toolbar {
+    padding: 10px 16px 9px;
+  }
+  .wb-toolbar::after {
+    left: 16px;
+  }
+  .wb-crumb-link {
+    max-width: 120px;
+  }
+  .g-scroll {
+    padding: 16px 16px 56px;
+  }
+  .grid {
+    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    column-gap: 14px;
+  }
+  .grid .card {
+    margin-bottom: 16px;
+    padding: 6px 6px 0;
+  }
+  .grid.compact {
+    grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+    column-gap: 10px;
+  }
+  .wb-grid-strip {
+    padding: 8px 16px 2px;
+  }
+}
+
+@container gallery-main (max-width: 520px) {
+  .wb-toolbar {
+    padding: 8px 12px;
+  }
+  .wb-toolbar .album-title {
+    font-size: 18px;
+  }
+  .wb-crumb-link {
+    max-width: 84px;
+  }
+  .g-scroll {
+    padding: 12px 12px 48px;
+  }
+  .grid {
+    grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+    column-gap: 10px;
+  }
+  .grid .card {
+    margin-bottom: 12px;
+  }
 }
 
 .wb-seg button {

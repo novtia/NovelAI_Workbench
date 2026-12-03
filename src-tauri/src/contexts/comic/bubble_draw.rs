@@ -44,6 +44,8 @@ pub struct DrawBubbleSpec {
     pub text_color: Option<[u8; 3]>,
     pub font_size: Option<f32>,
     pub stroke: bool,
+    /// 为 `true` 时严格按用户拖拽指定的 `width` / `height` 绘制外框（不触发 AI 自动收紧护栏）。
+    pub exact_size: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,16 +157,28 @@ fn fit_bubble_and_font(
             img_h as f32 * 0.30 * style_cap_mul,
         ),
     };
-    let cap_w = spec
-        .width
-        .map(|w| (w.clamp(0.10, 0.72) * img_w as f32).max(target_fs * 3.0))
-        .unwrap_or(default_cap_w)
-        .min(img_w as f32 * 0.78);
-    let cap_h = spec
-        .height
-        .map(|h| (h.clamp(0.08, 0.72) * img_h as f32).max(target_fs * 2.8))
-        .unwrap_or(default_cap_h)
-        .min(img_h as f32 * 0.78);
+    let cap_w = if spec.exact_size {
+        spec.width
+            .map(|w| (w.clamp(0.06, 0.92) * img_w as f32).max(48.0))
+            .unwrap_or(default_cap_w)
+            .min(img_w as f32 * 0.94)
+    } else {
+        spec.width
+            .map(|w| (w.clamp(0.10, 0.72) * img_w as f32).max(target_fs * 3.0))
+            .unwrap_or(default_cap_w)
+            .min(img_w as f32 * 0.78)
+    };
+    let cap_h = if spec.exact_size {
+        spec.height
+            .map(|h| (h.clamp(0.05, 0.92) * img_h as f32).max(42.0))
+            .unwrap_or(default_cap_h)
+            .min(img_h as f32 * 0.94)
+    } else {
+        spec.height
+            .map(|h| (h.clamp(0.08, 0.72) * img_h as f32).max(target_fs * 2.8))
+            .unwrap_or(default_cap_h)
+            .min(img_h as f32 * 0.78)
+    };
 
     let normalized = normalize_comic_text(&spec.text);
     let has_manual_breaks = normalized.contains('\n');
@@ -177,8 +191,8 @@ fn fit_bubble_and_font(
     while fs >= min_fs {
         let (avail_w, avail_h) = available_text_box(cap_w, cap_h, fs, spec.direction, spec.style);
 
-        // 若模型未手动换行，按日漫习惯引导合理的单列/单行字数，让气泡自然呈经典椭圆而非细长条
-        let (layout_w, layout_h) = if !has_manual_breaks {
+        // 若模型未手动换行（且非用户手动拖拽尺寸），按日漫习惯引导合理的单列/单行字数
+        let (layout_w, layout_h) = if !has_manual_breaks && !spec.exact_size {
             match spec.direction {
                 TextDirection::Vertical => {
                     let ideal_per_col = if char_count <= 5 {
@@ -229,6 +243,16 @@ fn fit_bubble_and_font(
         let (fit_w, fit_h) = wrap_bubble_around_text(tw, th, min_fs, spec.direction, spec.style);
         (min_fs, fit_w.min(img_w as f32 * 0.84), fit_h.min(img_h as f32 * 0.84), tw, th)
     });
+
+    if spec.exact_size {
+        if let Some(w) = spec.width {
+            bw = (w.clamp(0.06, 0.92) * img_w as f32).max(48.0);
+        }
+        if let Some(h) = spec.height {
+            bh = (h.clamp(0.05, 0.92) * img_h as f32).max(42.0);
+        }
+        return (best_fs, bw, bh, tw, th);
+    }
 
     // 柔和下限与极端长宽比护栏（既不压成针状，也绝不无端拉成巨无霸空椭圆）
     let min_w = (best_fs * 2.5).max(68.0);
@@ -912,6 +936,7 @@ mod tests {
                     text_color: None,
                     font_size: None,
                     stroke: false,
+                    exact_size: false,
                 },
             );
             assert!(info.font_size >= 12.0, "style {:?} font size too small", style);
@@ -943,6 +968,7 @@ mod tests {
                 text_color: None,
                 font_size: Some(12.0),
                 stroke: false,
+                exact_size: false,
             },
         );
         // 字号被护栏保护到 >= 20px（不会变成 12px 蚂蚁字）
@@ -1010,6 +1036,7 @@ mod tests {
                         text_color: *text_color,
                         font_size: None,
                         stroke: false,
+                        exact_size: false,
                     },
                 );
                 let _ = canvas.save(out_path.join(format!("bubble_real_{name}.png")));
