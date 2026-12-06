@@ -213,6 +213,7 @@ impl Tool for ArtistBasketTool {
                         "count": list.len(),
                         "keys": keys,
                         "formatted": formatted,
+                        "artists": list,
                     })))
                 }
                 Err(e) => Ok(ToolResult::error(e.to_string())),

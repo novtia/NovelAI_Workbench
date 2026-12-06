@@ -178,6 +178,46 @@ impl Projector for GalleryProjector {
             "ArtistBasketCleared" => {
                 conn.execute("DELETE FROM projections_artist_basket", [])?;
             }
+            "ArtistProfileUpdated" => {
+                let empty_list = json!([]);
+                let key = if crate::util::truthy(get(p, "key")) {
+                    crate::util::py_str(get(p, "key"))
+                } else {
+                    id.strip_prefix("artist-profile:").unwrap_or(id).to_string()
+                };
+                let name = if crate::util::truthy(get(p, "name")) {
+                    crate::util::py_str(get(p, "name"))
+                } else {
+                    key.clone()
+                };
+                let note = get(p, "note").as_str().unwrap_or_default().to_string();
+                let source_artwork_id = get(p, "sourceArtworkId")
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let updated_at = to_int(get(p, "updatedAt")).unwrap_or(0);
+                conn.execute(
+                    "INSERT INTO projections_artist_profiles (
+                        key, name, tags_json, note, source_artwork_id, updated_at, version
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(key) DO UPDATE SET
+                        name=excluded.name,
+                        tags_json=excluded.tags_json,
+                        note=excluded.note,
+                        source_artwork_id=excluded.source_artwork_id,
+                        updated_at=excluded.updated_at,
+                        version=excluded.version",
+                    params_from_iter([
+                        t(&key),
+                        t(&name),
+                        S::Text(dumps(or_else(get(p, "tags"), &empty_list))),
+                        S::Text(note),
+                        S::Text(source_artwork_id),
+                        S::Integer(updated_at),
+                        S::Integer(ver),
+                    ]),
+                )?;
+            }
             "ArtworkMoved" => {
                 conn.execute(
                     "UPDATE projections_artworks SET album_id=?1, version=?2 WHERE id=?3",
@@ -333,6 +373,19 @@ pub fn doc_row(row: &Row) -> rusqlite::Result<Value> {
         "createdAt": row.get::<_, i64>("created_at")?,
         "updatedAt": row.get::<_, i64>("updated_at")?,
         "deleted": row.get::<_, i64>("deleted")? != 0,
+        "version": row.get::<_, i64>("version")?,
+    }))
+}
+
+pub fn artist_profile_row(row: &Row) -> rusqlite::Result<Value> {
+    let tags = parse_json_col(row.get::<_, Option<String>>("tags_json")?, "[]");
+    Ok(json!({
+        "key": row.get::<_, String>("key")?,
+        "name": row.get::<_, String>("name")?,
+        "tags": tags,
+        "note": row.get::<_, Option<String>>("note")?.unwrap_or_default(),
+        "sourceArtworkId": row.get::<_, Option<String>>("source_artwork_id")?.unwrap_or_default(),
+        "updatedAt": row.get::<_, i64>("updated_at")?,
         "version": row.get::<_, i64>("version")?,
     }))
 }

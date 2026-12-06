@@ -18,6 +18,7 @@
 //! - [`agent_tool`]  the `Agent` meta-tool that spawns sub-agents
 
 pub mod agent_tool;
+pub mod artist_tags;
 pub mod ask_user;
 pub mod basket;
 pub mod comic_typeset;

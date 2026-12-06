@@ -152,6 +152,8 @@ impl ReadImageTool {
             "name": item["name"],
             "artists": item["artists"],
             "artistLine": item["artistLine"],
+            "styleTags": item["styleTags"],
+            "styleNote": item["styleNote"],
             "width": width,
             "height": height,
             "mime": att.mime,

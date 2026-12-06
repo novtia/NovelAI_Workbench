@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod artist_tagger;
 pub mod error;
 pub mod project_sync;
 pub mod providers_vault;

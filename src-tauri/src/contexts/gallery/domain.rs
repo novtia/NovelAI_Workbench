@@ -724,3 +724,147 @@ impl Aggregate for ArtistBasket {
         }
     }
 }
+
+pub const ARTIST_PROFILE_ID_PREFIX: &str = "artist-profile:";
+
+pub fn artist_profile_aggregate_id(key: &str) -> String {
+    format!("{ARTIST_PROFILE_ID_PREFIX}{key}")
+}
+
+/// 清洗画师风格标签：trim、去空、不区分大小写去重、限长（≤32字）且最多 24 个。
+pub fn normalize_style_tags<I, S>(raw: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in raw {
+        let cleaned = take_chars(item.as_ref().trim(), 32);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let dedup = cleaned.to_lowercase();
+        if !seen.insert(dedup) {
+            continue;
+        }
+        out.push(cleaned);
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out
+}
+
+/// 单画师风格档案（画师维度）：保存 AI/人工标注的风格标签与自然语言画风描述，跨测试集共享。
+pub struct ArtistProfile {
+    core: Core,
+    pub key: String,
+    pub name: String,
+    pub tags: Vec<String>,
+    pub note: String,
+    pub source_artwork_id: String,
+    pub updated_at: i64,
+}
+
+impl ArtistProfile {
+    pub fn set_profile(
+        &mut self,
+        key: &str,
+        name: &str,
+        tags: Vec<String>,
+        note: &str,
+        source_artwork_id: &str,
+        updated_at: i64,
+    ) -> Res<()> {
+        let key = tag_key(key);
+        if key.is_empty() {
+            return Err(DomainError::bad("画师名不能为空"));
+        }
+        let clean_name = take_chars(&strip_artist(name.trim()), 120);
+        let final_name = if clean_name.is_empty() {
+            key.clone()
+        } else {
+            clean_name
+        };
+        let clean_tags = normalize_style_tags(tags);
+        let clean_note = take_chars(note.trim(), 500);
+        let src_id = take_chars(source_artwork_id.trim(), 120);
+        if self.core.version > 0
+            && self.key == key
+            && self.name == final_name
+            && self.tags == clean_tags
+            && self.note == clean_note
+            && (src_id.is_empty() || self.source_artwork_id == src_id)
+        {
+            return Ok(());
+        }
+        let next_src = if src_id.is_empty() {
+            self.source_artwork_id.clone()
+        } else {
+            src_id
+        };
+        self.record(
+            "ArtistProfileUpdated",
+            json!({
+                "key": key,
+                "name": final_name,
+                "tags": clean_tags,
+                "note": clean_note,
+                "sourceArtworkId": next_src,
+                "updatedAt": updated_at,
+            }),
+        );
+        Ok(())
+    }
+}
+
+impl Aggregate for ArtistProfile {
+    const TYPE: &'static str = "ArtistProfile";
+    fn create(id: &str) -> Self {
+        let key = id
+            .strip_prefix(ARTIST_PROFILE_ID_PREFIX)
+            .unwrap_or(id)
+            .to_string();
+        ArtistProfile {
+            core: Core::new(id),
+            key,
+            name: String::new(),
+            tags: Vec::new(),
+            note: String::new(),
+            source_artwork_id: String::new(),
+            updated_at: 0,
+        }
+    }
+    fn core(&self) -> &Core {
+        &self.core
+    }
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+    fn on(&mut self, t: &str, p: &Value) {
+        if t == "ArtistProfileUpdated" {
+            if truthy(get(p, "key")) {
+                self.key = py_str(get(p, "key"));
+            }
+            if truthy(get(p, "name")) {
+                self.name = py_str(get(p, "name"));
+            }
+            if let Some(arr) = get(p, "tags").as_array() {
+                self.tags = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+            }
+            if let Some(n) = get(p, "note").as_str() {
+                self.note = n.to_string();
+            }
+            if let Some(src) = get(p, "sourceArtworkId").as_str() {
+                self.source_artwork_id = src.to_string();
+            }
+            if let Some(u) = to_int(get(p, "updatedAt")) {
+                self.updated_at = u;
+            }
+        }
+    }
+}

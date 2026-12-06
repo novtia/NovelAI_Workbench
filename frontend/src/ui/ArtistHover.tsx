@@ -22,6 +22,8 @@ type ArtistHoverApi = {
 };
 
 const ArtistHoverContext = createContext<ArtistHoverApi | null>(null);
+/** 鼠标停留在画师名上多久后弹出预览：避免鼠标划过时误触发。 */
+const SHOW_MS = 450;
 /** 鼠标离开画师名后多久收起预览：要留够时间把鼠标从画师名挪到预览图上（比如点「生成」按钮）。 */
 const HIDE_MS = 450;
 
@@ -108,6 +110,8 @@ export function ArtistHoverProvider({ children }: { children: ReactNode }) {
     return merged;
   }, [testSetId, testItems, items]);
   const [state, setState] = useState<HoverState | null>(null);
+  const showTimer = useRef(0);
+  const pendingShow = useRef<{ key: string; name: string; rect: DOMRect } | null>(null);
   const hideTimer = useRef(0);
   const stateRef = useRef(state);
   const previewsRef = useRef(previews);
@@ -116,44 +120,87 @@ export function ArtistHoverProvider({ children }: { children: ReactNode }) {
   previewsRef.current = previews;
   readyRef.current = ready;
 
+  const cancelShow = useCallback(() => {
+    window.clearTimeout(showTimer.current);
+    showTimer.current = 0;
+    pendingShow.current = null;
+  }, []);
+
   const cancelHide = useCallback(() => {
     window.clearTimeout(hideTimer.current);
+    hideTimer.current = 0;
   }, []);
 
   const delayHide = useCallback(() => {
+    cancelShow();
     cancelHide();
     hideTimer.current = window.setTimeout(() => setState(null), HIDE_MS);
-  }, [cancelHide]);
+  }, [cancelShow, cancelHide]);
+
+  const commitShow = useCallback((name: string, key: string, rect: DOMRect) => {
+    const items = previewsRef.current.get(key) || [];
+    if (!key || !getSettings().gallery.hoverPreview) {
+      setState(null);
+      return;
+    }
+    if (!items.length && !readyRef.current) {
+      // 单画师库还没加载：先去拉，加载完下一次鼠标移动就能判断有没有图。
+      armArtistLibrary();
+      setState(null);
+      return;
+    }
+    setState((prev) => {
+      if (
+        prev?.key === key &&
+        Math.abs(prev.rect.left - rect.left) < 4 &&
+        Math.abs(prev.rect.top - rect.top) < 4 &&
+        Math.abs(prev.rect.width - rect.width) < 4
+      ) {
+        return prev;
+      }
+      if (prev?.key === key) return { ...prev, name, rect, items };
+      return { name, key, items, index: 0, rect };
+    });
+  }, []);
 
   const show = useCallback(
     (name: string, rect: DOMRect) => {
       const key = tagKey(name);
-      const items = previewsRef.current.get(key) || [];
       cancelHide();
       if (!key || !getSettings().gallery.hoverPreview) {
+        cancelShow();
         setState(null);
         return;
       }
+      const items = previewsRef.current.get(key) || [];
       if (!items.length && !readyRef.current) {
-        // 单画师库还没加载：先去拉，加载完下一次鼠标移动就能判断有没有图。
+        cancelShow();
         armArtistLibrary();
         setState(null);
         return;
       }
-      setState((prev) => {
-        if (
-          prev?.key === key &&
-          Math.abs(prev.rect.left - rect.left) < 4 &&
-          Math.abs(prev.rect.top - rect.top) < 4 &&
-          Math.abs(prev.rect.width - rect.width) < 4
-        ) {
-          return prev;
-        }
-        if (prev?.key === key) return { ...prev, name, rect, items };
-        return { name, key, items, index: 0, rect };
-      });
+      // 已在显示当前画师：直接保持/更新位置，无需重新延迟。
+      if (stateRef.current?.key === key) {
+        cancelShow();
+        commitShow(name, key, rect);
+        return;
+      }
+      // 正在等待显示同一画师：仅刷新坐标，不重置倒计时，避免鼠标微动导致一直弹不出。
+      if (pendingShow.current?.key === key && showTimer.current) {
+        pendingShow.current = { key, name, rect };
+        return;
+      }
+      cancelShow();
+      pendingShow.current = { key, name, rect };
+      showTimer.current = window.setTimeout(() => {
+        const next = pendingShow.current;
+        showTimer.current = 0;
+        pendingShow.current = null;
+        if (!next) return;
+        commitShow(next.name, next.key, next.rect);
+      }, SHOW_MS);
     },
-    [cancelHide],
+    [cancelHide, cancelShow, commitShow],
   );
 
   useEffect(() => {
@@ -181,7 +228,13 @@ export function ArtistHoverProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("wheel", onWheel);
   }, [Boolean(state)]);
 
-  useEffect(() => () => window.clearTimeout(hideTimer.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(showTimer.current);
+      window.clearTimeout(hideTimer.current);
+    },
+    [],
+  );
 
   const api = useMemo<ArtistHoverApi>(() => ({ show, delayHide, cancelHide }), [show, delayHide, cancelHide]);
 

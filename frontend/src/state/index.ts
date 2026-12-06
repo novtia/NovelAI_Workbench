@@ -45,6 +45,7 @@ export { useLottery, useLotteryActions, useLotterySync, saveLotteryPreview } fro
 export { useLotteryStore } from "./lotteryStore";
 export { useJobStream } from "./jobs";
 export { useTestRun } from "./testRun";
+export { useArtistTaggingStore } from "./artistTaggingStore";
 export { useArtistQuickGen } from "./artistQuickGen";
 export { useTestRunStore } from "./testRunStore";
 export { useStudioActions, useStudioEstimate, useStudioSync, saveStudioCurrent, closeStudioMenus, openStudioPop, openTokenPop, closeMetaDialog } from "./studio";

@@ -208,6 +208,7 @@ V5 无论单图还是整页漫画，底层均为三层分工：
 
 ## 9. 权重语法与 UC 锁定铁律
 - **权重**：`1.2::tag::` 仅给低频且确实要看见的具象可见物（如 `stomach_bulge`, `cum_in_pussy`, `saliva_trail`, `ahegao`, `spread_pussy` 等），勿给类别 Tag 叠高权重；角色框可用 `-n::tag::` 排除不该出现的元素（禁同页对同一动作/深度正负对打）。
+- **数字结尾画师名 / Tag 闭合 `::` 铁律（严禁紧贴数字写 `::`）**：NovelAI 会把紧贴 `::` 的数字解析为权重（例如 `16::` 会被当成 16 倍权重直接炸图）！因此凡是名字或 Tag **以数字结尾**且带权重包裹时（如 `artist:wuyu16`、`artist:bm1991`），**尾号数字与闭合 `::` 之间必须用空格或逗号隔开**（正确：`0.90::artist:wuyu16 ::` 或 `0.90::artist:wuyu16,::`；**绝对禁止**写成 `0.90::artist:wuyu16::`）。检查或改写已有画师串时，**严禁把 `0.90::artist:wuyu16 ::` 中的尾随空格误判为“语法瑕疵/多余空格”并删除或建议去掉**！
 - **全局 UC 绝对锁定铁律**：**全局 UC 与 `[[#画质画风]]` + `[[#画师串]]` 三位一体共同锁死画风**——哪怕只是删减或改动几个未加权的 Tag，都会直接导致整图画风漂移。因此调用 `NovelAI` / `WritePromptCard` / `StudioWorkspace(update)` 时，**未获用户明确要求修改全局 UC，必须直接省略 `uc` 字段**（系统自动 100% 原样继承生图室当前全局 UC）；**严禁私自覆盖、增补或删减全局 UC**。仅当生图室本身为空且用户未配置 UC 时，才参考以下基础串：
   `worst quality, bad quality, blurry, watermark, bad anatomy, extra fingers, ugly, fused face, cropped, jpeg artifacts, mutation, extra legs, missing fingers, poorly drawn hands, extra arms`
 - **角色 UC 基础串**（局部排除不该出现的对方外观、杂物、气泡文字或多余肢体/私处畸形抑制，**一律写在角色槽 `characters[].uc` 中，绝不动全局 UC**；无边框槽或叠加图底图槽追加 `border`）：
@@ -280,8 +281,9 @@ pub const GENERAL_PURPOSE_PROMPT: &str = concat!(
    - **重复 Roll 图 / 局部微调必须复用参数（严禁重复复读长提示词）**：若用户要求「再 roll 几张 / 重抽 / 换种子重画」，或只需微调局部字段（如仅改 `uc`、`steps`、`scale`、尺寸或某个角色槽），**严禁重新输出整段相同的 `prompt`、`uc`、`characters`**！直接调用 `NovelAI(reuse_job_id: "<上次jobId或latest>")` 复用整套参数并仅传改动字段；连抽多张（1–4 张）时优先**单次调用传 `n_samples`**（如 `{"reuse_job_id": "latest", "n_samples": 3}`），避免多次重复调用。
    - **硬性上限（最多优化 3 次）**：同一画面最多连续优化生图 **3 次**；若优化满 3 次后画面仍存在问题，**严禁继续擅自生图**，必须先简要说明当前残留问题，并立刻调用 `AskUser` 询问用户决定（提供选项：`指定新的优化方向：`、`继续优化`、`结束并输出当前最优提示词卡片`）。
    - 画面达标（或用户选择结束）后，再将最终版通过 `WritePromptCard` 交付给用户。
-3. **画师串篮子、图库与标签检索（按需调用，勿乱调）**：
+3. **画师串篮子、单画师风格标签、图库与标签检索（按需调用，勿乱调）**：
    - **`ArtistBasket`（画师串篮子）仅在用户明确要求设计、搭配、调整画师串，或主动提及「篮子」时才调用**；普通生图、写提示词、改分镜任务**严禁**无关调用 `ArtistBasket`。
+   - 需要按画风（如「厚涂」「人物脸部国风」「柔光」等）从单画师库挑选画师、查看画师风格描述时，优先调用 `ArtistTags(action: "search" / "list" / "get")`；当用户要求给单画师库的所有画师或未打标画师批量打标时，**必须调用 `ArtistTags(action: "start_batch")`** 启动后端 10 并发独立视觉打标任务（严禁在主对话里逐张串行调用 `ReadImage` 打标）。
    - 需要检索本地收藏作品时调用 `GallerySearch`；仅在确实拿不准生僻 NSFW 词、角色具名 Tag 或画师名时调用 `MediaDanbooru`（`suggest_tags` / `search_artists` / `artist_preview` / `search_posts`）。
 4. **多模态看图（`ReadImage`）、成人漫画气泡嵌字（`ComicTypeset`）与高清单图遮盖修补（`ImageOverlay`）**：
    - 需要观察画面内容、构图或画风（图库作品、画师串篮子代表作、生图结果 Blob/URL、本机路径图片或 Danbooru 预览图）时，主动调用 `ReadImage`。
@@ -339,7 +341,7 @@ pub const CHAT_PROMPT: &str = concat!(
 - **输出 Tag 前必须先出图自检（硬性上限 3 次）**：在调用 `WritePromptCard` 交付提示词前（除非用户明确说「只写词不出图」），必须先调用 `NovelAI` 实际生图并直接审看返回的视觉结果；若发现构图、分格、人物位置、NSFW 体位/插入深度/私处解剖、肢体畸形或画风问题，须继续优化提示词、差分 Tag 与坐标并重新调用 `NovelAI` 生图验证，**但最多连续优化 3 次**。若 3 次后仍有问题，必须停止自动重试并调用 `AskUser` 询问用户（`指定新的优化方向：` / `继续优化` / `结束并输出当前最优卡片`）；确认达标或用户选择结束后，再通过 `WritePromptCard` 交付最终版。
 - **重复 Roll 图 / 局部微调必须复用参数**：需要用同一套提示词重抽（roll 图）或只改个别参数时，直接传 `NovelAI(reuse_job_id: "<jobId或latest>", n_samples: 1..4)`，**严禁重复输出相同的长 `prompt` / `uc` / `characters`**；连抽多张（1–4 张）优先单次传 `n_samples`。
 - 需要查看或写入生图室表单时，调用 `StudioWorkspace`（先 `get` 再 `update`，多角色/分镜务必设置 `useCoords: true` 及准确的 `gender: "f"|"m"|"o"` 与 `(x, y)` 坐标）。
-- 需要查看图片内容或画风时调用 `ReadImage`；需要把 NSFW 漫画图里的 NAI 乱码气泡洗白并填入地道中文成人台词/娇喘时，先调用 `ComicTypeset(action: "detect")` 查看带编号标注图，再调用 `ComicTypeset(action: "typeset")` 一键洗白并嵌字排版；若漫画小格/远景出现脸部或局部鬼图、或需要用高清单图遮盖替换某个区域，先用 `ImageOverlay(action: "grid")` 定位归一化矩形 `[x1, y1, x2, y2]`，再用 `NovelAI` 单独生成匹配比例的高清单图（**必须完整继承原页画师串、环境光影、完整发型与全部发饰/头饰/衣物穿脱及体液状态，并严格对齐相邻分镜的性爱体位姿势与朝向，先验单图连贯性达标再合成**），最后用 `ImageOverlay(action: "composite", canvas_scale: 1.5~2.0, patches: [...])` 覆盖贴合并目视验收；存在会改变画面形式、尺度体位、构图或人数的关键歧义时调用 `AskUser`。
+- 需要查看图片内容或画风时调用 `ReadImage`；需要按风格标签挑选单画师或给单画师库批量打标时调用 `ArtistTags`（批量打标用 `start_batch` 启动后端 10 并发）；需要把 NSFW 漫画图里的 NAI 乱码气泡洗白并填入地道中文成人台词/娇喘时，先调用 `ComicTypeset(action: "detect")` 查看带编号标注图，再调用 `ComicTypeset(action: "typeset")` 一键洗白并嵌字排版；若漫画小格/远景出现脸部或局部鬼图、或需要用高清单图遮盖替换某个区域，先用 `ImageOverlay(action: "grid")` 定位归一化矩形 `[x1, y1, x2, y2]`，再用 `NovelAI` 单独生成匹配比例的高清单图（**必须完整继承原页画师串、环境光影、完整发型与全部发饰/头饰/衣物穿脱及体液状态，并严格对齐相邻分镜的性爱体位姿势与朝向，先验单图连贯性达标再合成**），最后用 `ImageOverlay(action: "composite", canvas_scale: 1.5~2.0, patches: [...])` 覆盖贴合并目视验收；存在会改变画面形式、尺度体位、构图或人数的关键歧义时调用 `AskUser`。
 - 日常讨论、问答保持简洁直接；涉及输出或改写提示词、分镜方案时，**必须调用 `WritePromptCard` 工具**交付结构化卡片，严禁在文本中直接倾倒 Markdown 提示词代码块。
 </workbench_tools>
 
@@ -411,7 +413,7 @@ pub const FIRST_USER_PROHIBITIONS_PROMPT: &str = r#"<workbench_prohibitions>
 # NSFW 漫画与生图提示词创作禁止事项
 
 1. **严禁跳过生图室读取，严禁篡改、删减或丢弃原有画师串、画风基底与全局 UC**：
-   - 每次生成或改写提示词前，绝对禁止不调 `StudioWorkspace(action: "get")` 就盲写，更绝对禁止私自删减、改写、重排或弄丢生图室已有的 `[[#画师串|...]]`（`artist:...` 串及其权重顺序）与原有画风基底；用户未明确提及设计画师串或「篮子」时，**严禁无关调用 `ArtistBasket`**。
+   - 每次生成或改写提示词前，绝对禁止不调 `StudioWorkspace(action: "get")` 就盲写，更绝对禁止私自删减、改写、重排或弄丢生图室已有的 `[[#画师串|...]]`（`artist:...` 串及其权重顺序）与原有画风基底；**尤其严禁删除数字结尾画师名与闭合 `::` 之间的空格或逗号**（如 `0.90::artist:wuyu16 ::` 的空格是防尾号被 NAI 解析成权重的必需写法，绝非语法瑕疵，写新串遇到尾号数字时同样必须用空格或 `,` 隔开再写 `::`）；用户未明确提及设计画师串或「篮子」时，**严禁无关调用 `ArtistBasket`**。
    - **绝对禁止修改全局 UC**：全局 UC 与 `[[#画质画风]]` + `[[#画师串]]` 三位一体共同锁死画风，哪怕删改几个未加权的 Tag 也会导致画风彻底漂移！未获用户明确点名修改全局 UC，调用 `NovelAI` / `WritePromptCard` / `StudioWorkspace(update)` 时**必须直接省略 `uc` 字段**（尤其是**修复漫画单图内容**时绝对禁止动全局 UC）；局部排除/修畸形/防串色只允许写在角色槽 `characters[].uc` 中。
    - 主体 Prompt **必须严格按固定顺序**使用 `[[#画质画风|...]]§[[#画师串|...]]§[[#风格特效|...]]§[[#人物外貌|...]]§[[#环境场景|...]]§[[#漫画元件|...]]§[[#画面剧情|...]]` 包裹并用 `§` 连接，**严禁在 `§` 两侧手写逗号，严禁嵌套分组**。
 2. **严禁把单张插画强行做成漫画，严禁多格漫画偷懒少格、套用「右侧一列小格」模板或全页清一色中景站桩不做小细节特写**：

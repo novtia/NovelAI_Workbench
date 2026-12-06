@@ -10,7 +10,8 @@ import {
   persistDraft,
   queryKeys,
 } from "@/data";
-import type { Character, GenderId, StudioForm } from "@/data/types";
+import type { ArtistTaggingStatus, Character, GenderId, StudioForm } from "@/data/types";
+import { useArtistTaggingStore } from "./artistTaggingStore";
 import { useAgentSharedStore, useAgentStore } from "./agentStore";
 import { useSession } from "./session";
 import { getSettings } from "./settingsStore";
@@ -301,6 +302,12 @@ export function useAgentBridge() {
           void qc.invalidateQueries({ queryKey: queryKeys.docsRoot });
         }
       });
+      const u6 = await listen<ArtistTaggingStatus>("artist-tagger://progress", (e) => {
+        if (e.payload) {
+          useArtistTaggingStore.getState().setStatus(e.payload);
+        }
+      });
+      void useArtistTaggingStore.getState().refresh();
 
       if (cancelled) {
         u1();
@@ -308,8 +315,9 @@ export function useAgentBridge() {
         u3();
         u4();
         u5();
+        u6();
       } else {
-        unsubs.push(u1, u2, u3, u4, u5);
+        unsubs.push(u1, u2, u3, u4, u5, u6);
       }
     };
 

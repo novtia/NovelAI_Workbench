@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { galleryApi } from "@/api";
 import { parseComicBubblesProject } from "@/api/comic";
-import { artistText, asMeta, charCaptions, copyText, negativeText, promptText, sourceLabel, writeStudioShotDrag } from "@/data";
+import { artistText, asMeta, charCaptions, copyText, negativeText, promptText, queryKeys, sourceLabel, writeStudioShotDrag } from "@/data";
 import type { Artwork } from "@/data/types";
 import { IconCopy, IconDownload, IconX } from "@/generation/components/icons";
-import { pushToast } from "@/state";
+import { pushToast, useAgentStore, useArtistTaggingStore } from "@/state";
 import { openBubbleEditorInGallery } from "@/state/bubbleEditorStore";
 import { ArtistHoverTrigger } from "./ArtistHover";
 import { BasketAddButton } from "./BasketAddButton";
@@ -48,9 +50,89 @@ function PromptBlock({ title, text, onCopy }: { title: string; text: string; onC
 }
 
 export function ImageDetail({ item, onClose, onGenerate, onDelete, albumId, album, id }: ImageDetailProps) {
+  const qc = useQueryClient();
   const p = asMeta(item?.params);
   const download = useDownloadPop();
   const [loadedRatio, setLoadedRatio] = useState<{ id: string; ratio: number } | null>(null);
+  const primaryArtist = (item?.artists || [])[0] || "";
+  const [tagsDraft, setTagsDraft] = useState<string[]>([]);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [tagInput, setTagInput] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const tagStatus = useArtistTaggingStore((s) => s.status);
+  const startTagging = useArtistTaggingStore((s) => s.start);
+  const activeAgentSessionId = useAgentStore((s) => s.activeId);
+
+  const itemTagsKey = (item?.styleTags || []).join("\u0001");
+  const itemStyleNote = item?.styleNote || "";
+
+  useEffect(() => {
+    setTagsDraft(item?.styleTags ? [...item.styleTags] : []);
+    setNoteDraft(itemStyleNote);
+    setTagInput("");
+  }, [item?.id, itemTagsKey, itemStyleNote]);
+
+  async function saveArtistProfile(nextTags: string[], nextNote: string) {
+    if (!primaryArtist || savingProfile) return;
+    setSavingProfile(true);
+    try {
+      const saved = await galleryApi.setArtistProfile(
+        primaryArtist,
+        nextTags,
+        nextNote,
+        item?.id,
+      );
+      setTagsDraft(saved.tags || []);
+      setNoteDraft(saved.note || "");
+      void qc.invalidateQueries({ queryKey: queryKeys.itemsRoot });
+      void qc.invalidateQueries({ queryKey: queryKeys.artistBasket });
+      pushToast(`已保存画师「${primaryArtist}」的风格标注`, "ok");
+    } catch (err) {
+      pushToast((err as Error).message || "保存画师风格标注失败", "error");
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  function addDraftTag() {
+    const parts = tagInput
+      .split(/[,，、;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!parts.length) return;
+    const seen = new Set(tagsDraft.map((t) => t.toLowerCase()));
+    const next = [...tagsDraft];
+    for (const part of parts) {
+      if (!seen.has(part.toLowerCase())) {
+        seen.add(part.toLowerCase());
+        next.push(part);
+      }
+    }
+    setTagsDraft(next);
+    setTagInput("");
+    void saveArtistProfile(next, noteDraft);
+  }
+
+  function removeDraftTag(tag: string) {
+    const next = tagsDraft.filter((t) => t !== tag);
+    setTagsDraft(next);
+    void saveArtistProfile(next, noteDraft);
+  }
+
+  async function retagThisArtist() {
+    if (!primaryArtist) return;
+    try {
+      await startTagging({
+        mode: "selected",
+        artists: [primaryArtist],
+        concurrency: 1,
+        sessionId: activeAgentSessionId || undefined,
+      });
+      pushToast(`已提交 AI 风格打标：「${primaryArtist}」`, "ok");
+    } catch (err) {
+      pushToast((err as Error).message || "启动单画师打标失败", "error");
+    }
+  }
 
   const comicBubbles = useMemo(() => {
     const rawParams = item?.params as Record<string, unknown> | undefined;
@@ -180,6 +262,80 @@ export function ImageDetail({ item, onClose, onGenerate, onDelete, albumId, albu
                     <span className="chip">未识别画师</span>
                   )}
                 </div>
+
+                {primaryArtist && (
+                  <section className="insp-block insp-style-profile">
+                    <div className="insp-block-head">
+                      <span>画师风格标签与描述</span>
+                      <button
+                        className="insp-copy-btn"
+                        type="button"
+                        disabled={tagStatus.running || savingProfile}
+                        title="用当前 Agent 视觉模型重新分析该画师风格"
+                        onClick={() => void retagThisArtist()}
+                      >
+                        {tagStatus.running && tagStatus.inFlight.includes(primaryArtist)
+                          ? "打标中…"
+                          : "AI 打标"}
+                      </button>
+                    </div>
+                    <div className="insp-style-tags">
+                      {tagsDraft.length ? (
+                        tagsDraft.map((tag) => (
+                          <span key={tag} className="style-tag editable">
+                            {tag}
+                            <button
+                              type="button"
+                              aria-label={`移除标签 ${tag}`}
+                              disabled={savingProfile}
+                              onClick={() => removeDraftTag(tag)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))
+                      ) : (
+                        <span className="insp-style-empty">暂无风格标签</span>
+                      )}
+                    </div>
+                    <div className="insp-style-add">
+                      <input
+                        type="text"
+                        value={tagInput}
+                        placeholder="输入新标签后回车（支持逗号分隔，如 厚涂, 人物脸部国风）"
+                        disabled={savingProfile}
+                        onChange={(e) => setTagInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addDraftTag();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="mini"
+                        disabled={savingProfile || !tagInput.trim()}
+                        onClick={addDraftTag}
+                      >
+                        添加
+                      </button>
+                    </div>
+                    <textarea
+                      className="insp-style-note"
+                      rows={3}
+                      value={noteDraft}
+                      placeholder="自然语言画风描述（如：半厚涂质感，人物脸部偏国风精致，柔光氛围…）"
+                      disabled={savingProfile}
+                      onChange={(e) => setNoteDraft(e.target.value)}
+                      onBlur={() => {
+                        if (noteDraft.trim() !== itemStyleNote.trim()) {
+                          void saveArtistProfile(tagsDraft, noteDraft);
+                        }
+                      }}
+                    />
+                  </section>
+                )}
 
                 <dl className="insp-meta">
                   <MetaItem label="文件" value={item.name || "—"} full />

@@ -936,9 +936,37 @@ export function WorkbenchIconGrid() {
                       </button>
                     </div>
                   ) : (
-                    <div className="wb-tile-cap" title={it.name}>
-                      {it.name}
-                    </div>
+                    <>
+                      <div
+                        className="wb-tile-cap"
+                        title={
+                          isSingle && it.artists?.[0]
+                            ? `artist:${it.artists[0]} · ${it.name}`
+                            : it.name
+                        }
+                      >
+                        {isSingle && it.artists?.[0] ? `artist:${it.artists[0]}` : it.name}
+                      </div>
+                      {it.styleTags && it.styleTags.length > 0 && (
+                        <div
+                          className="wb-tile-style-tags"
+                          title={
+                            it.styleNote
+                              ? `${it.styleTags.join(" · ")}\n${it.styleNote}`
+                              : it.styleTags.join(" · ")
+                          }
+                        >
+                          {it.styleTags.slice(0, 3).map((tag) => (
+                            <span key={tag} className="style-tag">
+                              {tag}
+                            </span>
+                          ))}
+                          {it.styleTags.length > 3 && (
+                            <span className="style-tag more">+{it.styleTags.length - 3}</span>
+                          )}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               );

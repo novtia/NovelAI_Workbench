@@ -179,6 +179,16 @@ CREATE TABLE IF NOT EXISTS projections_blob_refs (
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_hash ON projections_blob_refs(hash, slot);
 CREATE INDEX IF NOT EXISTS idx_blob_refs_owner ON projections_blob_refs(owner);
+
+CREATE TABLE IF NOT EXISTS projections_artist_profiles (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    source_artwork_id TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 /// 以聚合 id 为主键的投影表：清除聚合时直接删对应的行。
@@ -191,7 +201,7 @@ pub const AGGREGATE_TABLES: [&str; 6] = [
     "projections_lottery_batches",
 ];
 
-pub const PROJECTION_TABLES: [&str; 13] = [
+pub const PROJECTION_TABLES: [&str; 14] = [
     "projections_albums",
     "projections_artworks",
     "projections_gallery_docs",
@@ -201,6 +211,7 @@ pub const PROJECTION_TABLES: [&str; 13] = [
     "projections_lottery_board",
     "projections_gallery_view",
     "projections_artist_basket",
+    "projections_artist_profiles",
     "projections_identity",
     "projections_settings",
     "projections_meta",

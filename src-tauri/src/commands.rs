@@ -557,6 +557,62 @@ pub fn gallery_clear_basket(s: S<'_>) -> R {
 }
 
 #[tauri::command(async)]
+pub fn gallery_list_artist_profiles(s: S<'_>) -> R {
+    out(json!({"profiles": s.gallery.list_artist_profiles()?}))
+}
+
+#[tauri::command(async)]
+pub fn gallery_set_artist_profile(
+    s: S<'_>,
+    name: String,
+    tags: Vec<String>,
+    note: Option<String>,
+    source_artwork_id: Option<String>,
+) -> R {
+    let profile = s.gallery.set_artist_profile(
+        &name,
+        tags,
+        note.as_deref().unwrap_or(""),
+        source_artwork_id.as_deref().unwrap_or(""),
+    )?;
+    out(json!({"profile": profile}))
+}
+
+#[tauri::command(async)]
+pub fn artist_tagger_start(
+    s: S<'_>,
+    mode: Option<String>,
+    artists: Option<Vec<String>>,
+    concurrency: Option<usize>,
+    custom_instruction: Option<String>,
+    session_id: Option<String>,
+) -> R {
+    let req = crate::contexts::agent::artist_tagger::StartTaggingRequest {
+        mode,
+        artists: artists.unwrap_or_default(),
+        concurrency,
+        custom_instruction,
+        session_id,
+    };
+    let status = s
+        .agent
+        .artist_tagger
+        .start(req)
+        .map_err(|e| crate::kernel::DomainError::bad(e.to_string()))?;
+    out(json!({"status": status}))
+}
+
+#[tauri::command(async)]
+pub fn artist_tagger_status(s: S<'_>) -> R {
+    out(json!({"status": s.agent.artist_tagger.status()}))
+}
+
+#[tauri::command(async)]
+pub fn artist_tagger_cancel(s: S<'_>) -> R {
+    out(json!({"status": s.agent.artist_tagger.cancel()}))
+}
+
+#[tauri::command(async)]
 pub fn gallery_create_test_set(s: S<'_>, name: Option<String>) -> R {
     out(json!({"album": s.gallery.create_test_set(name.as_deref().unwrap_or(""))?}))
 }

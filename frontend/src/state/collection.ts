@@ -5,6 +5,7 @@ import {
   findProjectRoot,
   getAlbumAncestors,
   isInsideComicProject,
+  skinKeyOf,
 } from "@/data";
 import type { Artwork, GalleryDoc } from "@/data/types";
 import { useAlbumsQuery, useDocsQuery, useItemsQuery, useTestSetsQuery } from "./queries";
@@ -16,7 +17,7 @@ const NO_DOCS: GalleryDoc[] = [];
 export function artworkMatches(it: Artwork, query: string) {
   const q = query.trim().toLowerCase();
   if (!q) return true;
-  const hay = `${it.artistLine} ${(it.artists || []).join(" ")} ${it.name} ${String(it.params?.prompt || "")}`.toLowerCase();
+  const hay = `${it.artistLine} ${(it.artists || []).join(" ")} ${(it.styleTags || []).join(" ")} ${it.styleNote || ""} ${it.name} ${String(it.params?.prompt || "")}`.toLowerCase();
   return hay.includes(q);
 }
 
@@ -79,10 +80,38 @@ export function useCollection() {
     });
   }, [albums, albumId, query]);
 
-  const filtered = useMemo(() => items.filter((it) => artworkMatches(it, query)), [items, query]);
+  const baseFiltered = useMemo(() => baseItems.filter((it) => artworkMatches(it, query)), [baseItems, query]);
+
+  // 选中测试集时，把测试集作为主图子集覆盖层统一解析：
+  // 网格、图标、阅读等所有视图共享同一份 displayItems / filtered，确保任意视图都能正常显示当前测试集。
+  const displayItems = useMemo(() => {
+    if (!testSet || skinItems.length === 0) return baseItems;
+    const skinByKey = new Map<string, Artwork>();
+    for (const s of skinItems) {
+      const k = skinKeyOf(s);
+      if (k && !skinByKey.has(k)) skinByKey.set(k, s);
+    }
+    const usedSkinIds = new Set<string>();
+    return baseItems.map((base) => {
+      const k = skinKeyOf(base);
+      const skin = k ? skinByKey.get(k) : undefined;
+      if (skin && !usedSkinIds.has(skin.id)) {
+        usedSkinIds.add(skin.id);
+        return skin;
+      }
+      return base;
+    });
+  }, [testSet, baseItems, skinItems]);
+
+  const filtered = useMemo(
+    () => (testSet ? displayItems.filter((it) => artworkMatches(it, query)) : baseFiltered),
+    [testSet, displayItems, query, baseFiltered],
+  );
   const filteredDocs = useMemo(() => docs.filter((d) => docMatches(d, query)), [docs, query]);
-  const baseFiltered = filtered;
-  const openItem = items.find((it) => it.id === openId) || skinItems.find((it) => it.id === openId);
+  const openItem =
+    displayItems.find((it) => it.id === openId) ||
+    skinItems.find((it) => it.id === openId) ||
+    baseItems.find((it) => it.id === openId);
   const openDoc = docs.find((d) => d.id === openDocId) || null;
   const totalCount = albums.reduce((sum, a) => sum + (a.count ?? 0), 0);
 

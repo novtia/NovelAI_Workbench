@@ -139,7 +139,7 @@ export function GalleryToolbar() {
           type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="筛选目录 / 文档 / 画师 / prompt…"
+          placeholder="筛选目录 / 文档 / 画师 / 风格标签 / prompt…"
           autoComplete="off"
         />
 

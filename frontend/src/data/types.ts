@@ -44,6 +44,42 @@ export type BasketArtist = {
   key: string;
   name: string;
   addedAt: number;
+  styleTags?: string[];
+  styleNote?: string;
+};
+
+export type ArtistProfile = {
+  key: string;
+  name: string;
+  tags: string[];
+  note: string;
+  sourceArtworkId?: string;
+  updatedAt: number;
+  version?: number;
+};
+
+export type ArtistTagError = {
+  artist: string;
+  error: string;
+};
+
+export type ArtistTaggingStatus = {
+  jobId: string;
+  status: "idle" | "running" | "cancelling" | "done" | "cancelled";
+  running: boolean;
+  mode: string;
+  concurrency: number;
+  total: number;
+  done: number;
+  succeeded: number;
+  failed: number;
+  inFlight: string[];
+  lastTaggedArtist: string;
+  lastTags: string[];
+  model: string;
+  startedAt: number;
+  finishedAt?: number | null;
+  errors: ArtistTagError[];
 };
 
 export type Artwork = {
@@ -60,6 +96,8 @@ export type Artwork = {
   height?: number | null;
   artists: string[];
   artistLine: string;
+  styleTags?: string[];
+  styleNote?: string;
   params: Record<string, unknown>;
   imageUrl: string;
   thumbUrl: string;

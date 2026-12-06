@@ -1,5 +1,14 @@
 import { call, callRaw } from "./client";
-import type { Album, AlbumMeta, Artwork, BasketArtist, GalleryDoc, GalleryDocType } from "@/data/types";
+import type {
+  Album,
+  AlbumMeta,
+  ArtistProfile,
+  ArtistTaggingStatus,
+  Artwork,
+  BasketArtist,
+  GalleryDoc,
+  GalleryDocType,
+} from "@/data/types";
 
 export async function listAlbums() {
   const data = await call<{ albums: Album[] }>("gallery_list_albums");
@@ -64,6 +73,55 @@ export async function removeFromBasket(key: string) {
 export async function clearBasket() {
   const data = await call<{ artists: BasketArtist[] }>("gallery_clear_basket");
   return data.artists;
+}
+
+export async function listArtistProfiles() {
+  const data = await call<{ profiles: ArtistProfile[] }>("gallery_list_artist_profiles");
+  return data.profiles;
+}
+
+export async function setArtistProfile(
+  name: string,
+  tags: string[],
+  note: string,
+  sourceArtworkId?: string,
+) {
+  const data = await call<{ profile: ArtistProfile }>("gallery_set_artist_profile", {
+    name,
+    tags,
+    note,
+    sourceArtworkId,
+  });
+  return data.profile;
+}
+
+export type StartArtistTaggingOptions = {
+  mode?: "missing" | "all" | "selected";
+  artists?: string[];
+  concurrency?: number;
+  customInstruction?: string;
+  sessionId?: string;
+};
+
+export async function startArtistTagging(opts: StartArtistTaggingOptions = {}) {
+  const data = await call<{ status: ArtistTaggingStatus }>("artist_tagger_start", {
+    mode: opts.mode,
+    artists: opts.artists,
+    concurrency: opts.concurrency,
+    customInstruction: opts.customInstruction,
+    sessionId: opts.sessionId,
+  });
+  return data.status;
+}
+
+export async function getArtistTaggingStatus() {
+  const data = await call<{ status: ArtistTaggingStatus }>("artist_tagger_status");
+  return data.status;
+}
+
+export async function cancelArtistTagging() {
+  const data = await call<{ status: ArtistTaggingStatus }>("artist_tagger_cancel");
+  return data.status;
 }
 
 export async function createTestSet(name: string) {

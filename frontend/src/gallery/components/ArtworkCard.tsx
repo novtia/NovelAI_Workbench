@@ -156,6 +156,25 @@ export const ArtworkCard = memo(function ArtworkCard({
           <span className="none">未识别画师</span>
         )}
       </div>
+      {item.styleTags && item.styleTags.length > 0 && (
+        <div
+          className="style-tags"
+          title={
+            item.styleNote
+              ? `${item.styleTags.join(" · ")}\n${item.styleNote}`
+              : item.styleTags.join(" · ")
+          }
+        >
+          {item.styleTags.slice(0, 4).map((tag) => (
+            <span key={tag} className="style-tag">
+              {tag}
+            </span>
+          ))}
+          {item.styleTags.length > 4 && (
+            <span className="style-tag more">+{item.styleTags.length - 4}</span>
+          )}
+        </div>
+      )}
     </div>
   );
 });

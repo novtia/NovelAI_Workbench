@@ -19,6 +19,7 @@ use super::ai::agent::exec::runner::{run_agent, RunAgentParams, RunAgentResult};
 use super::ai::agent::tools::agent_tool::{
     AgentTool, ChatRequestFactory, ChildStreamHooks, SpawnedTempSession, SubagentSessionHost,
 };
+use super::ai::agent::tools::artist_tags::ArtistTagsTool;
 use super::ai::agent::tools::ask_user::AskUserTool;
 use super::ai::agent::tools::basket::ArtistBasketTool;
 use super::ai::agent::tools::fix_tool_call::FixToolCallTool;
@@ -49,6 +50,7 @@ use super::ai::parameters;
 use super::ai::providers::model_list::{fetch_models, RemoteModelInfo};
 use super::ai::router;
 use super::ai::stream_split::{strip_leaked_host_tool_log, StreamContentSplitter};
+use super::artist_tagger::ArtistTagger;
 use super::error::{AppError, AppResult};
 use super::project_sync::{format_project_sync_delta, ProjectSyncChange, ProjectSyncHub};
 use super::providers_vault::ProvidersVault;
@@ -87,6 +89,7 @@ pub struct AgentService {
     pub settings: Arc<SettingsService>,
     pub skills: Arc<SkillStore>,
     pub project_sync: Arc<ProjectSyncHub>,
+    pub artist_tagger: Arc<ArtistTagger>,
     input_root: PathBuf,
     aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     compacting_sessions: Mutex<std::collections::HashSet<String>>,
@@ -359,13 +362,14 @@ impl AgentService {
             .with_project_sync(project_sync.clone()),
         );
         tools.register(MediaDanbooruTool::new(media.clone(), app.clone()));
-        tools.register(ReadImageTool::new(
+        let read_image_tool: Arc<dyn super::ai::agent::tools::Tool> = Arc::new(ReadImageTool::new(
             gallery.clone(),
             settings.clone(),
             kernel.clone(),
             media,
             data_dir.to_path_buf(),
         ));
+        tools.register_arc(read_image_tool.clone());
         tools.register(
             ComicTypesetTool::new(
                 generation.clone(),
@@ -392,6 +396,23 @@ impl AgentService {
         let query_engine: Arc<dyn QueryEngine> = Arc::new(ProviderQueryEngine::new(
             provider_engine.clone(),
             resolver,
+        ));
+
+        let read_image_tools = Arc::new(ToolPool::new());
+        read_image_tools.register_arc(read_image_tool);
+        let artist_tagger = Arc::new(ArtistTagger::new(
+            gallery.clone(),
+            settings.clone(),
+            store.clone(),
+            vault.clone(),
+            query_engine.clone(),
+            read_image_tools,
+            app.clone(),
+        ));
+        tools.register(ArtistTagsTool::new(
+            gallery.clone(),
+            artist_tagger.clone(),
+            app.clone(),
         ));
 
         // 9: 子代理工具
@@ -429,6 +450,7 @@ impl AgentService {
             settings,
             skills,
             project_sync,
+            artist_tagger,
             input_root,
             aborts: Mutex::new(HashMap::new()),
             compacting_sessions: Mutex::new(std::collections::HashSet::new()),
@@ -2290,7 +2312,7 @@ fn build_recent_media_handoff(msgs: &[AgentMessage]) -> String {
     )
 }
 
-fn resolve_provider_and_model(
+pub(crate) fn resolve_provider_and_model(
     vault: &ProvidersVault,
     settings: &AgentSettings,
     session: Option<&AgentSession>,

@@ -144,10 +144,21 @@ impl Tool for GallerySearchTool {
                     for raw in items {
                         let it = to_client(raw);
                         if !q.is_empty() {
+                            let tags_str = it["styleTags"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                })
+                                .unwrap_or_default();
                             let hay = format!(
-                                "{} {} {}",
+                                "{} {} {} {} {}",
                                 it["name"].as_str().unwrap_or(""),
                                 it["artistLine"].as_str().unwrap_or(""),
+                                tags_str,
+                                it["styleNote"].as_str().unwrap_or(""),
                                 it["params"]["prompt"].as_str().unwrap_or("")
                             )
                             .to_ascii_lowercase();
@@ -166,6 +177,8 @@ impl Tool for GallerySearchTool {
                             "id": it["id"],
                             "name": it["name"],
                             "artistLine": it["artistLine"],
+                            "styleTags": it["styleTags"],
+                            "styleNote": it["styleNote"],
                             "width": it["width"],
                             "height": it["height"],
                             "promptPreview": prompt_trimmed,

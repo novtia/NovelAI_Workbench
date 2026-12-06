@@ -1,11 +1,12 @@
 use super::domain::{
-    Album, ArtistBasket, Artwork, GalleryDoc, GalleryView, ARTIST_BASKET_ID, GALLERY_VIEW_ID,
+    artist_profile_aggregate_id, Album, ArtistBasket, ArtistProfile, Artwork, GalleryDoc,
+    GalleryView, ARTIST_BASKET_ID, GALLERY_VIEW_ID,
 };
-use super::projectors::{album_row, artwork_row, doc_row};
+use super::projectors::{album_row, artist_profile_row, artwork_row, doc_row};
 use super::rules::{
-    extract_artists, is_single_artist_album, is_test_set_album, is_test_set_id, unique_artist_keys,
-    COMIC_PROJECT_KIND, SINGLE_ARTIST_ALBUM_ID, SINGLE_ARTIST_ALBUM_NAME,
-    SINGLE_ARTIST_IMPORT_ERROR, TEST_SET_ID_PREFIX,
+    extract_artists, is_single_artist_album, is_test_set_album, is_test_set_id, strip_artist,
+    tag_key, unique_artist_keys, COMIC_PROJECT_KIND, SINGLE_ARTIST_ALBUM_ID,
+    SINGLE_ARTIST_ALBUM_NAME, SINGLE_ARTIST_IMPORT_ERROR, TEST_SET_ID_PREFIX,
 };
 use crate::kernel::blobs::{file_ext, gallery_target, png_size, sniff_mime, Bucket, Slot};
 use crate::kernel::bus::Kernel;
@@ -16,7 +17,21 @@ use crate::kernel::{Aggregate, DomainError, Res};
 use crate::util::{get, has_value, py_str, take_chars, to_int, truthy};
 use rusqlite::params;
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct SingleArtistTarget {
+    pub key: String,
+    pub name: String,
+    pub artwork_id: String,
+    pub album_id: String,
+    pub hash: String,
+    pub thumb_hash: String,
+    pub style_tags: Vec<String>,
+    pub style_note: String,
+    pub is_tagged: bool,
+}
 
 pub fn valid_id(s: &str) -> bool {
     !s.is_empty()
@@ -351,15 +366,190 @@ impl GalleryService {
 
     pub fn basket(&self) -> Res<Vec<Value>> {
         let conn = self.k.store.connect()?;
+        let profiles = Self::load_profile_map(&conn)?;
         let mut stmt = conn.prepare(
             "SELECT key, name, added_at FROM projections_artist_basket ORDER BY sort_order ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok(json!({"key": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "addedAt": r.get::<_, i64>(2)?}))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
+            let (key, name, added_at) = r?;
+            let (style_tags, style_note) = profiles.get(&key).cloned().unwrap_or_default();
+            out.push(json!({
+                "key": key,
+                "name": name,
+                "addedAt": added_at,
+                "styleTags": style_tags,
+                "styleNote": style_note,
+            }));
+        }
+        Ok(out)
+    }
+
+    fn load_profile_map(conn: &rusqlite::Connection) -> Res<HashMap<String, (Vec<String>, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT key, tags_json, note FROM projections_artist_profiles",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let key: String = r.get(0)?;
+            let raw_tags: String = r.get::<_, Option<String>>(1)?.unwrap_or_else(|| "[]".into());
+            let note: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let tags: Vec<String> = serde_json::from_str(&raw_tags).unwrap_or_default();
+            Ok((key, (tags, note)))
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    fn attach_style_profile(
+        item: &mut Value,
+        profiles: &HashMap<String, (Vec<String>, String)>,
+    ) {
+        let first_artist = item
+            .get("artists")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let key = tag_key(first_artist);
+        if !key.is_empty() {
+            if let Some((tags, note)) = profiles.get(&key) {
+                item["styleTags"] = json!(tags);
+                item["styleNote"] = json!(note);
+                return;
+            }
+        }
+        item["styleTags"] = json!([]);
+        item["styleNote"] = json!("");
+    }
+
+    pub fn list_artist_profiles(&self) -> Res<Vec<Value>> {
+        let conn = self.k.store.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT key, name, tags_json, note, source_artwork_id, updated_at, version
+             FROM projections_artist_profiles
+             ORDER BY updated_at DESC, key ASC",
+        )?;
+        let rows = stmt.query_map([], artist_profile_row)?;
+        let mut out = Vec::new();
+        for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_artist_profile(&self, artist: &str) -> Res<Option<Value>> {
+        let key = tag_key(artist);
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.k.store.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT key, name, tags_json, note, source_artwork_id, updated_at, version
+             FROM projections_artist_profiles WHERE key=?1",
+        )?;
+        let mut rows = stmt.query_map(params![key], artist_profile_row)?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_artist_profile(
+        &self,
+        name: &str,
+        tags: Vec<String>,
+        note: &str,
+        source_artwork_id: &str,
+    ) -> Res<Value> {
+        let clean_name = strip_artist(name.trim());
+        let key = tag_key(&clean_name);
+        if key.is_empty() {
+            return Err(DomainError::bad("画师名不能为空"));
+        }
+        let agg_id = artist_profile_aggregate_id(&key);
+        let mut agg: ArtistProfile = self.k.load(&agg_id)?;
+        agg.set_profile(&key, &clean_name, tags, note, source_artwork_id, now_ms())?;
+        self.k.commit(&mut agg, None)?;
+        self.get_artist_profile(&key)?.ok_or_else(|| {
+            DomainError::internal("画师风格档案保存后读取失败")
+        })
+    }
+
+    /// 列出「单画师」收藏夹中的所有唯一画师，解析出优先图片（优先 `preferred_test_set_id` 皮肤，缺失回退默认集）与当前打标状态。
+    pub fn list_single_artist_targets(
+        &self,
+        preferred_test_set_id: Option<&str>,
+    ) -> Res<Vec<SingleArtistTarget>> {
+        let Some(single_album) = self.find_single_artist_album(false)? else {
+            return Ok(Vec::new());
+        };
+        let single_id = single_album["id"].as_str().unwrap_or("").to_string();
+        if single_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base_items = self.list_items(&single_id, false, None, 0, "added_desc")?;
+        let mut skin_by_key: HashMap<String, Value> = HashMap::new();
+        if let Some(ts_id) = preferred_test_set_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(Some(ts_album)) = self.get_album(ts_id) {
+                if !ts_album["deleted"].as_bool().unwrap_or(false) {
+                    if let Ok(skin_items) = self.list_items(ts_id, false, None, 0, "added_desc") {
+                        for it in skin_items {
+                            let name = it["artists"]
+                                .as_array()
+                                .and_then(|a| a.first())
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let key = tag_key(name);
+                            if !key.is_empty() {
+                                skin_by_key.entry(key).or_insert(it);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let conn = self.k.store.connect()?;
+        let profiles = Self::load_profile_map(&conn)?;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for base in base_items {
+            let name = base["artists"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let key = tag_key(&name);
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            let chosen = skin_by_key.get(&key).unwrap_or(&base);
+            let (style_tags, style_note) = profiles.get(&key).cloned().unwrap_or_default();
+            let is_tagged = !style_tags.is_empty() || !style_note.trim().is_empty();
+            out.push(SingleArtistTarget {
+                key,
+                name,
+                artwork_id: chosen["id"].as_str().unwrap_or("").to_string(),
+                album_id: chosen["albumId"].as_str().unwrap_or("").to_string(),
+                hash: chosen["hash"].as_str().unwrap_or("").to_string(),
+                thumb_hash: chosen["thumbHash"].as_str().unwrap_or("").to_string(),
+                style_tags,
+                style_note,
+                is_tagged,
+            });
         }
         Ok(out)
     }
@@ -724,6 +914,7 @@ impl GalleryService {
             _ => " ORDER BY added_at DESC, id DESC",
         });
         let conn = self.k.store.connect()?;
+        let profiles = Self::load_profile_map(&conn)?;
         let mut out = Vec::new();
         if let Some(limit) = limit {
             sql.push_str(" LIMIT ?2 OFFSET ?3");
@@ -733,6 +924,7 @@ impl GalleryService {
             for r in rows {
                 let mut item = r?;
                 Self::hydrate_item_params(&conn, &mut item);
+                Self::attach_style_profile(&mut item, &profiles);
                 out.push(item);
             }
         } else {
@@ -741,6 +933,7 @@ impl GalleryService {
             for r in rows {
                 let mut item = r?;
                 Self::hydrate_item_params(&conn, &mut item);
+                Self::attach_style_profile(&mut item, &profiles);
                 out.push(item);
             }
         }
@@ -787,6 +980,8 @@ impl GalleryService {
                     return Ok(None);
                 }
                 Self::hydrate_item_params(&conn, &mut item);
+                let profiles = Self::load_profile_map(&conn)?;
+                Self::attach_style_profile(&mut item, &profiles);
                 Ok(Some(item))
             }
             None => Ok(None),

@@ -594,7 +594,7 @@ pre.prompt {
 .wlegend i { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .draw-result { display: flex; gap: 8px; flex-wrap: wrap; }
 .draw-shot { position: relative; flex: 1 1 100%; width: 100%; background: var(--silk); padding: 4px; }
-.draw-shot a { display: block; overflow: hidden; }
+.draw-shot a, .draw-shot-btn { display: block; width: 100%; padding: 0; border: 0; background: none; overflow: hidden; cursor: zoom-in; }
 .draw-shot img { display: block; width: 100%; height: auto; }
 .draw-save {
   position: absolute; right: 8px; bottom: 8px; width: 26px; height: 26px; display: grid; place-items: center;
