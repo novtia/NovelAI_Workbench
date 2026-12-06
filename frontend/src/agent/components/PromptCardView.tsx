@@ -18,6 +18,7 @@ import {
 } from "@/data";
 import type { Character, GenderId } from "@/data/types";
 import { getSelectedStudioForm, handleStudioRpc } from "@/state/agentBridge";
+import { useAgentStore } from "@/state/agentStore";
 import { setJobTab } from "@/state/jobTabs";
 import { activeTab } from "@/state/scoped";
 import { pushToast } from "@/state/toast";
@@ -167,11 +168,15 @@ export const PromptCardView = memo(function PromptCardView({ data }: { data: Pro
   const onReplaceStudio = async () => {
     if (busyAction) return;
     setBusyAction("replace");
+    const tabId = activeTab();
+    const sessionId = useAgentStore.getState().activeId ?? undefined;
     try {
       await handleStudioRpc({
         requestId: `pc-update-${Date.now()}`,
         action: "update",
         open_studio: true,
+        tab_id: tabId,
+        sessionId,
         ...buildStudioPayload(),
       });
     } catch (err) {
@@ -184,17 +189,23 @@ export const PromptCardView = memo(function PromptCardView({ data }: { data: Pro
   const onReplaceAndGenerate = async () => {
     if (busyAction) return;
     setBusyAction("replace_gen");
+    const tabId = activeTab();
+    const sessionId = useAgentStore.getState().activeId ?? undefined;
     try {
       await handleStudioRpc({
         requestId: `pc-update-${Date.now()}`,
         action: "update",
         open_studio: true,
+        tab_id: tabId,
+        sessionId,
         ...buildStudioPayload(),
       });
       await handleStudioRpc({
         requestId: `pc-gen-${Date.now()}`,
         action: "generate",
         open_studio: true,
+        tab_id: tabId,
+        sessionId,
       });
     } catch (err) {
       pushToast(`替换并生图失败：${(err as Error).message || "未知错误"}`);

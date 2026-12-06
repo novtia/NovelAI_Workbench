@@ -979,7 +979,7 @@ export const useAgentStore = createTabScopedStore<AgentTabState>((tabId) => (set
         const studioState = captureStudioSnapshot(tabId);
         const res = await agentApi.withdrawMessage(sid, id, rollbackWorkbench, studioState);
         if (res.studioRestore) {
-          applyStudioSnapshot(res.studioRestore);
+          applyStudioSnapshot(res.studioRestore, tabId);
         }
         set((s) => {
           const idx = s.messages.findIndex((m) => m.id === id);
@@ -1068,7 +1068,7 @@ export const useAgentStore = createTabScopedStore<AgentTabState>((tabId) => (set
           currentStudioState,
         );
         if (res.studioRestore) {
-          applyStudioSnapshot(res.studioRestore);
+          applyStudioSnapshot(res.studioRestore, tabId);
         }
         set({
           activeSession: res.session.session,

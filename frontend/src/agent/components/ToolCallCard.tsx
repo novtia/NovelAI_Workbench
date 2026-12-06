@@ -21,8 +21,8 @@ import {
 import type { AssistantBlock } from "@/api/agent";
 import { parseComicBubblesProject, type ComicBubblesProject } from "@/api/comic";
 import { useAgentStore } from "@/state/agentStore";
+import { focusStudioTab } from "@/state/agentBridge";
 import { openBubbleEditorInGallery } from "@/state/bubbleEditorStore";
-import { useTabs } from "@/state/tabs";
 import { ImageLightbox } from "./ImageLightbox";
 import { parsePromptCard, PromptCardView } from "./PromptCardView";
 
@@ -393,7 +393,7 @@ export const ToolCallCard = memo(function ToolCallCard({ block }: { block: ToolB
               <button
                 type="button"
                 className="mini"
-                onClick={() => useTabs.getState().activateTab(studioTabId)}
+                onClick={() => focusStudioTab(studioTabId)}
               >
                 切换到对应生图室标签
               </button>

@@ -133,14 +133,22 @@ export function captureStudioSnapshot(preferredTabId?: string): { tabId: string;
   return { tabId, form: JSON.parse(JSON.stringify(form)) as StudioForm };
 }
 
-/** 将快照中保存的 `{ tabId, form }` 精准还原回对应生图室标签（原标签已关则回退到当前生图室标签）。 */
+/** 切换到指定生图室标签并确保其停留在 `studio` 视图；若原标签已关闭则优先在当前普通标签切回 `studio`。 */
+export function focusStudioTab(preferredTabId?: string): string | null {
+  return resolveStudioTabId(true, true, preferredTabId);
+}
+
+/** 将快照中保存的 `{ tabId, form }` 精准还原回对应生图室标签（原标签已关则回退到调用方标签）。 */
 export function applyStudioSnapshot(
   studioRestore?: { tabId?: string; form?: unknown } | null,
+  fallbackTabId?: string,
 ): boolean {
   if (!studioRestore || !studioRestore.form || typeof studioRestore.form !== "object") {
     return false;
   }
-  const targetTabId = resolveStudioTabId(false, false, studioRestore.tabId);
+  const targetTabId =
+    resolveStudioTabId(false, false, studioRestore.tabId) ??
+    resolveStudioTabId(false, false, fallbackTabId);
   if (!targetTabId) return false;
   const restored = studioRestore.form as StudioForm;
   runInTab(targetTabId, () => {

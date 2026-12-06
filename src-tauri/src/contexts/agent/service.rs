@@ -1267,18 +1267,20 @@ impl AgentService {
             } else {
                 Vec::new()
             };
-            let base_text = if m.role == "user"
+            let is_via_input_file = m.role == "user"
                 && m.params
                     .get("viaInputFile")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                && m.text.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                    .unwrap_or(false);
+            let base_text = if is_via_input_file
+                && (m.text.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                    || !m.attachments.is_empty())
             {
-                Some("用户的输入已写入 input.txt，请调用 `ReadUserInput` 工具读取。".to_string())
+                Some("用户的输入与附图元数据已写入 input.txt，请调用 `ReadUserInput` 工具读取。".to_string())
             } else {
                 m.text
             };
-            let text = if m.role == "user" && !m.attachments.is_empty() {
+            let text = if m.role == "user" && !is_via_input_file && !m.attachments.is_empty() {
                 let att_ctx = self.format_attachments_context(&m.attachments);
                 match base_text {
                     Some(t) if !t.trim().is_empty() => Some(format!("{t}\n\n{att_ctx}")),
@@ -1712,26 +1714,25 @@ impl AgentService {
             String::new()
         };
 
-        let mut prompt_for_model = if via_input_file && !file_content.trim().is_empty() {
-            let full_file_content = if att_ctx.is_empty() {
-                file_content
+        let mut prompt_for_model =
+            if via_input_file && (!file_content.trim().is_empty() || !att_ctx.is_empty()) {
+                let full_file_content = if att_ctx.is_empty() {
+                    file_content
+                } else if file_content.trim().is_empty() {
+                    att_ctx
+                } else {
+                    format!("{file_content}\n\n{att_ctx}")
+                };
+                let _ = write_user_input(&self.input_root, session_id, &full_file_content)?;
+                "用户的最新输入与附图元数据已写入 input.txt。请先调用 `ReadUserInput` 工具读取 input.txt 中的完整内容，再根据读取到的内容进行回复或执行任务。"
+                    .to_string()
+            } else if att_ctx.is_empty() {
+                raw_user_text
+            } else if raw_user_text.trim().is_empty() {
+                att_ctx
             } else {
-                format!("{file_content}\n\n{att_ctx}")
+                format!("{raw_user_text}\n\n{att_ctx}")
             };
-            let _ = write_user_input(&self.input_root, session_id, &full_file_content)?;
-            let base = "用户的最新输入已写入 input.txt。请先调用 `ReadUserInput` 工具读取 input.txt 中的完整内容，再根据读取到的内容进行回复或执行任务。";
-            if att_ctx.is_empty() {
-                base.to_string()
-            } else {
-                format!("{base}\n\n{att_ctx}")
-            }
-        } else if att_ctx.is_empty() {
-            raw_user_text
-        } else if raw_user_text.trim().is_empty() {
-            att_ctx
-        } else {
-            format!("{raw_user_text}\n\n{att_ctx}")
-        };
         if !skill_trigger_note.is_empty() {
             prompt_for_model = format!("{skill_trigger_note}\n\n{prompt_for_model}");
         }

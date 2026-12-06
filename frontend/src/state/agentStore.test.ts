@@ -208,3 +208,47 @@ describe("per-tab AgentPanel store isolation", () => {
     expect(useAgentSharedStore.getState().sessionTabMap["sess-tab1"]).toBeUndefined();
   });
 });
+
+describe("per-tab bubbleEditorStore isolation and routing", () => {
+  it("opens bubble editor in-place on current regular tab without jumping to another gallery tab", async () => {
+    const { openBubbleEditorInGallery, useBubbleEditorStore } = await import("./bubbleEditorStore");
+    const { openTab, activateTab, closeTab } = useTabs.getState();
+
+    const otherGallery = openTab("gallery");
+    const studioTab = openTab("studio");
+    activateTab(studioTab);
+
+    openBubbleEditorInGallery({ artworkId: "art-1" });
+
+    // 停留在当前标签页内原地切到 gallery，绝不跳去 otherGallery 也不新开标签
+    expect(useTabs.getState().activeId).toBe(studioTab);
+    expect(useTabs.getState().tabs.find((t) => t.id === studioTab)?.view).toBe("gallery");
+    expect(useBubbleEditorStore.forTab(studioTab).getState().open).toBe(true);
+    expect(useBubbleEditorStore.forTab(studioTab).getState().target?.artworkId).toBe("art-1");
+    // 另一个图库标签页完全不受污染
+    expect(useBubbleEditorStore.forTab(otherGallery).getState().open).toBe(false);
+
+    closeTab(studioTab);
+    closeTab(otherGallery);
+  });
+
+  it("falls back to existing gallery tab only when current tab is a locked album/web tab", async () => {
+    const { openBubbleEditorInGallery, useBubbleEditorStore } = await import("./bubbleEditorStore");
+    const { openTab, openAlbumTab, closeTab } = useTabs.getState();
+
+    const galleryTab = openTab("gallery");
+    const albumTab = openAlbumTab("alb-locked");
+    expect(useTabs.getState().activeId).toBe(albumTab);
+
+    openBubbleEditorInGallery({ artworkId: "art-2" });
+    const afterId = useTabs.getState().activeId;
+    expect(afterId).not.toBe(albumTab);
+    expect(useTabs.getState().tabs.find((t) => t.id === afterId)?.view).toBe("gallery");
+    expect(useBubbleEditorStore.forTab(afterId).getState().open).toBe(true);
+    expect(useBubbleEditorStore.forTab(afterId).getState().target?.artworkId).toBe("art-2");
+    expect(useBubbleEditorStore.forTab(albumTab).getState().open).toBe(false);
+
+    closeTab(albumTab);
+    closeTab(galleryTab);
+  });
+});
