@@ -158,7 +158,8 @@ pub(crate) fn append_responses_history_turn(input: &mut Vec<Value>, turn: &Histo
                         append_responses_tool_round(input, &round);
                     }
                 }
-                crate::contexts::agent::ai::chat::TimelineSegment::AgentStage { .. } => {}
+                crate::contexts::agent::ai::chat::TimelineSegment::AgentStage { .. }
+                | crate::contexts::agent::ai::chat::TimelineSegment::SystemUpdate(_) => {}
             }
         }
         return;

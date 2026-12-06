@@ -5,6 +5,7 @@ import { useAgentSharedStore, useAgentStore } from "@/state/agentStore";
 import { pushToast } from "@/state/toast";
 import { ChatMarkdown } from "./ChatMarkdown";
 import { ImageLightbox } from "./ImageLightbox";
+import { SystemUpdateCard } from "./SystemUpdateCard";
 import { ToolCallCard } from "./ToolCallCard";
 
 function useThrottledText(value: string, intervalMs = 90): string {
@@ -239,6 +240,17 @@ export const ActiveStreamMessage = memo(function ActiveStreamMessage({
               <ChatMarkdown key={`tx-${i}`} text={b.content} />
             );
           }
+          if (b.type === "system_update") {
+            return (
+              <SystemUpdateCard
+                key={b.id || `su-${i}`}
+                reason={b.reason}
+                text={b.text}
+                addedTools={b.addedTools}
+                removedToolNames={b.removedToolNames}
+              />
+            );
+          }
           return <ToolCallCard key={b.id || `tl-${i}`} block={b} />;
         })
       )}
@@ -276,8 +288,28 @@ export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessag
   };
 
   if (msg.role === "user") {
+    const preUpdates = Array.isArray(msg.params?.pre_system_updates)
+      ? msg.params.pre_system_updates
+      : [];
     return (
-      <div className="ag-msg user">
+      <>
+        {preUpdates.length > 0 ? (
+          <div className="ag-sys-upd-list">
+            {preUpdates.map((upd, idx) => (
+              <SystemUpdateCard
+                key={`pre-${msg.id}-${idx}`}
+                reason={upd.reason}
+                text={upd.text}
+                addedTools={(upd.addedTools || []).map((t) =>
+                  typeof t === "string" ? t : t.name,
+                )}
+                removedToolNames={upd.removedToolNames}
+                preTurn
+              />
+            ))}
+          </div>
+        ) : null}
+        <div className="ag-msg user">
         <div className="ag-msg-head">
           <span className="ag-msg-role">你</span>
           <div className="ag-msg-actions">
@@ -371,7 +403,8 @@ export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessag
         ) : msg.text ? (
           <div className="ag-msg-card">{msg.text}</div>
         ) : null}
-      </div>
+        </div>
+      </>
     );
   }
 
@@ -424,6 +457,17 @@ export const MessageItem = memo(function MessageItem({ msg }: { msg: AgentMessag
           }
           if (b.type === "text") {
             return <ChatMarkdown key={`tx-${i}`} text={b.content} />;
+          }
+          if (b.type === "system_update") {
+            return (
+              <SystemUpdateCard
+                key={b.id || `su-${i}`}
+                reason={b.reason}
+                text={b.text}
+                addedTools={b.addedTools}
+                removedToolNames={b.removedToolNames}
+              />
+            );
           }
           return <ToolCallCard key={b.id || `tl-${i}`} block={b} />;
         })

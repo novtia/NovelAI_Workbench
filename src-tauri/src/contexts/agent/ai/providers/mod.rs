@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 mod claude;
 mod gemini;
+pub(crate) mod gemini_interactions;
 pub(crate) mod gemini_model;
 mod grok;
 pub mod model_list;
@@ -45,6 +46,7 @@ pub(crate) fn build_chat_client() -> AppResult<reqwest::Client> {
 pub const OPENAI_SDK: &str = "openai";
 pub const OPENAI_RESPONSES_SDK: &str = "openai-responses";
 pub const GEMINI_SDK: &str = "gemini";
+pub const GEMINI_INTERACTIONS_SDK: &str = "gemini-interactions";
 pub const VERTEX_SDK: &str = "vertex";
 pub const CLAUDE_SDK: &str = "claude";
 pub const GROK_SDK: &str = "grok";
@@ -56,6 +58,7 @@ pub const SUPPORTED_SDKS: &[&str] = &[
     OPENAI_SDK,
     OPENAI_RESPONSES_SDK,
     GEMINI_SDK,
+    GEMINI_INTERACTIONS_SDK,
     VERTEX_SDK,
     CLAUDE_SDK,
     GROK_SDK,
@@ -131,6 +134,7 @@ impl Default for ProviderFactory {
             .register(openai::OpenAiProvider::new())
             .register(openai::OpenAiResponsesProvider::new())
             .register(gemini::GeminiProvider::new())
+            .register(gemini_interactions::GeminiInteractionsProvider::new())
             .register(vertex::VertexProvider::new())
             .register(claude::ClaudeProvider::new())
             .register(grok::GrokProvider::new())

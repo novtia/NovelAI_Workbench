@@ -520,6 +520,29 @@ impl AgentStore {
         Ok(())
     }
 
+    pub fn merge_message_param(&self, id: &str, key: &str, val: Value) -> AppResult<()> {
+        let conn = self.lock_conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT params FROM agent_messages WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut obj = existing
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        obj.insert(key.to_string(), val);
+        let serialized = serde_json::to_string(&Value::Object(obj))?;
+        conn.execute(
+            "UPDATE agent_messages SET params = ?1 WHERE id = ?2",
+            params![serialized, id],
+        )?;
+        Ok(())
+    }
+
     /// 撤回指定消息及其之后的所有消息，同时解绑该消息的图片附件（保留文件以便重新放回输入框编辑）。
     pub fn withdraw_message(
         &self,

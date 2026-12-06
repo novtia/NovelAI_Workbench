@@ -96,7 +96,7 @@ export function getThinkingControlSpec(
     return { mode: "toggle", fieldHint: "本地模型思考开关" };
   }
 
-  if (sdk === "gemini" || sdk === "vertex") {
+  if (sdk === "gemini" || sdk === "gemini-interactions" || sdk === "vertex") {
     if (isGeminiMediaModel(model)) {
       return { mode: "none" };
     }

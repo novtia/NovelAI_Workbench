@@ -85,7 +85,7 @@ fn wrap_bubble_around_text(
     match style {
         BubbleStyle::Narration => (tw + fs * 1.15, th + fs * 0.95),
         BubbleStyle::Speech | BubbleStyle::Monologue => match direction {
-            TextDirection::Vertical => (tw * 1.42 + fs * 0.80, th * 1.26 + fs * 0.85),
+            TextDirection::Vertical => (tw * 1.46 + fs * 0.96, th * 1.30 + fs * 1.25),
             TextDirection::Horizontal => (tw * 1.26 + fs * 0.85, th * 1.42 + fs * 0.80),
         },
         BubbleStyle::Shout | BubbleStyle::Flash => (tw * 1.54 + fs * 0.95, th * 1.54 + fs * 0.95),
@@ -107,8 +107,8 @@ fn available_text_box(
         ),
         BubbleStyle::Speech | BubbleStyle::Monologue => match direction {
             TextDirection::Vertical => (
-                ((cap_w - fs * 0.80) / 1.42).max(fs),
-                ((cap_h - fs * 0.85) / 1.26).max(fs),
+                ((cap_w - fs * 0.96) / 1.46).max(fs),
+                ((cap_h - fs * 1.25) / 1.30).max(fs),
             ),
             TextDirection::Horizontal => (
                 ((cap_w - fs * 0.85) / 1.26).max(fs),
@@ -199,10 +199,12 @@ fn fit_bubble_and_font(
                         char_count.max(3)
                     } else if char_count <= 12 {
                         6
-                    } else if char_count <= 21 {
-                        7
-                    } else {
+                    } else if char_count <= 22 {
                         8
+                    } else if char_count <= 36 {
+                        10
+                    } else {
+                        12
                     };
                     let ideal_h = (ideal_per_col as f32 - 1.0) * (fs * 1.04) + fs + 2.0;
                     (avail_w, avail_h.min(ideal_h))
@@ -287,7 +289,7 @@ pub fn draw_bubble_and_typeset(
     let cy = (spec.cy.clamp(0.04, 0.96) * img_h as f32)
         .clamp(ry + 8.0, (img_h as f32 - ry - 8.0).max(ry));
 
-    let border_px = (img_w.min(img_h) as f32 * 0.0028).clamp(2.0, 3.2);
+    let border_px = (img_w.min(img_h) as f32 * 0.0036).clamp(2.4, 4.2);
     let tail_px = spec
         .tail
         .map(|(tx, ty)| (tx.clamp(0.0, 1.0) * img_w as f32, ty.clamp(0.0, 1.0) * img_h as f32));
@@ -527,7 +529,7 @@ fn sample_quad_bezier(
     }
 }
 
-/// 1. 手绘超椭圆对话气泡 + 平滑弯曲尖尾
+/// 1. 手绘日漫卵形对话气泡 + 笔压墨线 + 无缝尖锐微弯漫画尾
 #[allow(clippy::too_many_arguments)]
 fn render_speech_bubble(
     img: &mut RgbaImage,
@@ -541,74 +543,133 @@ fn render_speech_bubble(
     border: [u8; 3],
     seed: f32,
 ) {
-    let pt_on_squircle = |a: f32| -> (f32, f32) {
+    // 日漫经典竖长卵圆（p=2.04 避免生硬方感），叠加极柔和的手绘有机弧度
+    let pt_on_oval = |a: f32| -> (f32, f32) {
         let ca = a.cos();
         let sa = a.sin();
-        let p = 2.35f32;
+        let p = 2.04f32;
         let r = (ca.abs().powf(p) + sa.abs().powf(p)).powf(-1.0 / p);
-        let wobble = 1.0 + 0.012 * (a * 3.0 + seed).sin() + 0.008 * (a * 5.0 - seed).cos();
+        let wobble = 1.0
+            + 0.006 * (a * 2.0 + seed).sin()
+            + 0.004 * (a * 3.0 - seed * 0.7).cos();
         (cx + rx * r * wobble * ca, cy + ry * r * wobble * sa)
     };
 
     let tail_ang = tail.and_then(|(tx, ty)| {
         let dist = (tx - cx).hypot(ty - cy);
-        if dist < rx.min(ry) * 0.78 {
+        if dist < rx.min(ry) * 0.72 {
             None
         } else {
             Some(((ty - cy) / ry.max(1.0)).atan2((tx - cx) / rx.max(1.0)))
         }
     });
-    let tail_half_span = 0.20f32;
-    let steps = 96usize;
-    let mut poly: Vec<(f32, f32)> = Vec::with_capacity(steps + 24);
-    let mut tail_inserted = false;
 
-    for i in 0..steps {
-        let a = -PI + (i as f32 / steps as f32) * 2.0 * PI;
-        if let (Some(ta), Some((tx, ty))) = (tail_ang, tail) {
-            let mut diff = a - ta;
-            while diff > PI {
-                diff -= 2.0 * PI;
-            }
-            while diff < -PI {
-                diff += 2.0 * PI;
-            }
-            if diff.abs() < tail_half_span {
-                if !tail_inserted {
-                    tail_inserted = true;
-                    let p1 = pt_on_squircle(ta - tail_half_span);
-                    let p2 = pt_on_squircle(ta + tail_half_span);
-                    let mid = ((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5);
-                    let vx = tx - mid.0;
-                    let vy = ty - mid.1;
-                    let dist = vx.hypot(vy).max(1.0);
-                    let max_len = (rx.max(ry) * 0.65).clamp(38.0, 74.0);
-                    let len = dist.min(max_len);
-                    let tip = (mid.0 + vx / dist * len, mid.1 + vy / dist * len);
-                    let perp = (-vy / dist, vx / dist);
-                    let bend = len * 0.16;
-                    poly.push(p1);
-                    let c1 = (
-                        (p1.0 + tip.0) * 0.5 + perp.0 * bend,
-                        (p1.1 + tip.1) * 0.5 + perp.1 * bend,
-                    );
-                    let c2 = (
-                        (p2.0 + tip.0) * 0.5 + perp.0 * bend * 0.6,
-                        (p2.1 + tip.1) * 0.5 + perp.1 * bend * 0.6,
-                    );
-                    sample_quad_bezier(&mut poly, p1, c1, tip, 8);
-                    sample_quad_bezier(&mut poly, tip, c2, p2, 8);
-                }
-                continue;
-            }
+    let steps = 112usize;
+    let mut poly: Vec<(f32, f32)> = Vec::with_capacity(steps + 32);
+    let mut tip_opt: Option<(f32, f32)> = None;
+
+    if let (Some(ta), Some((tx, ty))) = (tail_ang, tail) {
+        // 小巧精致的日漫经典尖尾；从 ta + half_span 单调扫一圈回 ta - half_span，避免 ±PI 接缝跳变
+        let tail_half_span = 0.082f32;
+        let start_a = ta + tail_half_span;
+        let sweep = 2.0 * PI - 2.0 * tail_half_span;
+        for i in 0..=steps {
+            let a = start_a + (i as f32 / steps as f32) * sweep;
+            poly.push(pt_on_oval(a));
         }
-        poly.push(pt_on_squircle(a));
+
+        let p_end = pt_on_oval(ta - tail_half_span);
+        let p_start = pt_on_oval(ta + tail_half_span);
+        let mid = ((p_start.0 + p_end.0) * 0.5, (p_start.1 + p_end.1) * 0.5);
+        let vx = tx - mid.0;
+        let vy = ty - mid.1;
+        let dist = vx.hypot(vy).max(1.0);
+        let max_len = (rx.min(ry) * 0.42).clamp(18.0, 34.0);
+        let min_len = (rx.min(ry) * 0.22).clamp(14.0, 24.0);
+        let len = dist.clamp(min_len, max_len);
+        let ux = vx / dist;
+        let uy = vy / dist;
+        let tip = (mid.0 + ux * len, mid.1 + uy * len);
+        tip_opt = Some(tip);
+
+        // 让尾部两侧向内优雅收尖，形成小巧锋利的微弯漫画尖嘴
+        let perp = (-uy, ux);
+        let curve = len * 0.09;
+        let c1 = (
+            p_end.0 * 0.55 + tip.0 * 0.45 + perp.0 * curve,
+            p_end.1 * 0.55 + tip.1 * 0.45 + perp.1 * curve,
+        );
+        let c2 = (
+            p_start.0 * 0.55 + tip.0 * 0.45 + perp.0 * (curve * 0.35),
+            p_start.1 * 0.55 + tip.1 * 0.45 + perp.1 * (curve * 0.35),
+        );
+        sample_quad_bezier(&mut poly, p_end, c1, tip, 12);
+        sample_quad_bezier(&mut poly, tip, c2, p_start, 12);
+    } else {
+        for i in 0..steps {
+            let a = -PI + (i as f32 / steps as f32) * 2.0 * PI;
+            poly.push(pt_on_oval(a));
+        }
     }
 
-    let (min_x, min_y, max_x, max_y) = poly_bounds(&poly, border_px + 4.0);
-    paint_sdf(img, min_x, min_y, max_x, max_y, border_px, fill, border, true, |px, py| {
-        sd_polygon(px, py, &poly)
-    });
+    let (min_x, min_y, max_x, max_y) = poly_bounds(&poly, border_px * 1.4 + 4.0);
+    let (w, h) = img.dimensions();
+    let pad = 3i32;
+    let x0 = (min_x - pad).max(0) as u32;
+    let y0 = (min_y - pad).max(0) as u32;
+    let x1 = (max_x + pad).min(w as i32 - 1).max(0) as u32;
+    let y1 = (max_y + pad).min(h as i32 - 1).max(0) as u32;
+
+    // 干净无阴影的日漫墨线渲染，带轻微 G 笔笔压粗细变化并在尾尖自然收细
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let d = sd_polygon(fx, fy, &poly);
+            if d > border_px * 1.35 + 1.0 {
+                continue;
+            }
+            let ang = (fy - cy).atan2(fx - cx);
+            let pressure =
+                1.0 + 0.13 * (ang * 2.0 + seed).sin() + 0.07 * (ang * 3.0 - seed).cos();
+            let tip_taper = if let Some((tx, ty)) = tip_opt {
+                let dt = (fx - tx).hypot(fy - ty);
+                0.68 + 0.32 * (dt / (border_px * 6.0)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let local_border = (border_px * pressure * tip_taper).max(1.5);
+            if d > local_border + 1.0 {
+                continue;
+            }
+            let px = img.get_pixel_mut(x, y);
+            let outer_a = (local_border + 0.55 - d).clamp(0.0, 1.0);
+            let fill_a = (0.45 - d).clamp(0.0, 1.0);
+            let fill_opacity = 0.84f32;
+            if fill_a >= 0.995 {
+                blend_rgba(px, fill, fill_opacity);
+            } else if outer_a > 0.005 {
+                // 保持外框墨线 100% 实色清晰，仅内部填充区域带日漫半透通透感
+                let border_a = (outer_a - fill_a).clamp(0.0, 1.0);
+                let eff_fill_a = fill_a * fill_opacity;
+                let total_a = (border_a + eff_fill_a).clamp(0.0, 1.0);
+                if total_a > 0.004 {
+                    let c = [
+                        ((border[0] as f32 * border_a + fill[0] as f32 * eff_fill_a) / total_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        ((border[1] as f32 * border_a + fill[1] as f32 * eff_fill_a) / total_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        ((border[2] as f32 * border_a + fill[2] as f32 * eff_fill_a) / total_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                    ];
+                    blend_rgba(px, c, total_a);
+                }
+            }
+        }
+    }
 }
 
 /// 2. 日漫内凹弧线锋利爆炸喊叫气泡（ギザフキダシ）
@@ -1010,6 +1071,7 @@ mod tests {
                 bg
             };
             let samples: &[(&str, BubbleStyle, &str, TextDirection, [u8; 3], [u8; 3], Option<[u8; 3]>, Option<(f32, f32)>)] = &[
+                ("speech_ref_manga", BubbleStyle::Speech, "居然在这种地方\n被他摆布成这样…\n真是太可笑了…\n完全停不下来呀…", TextDirection::Vertical, [255, 255, 255], [16, 16, 18], Some([20, 20, 22]), Some((0.06, 0.54))),
                 ("speech", BubbleStyle::Speech, "哈啊…灵力\n提不起来了…", TextDirection::Vertical, [252, 253, 255], [70, 155, 225], Some([18, 18, 22]), Some((0.86, 0.78))),
                 ("speech_dark", BubbleStyle::Speech, "桀桀…好香的\n人类女人味…", TextDirection::Vertical, [30, 58, 22], [78, 142, 34], Some([248, 250, 245]), Some((0.88, 0.52))),
                 ("shout", BubbleStyle::Shout, "搜！她中了蚀\n灵散\n逃不远的！", TextDirection::Vertical, [42, 32, 26], [195, 110, 42], Some([248, 246, 242]), None),

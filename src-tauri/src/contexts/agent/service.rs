@@ -1287,6 +1287,30 @@ impl AgentService {
             } else {
                 base_text
             };
+            if m.role == "user" {
+                if let Some(pre_updates) = m
+                    .params
+                    .get("pre_system_updates")
+                    .and_then(|v| {
+                        serde_json::from_value::<
+                            Vec<super::ai::chat::MidTurnSystemUpdate>,
+                        >(v.clone())
+                        .ok()
+                    })
+                    .filter(|v| !v.is_empty())
+                {
+                    turns.push(HistoryTurn {
+                        role: "assistant".to_string(),
+                        text: None,
+                        images: Vec::new(),
+                        thinking_content: None,
+                        timeline: pre_updates
+                            .into_iter()
+                            .map(super::ai::chat::TimelineSegment::SystemUpdate)
+                            .collect(),
+                    });
+                }
+            }
             turns.push(HistoryTurn {
                 role: m.role,
                 text,
@@ -1712,7 +1736,7 @@ impl AgentService {
             prompt_for_model = format!("{skill_trigger_note}\n\n{prompt_for_model}");
         }
 
-        let chat_request = router::build_chat_request(
+        let mut chat_request = router::build_chat_request(
             &provider,
             &model_id,
             prompt_for_model.clone(),
@@ -1721,6 +1745,7 @@ impl AgentService {
             history,
             gen_params,
         )?;
+        let supports_mid_turn = chat_request.supports_mid_turn_system_input();
 
         let mut definition = self
             .registry
@@ -1735,20 +1760,40 @@ impl AgentService {
                 .as_str()
                 .unwrap_or("nai_bubble"),
         );
-        match definition.agent_type.as_str() {
-            "general-purpose" => {
-                definition.system_prompt =
-                    super::ai::agent::config::prompts::general_purpose_prompt_for(bubble_mode);
+        let bubble_mode_str =
+            super::ai::agent::config::prompts::bubble_mode_key(bubble_mode).to_string();
+        if supports_mid_turn {
+            if let Some(baseline) = session.llm_params.interactions_baseline.as_ref() {
+                // 冻结首轮顶层 system_instruction 以保住前缀缓存
+                definition.system_prompt = baseline.frozen_system_prompt.clone();
+            } else {
+                let initial_stage = if definition.agent_type == "Plan" {
+                    super::ai::agent::config::prompts::stage_prompt_discovery().to_string()
+                } else {
+                    super::ai::agent::config::prompts::stage_prompt_prompt_and_gen(bubble_mode)
+                };
+                definition.system_prompt = format!(
+                    "{}\n\n{}",
+                    super::ai::agent::config::prompts::INTERACTIONS_BASE_PROMPT,
+                    initial_stage
+                );
             }
-            "chat" => {
-                definition.system_prompt =
-                    super::ai::agent::config::prompts::chat_prompt_for(bubble_mode);
+        } else {
+            match definition.agent_type.as_str() {
+                "general-purpose" => {
+                    definition.system_prompt =
+                        super::ai::agent::config::prompts::general_purpose_prompt_for(bubble_mode);
+                }
+                "chat" => {
+                    definition.system_prompt =
+                        super::ai::agent::config::prompts::chat_prompt_for(bubble_mode);
+                }
+                "Plan" => {
+                    definition.system_prompt =
+                        super::ai::agent::config::prompts::plan_prompt_for(bubble_mode);
+                }
+                _ => {}
             }
-            "Plan" => {
-                definition.system_prompt =
-                    super::ai::agent::config::prompts::plan_prompt_for(bubble_mode);
-            }
-            _ => {}
         }
 
         // 若当前会话在输入框绑定了有效的漫画项目，则注入 `<bound_project>` 项目提示词并透传给工具上下文
@@ -1874,6 +1919,115 @@ impl AgentService {
         }
         worker_pool.share_todo_list_from(&self.tools);
 
+        // Gemini Interactions 会话基线冻结与模式/设置热切换 Diff
+        if supports_mid_turn {
+            let mut next_params = session.llm_params.clone();
+            if let Some(prev) = next_params.interactions_baseline.clone() {
+                // 重新强制锁死顶层 system_prompt（避免上面追加的项目/Skill 块改动顶层前缀）
+                definition.system_prompt = prev.frozen_system_prompt.clone();
+                let mut baseline_dirty = false;
+                let mut updated = prev.clone();
+
+                if prev.last_agent_type != definition.agent_type {
+                    let prev_tool_names: std::collections::HashSet<String> = self
+                        .registry
+                        .get(&prev.last_agent_type)
+                        .map(|d| {
+                            self.tools
+                                .filter_for_agent(&d.tools, &d.disallowed_tools)
+                                .into_iter()
+                                .map(|(name, _)| name)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let cur_tools: Vec<super::ai::chat::ToolDefinition> = worker_pool
+                        .all()
+                        .into_iter()
+                        .map(|t| {
+                            let s = t.spec();
+                            super::ai::chat::ToolDefinition {
+                                name: s.name.clone(),
+                                description: s.description.clone(),
+                                schema: s.schema.clone(),
+                            }
+                        })
+                        .collect();
+                    let cur_names: std::collections::HashSet<String> =
+                        cur_tools.iter().map(|t| t.name.clone()).collect();
+                    let added_tools: Vec<super::ai::chat::ToolDefinition> = cur_tools
+                        .into_iter()
+                        .filter(|t| !prev_tool_names.contains(&t.name))
+                        .collect();
+                    let removed_tool_names: Vec<String> = prev_tool_names
+                        .into_iter()
+                        .filter(|n| !cur_names.contains(n))
+                        .collect();
+                    chat_request
+                        .mid_turn_updates
+                        .push(super::ai::chat::MidTurnSystemUpdate {
+                            text: super::ai::agent::config::prompts::mode_switch_instruction(
+                                &prev.last_agent_type,
+                                &definition.agent_type,
+                            ),
+                            added_tools,
+                            removed_tool_names,
+                            reason: super::ai::chat::MidTurnUpdateReason::ModeSwitch,
+                        });
+                    updated.last_agent_type = definition.agent_type.clone();
+                    baseline_dirty = true;
+                }
+
+                if prev.last_bubble_mode != bubble_mode_str {
+                    chat_request
+                        .mid_turn_updates
+                        .push(super::ai::chat::MidTurnSystemUpdate {
+                            text: super::ai::agent::config::prompts::bubble_mode_switch_instruction(
+                                bubble_mode,
+                            ),
+                            added_tools: Vec::new(),
+                            removed_tool_names: Vec::new(),
+                            reason: super::ai::chat::MidTurnUpdateReason::SettingChange,
+                        });
+                    updated.last_bubble_mode = bubble_mode_str.clone();
+                    baseline_dirty = true;
+                }
+
+                if baseline_dirty {
+                    next_params.interactions_baseline = Some(updated);
+                    let _ = self.store.update_session_model(
+                        session_id,
+                        None,
+                        None,
+                        None,
+                        Some(&next_params),
+                    );
+                }
+                if !chat_request.mid_turn_updates.is_empty() {
+                    if let Ok(val) = serde_json::to_value(&chat_request.mid_turn_updates) {
+                        let _ = self.store.merge_message_param(
+                            user_message_id,
+                            "pre_system_updates",
+                            val,
+                        );
+                    }
+                }
+            } else {
+                next_params.interactions_baseline =
+                    Some(super::types::InteractionsSessionBaseline {
+                        frozen_system_prompt: definition.system_prompt.clone(),
+                        last_agent_type: definition.agent_type.clone(),
+                        last_bubble_mode: bubble_mode_str.clone(),
+                    });
+                let _ = self.store.update_session_model(
+                    session_id,
+                    None,
+                    None,
+                    None,
+                    Some(&next_params),
+                );
+            }
+        }
+
         let blocks: StreamBlocks = Arc::new(Mutex::new(Vec::new()));
         let emitter = Arc::new(StreamDeltaEmitter::new(
             self.app.clone(),
@@ -1929,6 +2083,27 @@ impl AgentService {
             "agent://status",
             json!({ "sessionId": session_id, "messageId": user_message_id, "phase": "generating" }),
         );
+        for (idx, upd) in chat_request.mid_turn_updates.iter().enumerate() {
+            let reason = serde_json::to_value(upd.reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "mode_switch".to_string());
+            let added: Vec<String> = upd.added_tools.iter().map(|t| t.name.clone()).collect();
+            self.emit(
+                "agent://tool",
+                json!({
+                    "sessionId": session_id,
+                    "messageId": user_message_id,
+                    "kind": "system_update",
+                    "id": format!("pre-sys-{user_message_id}-{idx}"),
+                    "tool": "SystemUpdate",
+                    "reason": reason,
+                    "text": upd.text,
+                    "addedTools": added,
+                    "removedToolNames": upd.removed_tool_names,
+                }),
+            );
+        }
 
         let query_engine = self.query_engine.clone();
         let task_store = self.task_store.clone();
@@ -1998,7 +2173,10 @@ impl AgentService {
                 let thinking = concat_blocks_text(&final_blocks, "thinking")
                     .or_else(|| run_res.thinking_content.clone())
                     .filter(|s| !s.trim().is_empty());
-                let timeline = restore_timeline_from_blocks(&final_blocks);
+                let mut timeline = restore_timeline_from_blocks(&final_blocks);
+                for upd in run_res.system_updates {
+                    timeline.push(super::ai::chat::TimelineSegment::SystemUpdate(upd));
+                }
                 let total_ms = turn_started.elapsed().as_millis() as u64;
                 let ttft_ms = first_token_ms.lock().ok().and_then(|g| *g);
                 let completion_tokens = run_res.usage.completion_tokens.unwrap_or(0);
@@ -2648,6 +2826,42 @@ fn make_tool_event_cb(
                             "tool": tool,
                             "output": output,
                             "isError": is_error,
+                        }),
+                    );
+                }
+            }
+        }
+        MessageEvent::SystemUpdate {
+            id,
+            reason,
+            text,
+            added_tools,
+            removed_tool_names,
+        } => {
+            if let Ok(mut g) = blocks.lock() {
+                g.push(json!({
+                    "type": "system_update",
+                    "id": id.as_str(),
+                    "reason": reason,
+                    "text": text,
+                    "addedTools": added_tools,
+                    "removedToolNames": removed_tool_names,
+                }));
+            }
+            if let Ok(g) = app.read() {
+                if let Some(handle) = g.as_ref() {
+                    let _ = handle.emit(
+                        "agent://tool",
+                        json!({
+                            "sessionId": session_id,
+                            "messageId": message_id,
+                            "kind": "system_update",
+                            "id": id.as_str(),
+                            "tool": "SystemUpdate",
+                            "reason": reason,
+                            "text": text,
+                            "addedTools": added_tools,
+                            "removedToolNames": removed_tool_names,
                         }),
                     );
                 }

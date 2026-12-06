@@ -10,5 +10,7 @@
 //! Everything below it (core / config / memory / tools) is provider-agnostic.
 
 pub mod engine;
+pub mod guardrail;
 pub mod query;
 pub mod runner;
+pub mod stage;

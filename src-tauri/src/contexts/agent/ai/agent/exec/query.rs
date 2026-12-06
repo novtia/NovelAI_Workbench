@@ -88,6 +88,10 @@ pub struct QueryResult {
     /// ever publishes its real figure, so the host persists it onto the
     /// session for the composer context ring.
     pub observed_context_window: Option<i64>,
+    /// Mid-conversation `system_input` updates emitted during this query loop
+    /// (stage transitions, mounted Skills, guardrails) so the host can persist
+    /// them onto the assistant message's timeline for cache-preserving replay.
+    pub system_updates: Vec<crate::contexts::agent::ai::chat::MidTurnSystemUpdate>,
 }
 
 /// Async return type used by [`QueryEngine`].

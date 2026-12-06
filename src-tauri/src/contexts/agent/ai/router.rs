@@ -71,5 +71,7 @@ pub fn build_chat_request(
         todo_snapshot: None,
         route_providers: provider.route_providers_for(model),
         forced_tools: Vec::new(),
+        mid_turn_updates: Vec::new(),
+        pending_post_system_updates: Vec::new(),
     })
 }

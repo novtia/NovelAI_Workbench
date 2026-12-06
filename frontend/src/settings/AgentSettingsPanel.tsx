@@ -63,6 +63,7 @@ const SDK_OPTIONS = [
   { value: "openai-responses", label: "OpenAI Responses API", short: "Responses" },
   { value: "claude", label: "Anthropic Claude", short: "Claude" },
   { value: "gemini", label: "Google Gemini (AI Studio)", short: "Gemini" },
+  { value: "gemini-interactions", label: "Google Gemini Interactions (v1beta)", short: "Gemini 4" },
   { value: "vertex", label: "Google Vertex AI", short: "Vertex AI" },
   { value: "grok", label: "xAI Grok", short: "Grok" },
 ];

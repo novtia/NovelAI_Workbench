@@ -89,7 +89,7 @@ fn build_body(request: &ChatRequest) -> Value {
                             append_claude_tool_results(&mut messages, &round.results);
                         }
                     }
-                    TimelineSegment::AgentStage { .. } => {}
+                    TimelineSegment::AgentStage { .. } | TimelineSegment::SystemUpdate(_) => {}
                 }
             }
         } else if let Some(message) = history_turn_to_message(turn) {

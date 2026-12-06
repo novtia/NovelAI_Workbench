@@ -109,6 +109,8 @@ pub struct RunAgentResult {
     pub response_id: Option<String>,
     /// See [`crate::contexts::agent::ai::agent::exec::query::QueryResult::observed_context_window`].
     pub observed_context_window: Option<i64>,
+    /// Mid-conversation `system_input` updates emitted during this run.
+    pub system_updates: Vec<crate::contexts::agent::ai::chat::MidTurnSystemUpdate>,
 }
 
 /// Drive a single sub-agent end-to-end.
@@ -251,6 +253,7 @@ pub async fn run_agent(params: RunAgentParams) -> AppResult<RunAgentResult> {
                 videos: qr.videos,
                 response_id: qr.response_id,
                 observed_context_window: qr.observed_context_window,
+                system_updates: qr.system_updates,
             })
         }
         Err(e) => {

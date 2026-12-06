@@ -225,11 +225,71 @@ pub struct ProviderConfig {
 /// Tool description exposed to the model. Provider-agnostic — each
 /// provider serialises this into its own native shape (OpenAI
 /// `tools[].function`, Anthropic `tools[]`, ...).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub schema: serde_json::Value,
+}
+
+/// Reason a mid-conversation system instruction (`system_input`) was emitted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MidTurnUpdateReason {
+    ModeSwitch,
+    SettingChange,
+    StageTransition,
+    SkillMount,
+    Guardrail,
+}
+
+/// A mid-conversation system-level update mapped to Gemini Interactions API's
+/// `system_input` step (preserving prompt prefix caching while maintaining
+/// top-level system authority and supporting dynamic `added_tools` /
+/// `removed_tools`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidTurnSystemUpdate {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_tools: Vec<ToolDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_tool_names: Vec<String>,
+    pub reason: MidTurnUpdateReason,
+}
+
+/// Returns true when the model identifier belongs to the Gemini 4 family
+/// (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, etc., with optional
+/// `:thinking_level` suffix or `google/` prefix).
+pub fn is_gemini_4_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    tail.starts_with("gemini-4")
+}
+
+/// Whether the given provider SDK + endpoint + model supports Gemini
+/// Interactions mid-conversation `system_input` steps.
+///
+/// Non-Interactions providers (Claude, standard OpenAI, Vertex, legacy Gemini
+/// `generateContent`, Grok, Local) always return `false` so their behaviour
+/// remains 100% unchanged.
+pub fn provider_supports_mid_turn_system_input(sdk: &str, endpoint: &str, model: &str) -> bool {
+    if !is_gemini_4_model(model) {
+        return false;
+    }
+    let norm = crate::contexts::agent::ai::providers::normalize_sdk(sdk);
+    if norm == crate::contexts::agent::ai::providers::GEMINI_INTERACTIONS_SDK {
+        return true;
+    }
+    if norm == crate::contexts::agent::ai::providers::OPENAI_SDK {
+        let ep = endpoint.trim().to_ascii_lowercase();
+        return ep.contains("127.0.0.1")
+            || ep.contains("localhost")
+            || ep.contains("[::1]")
+            || ep.contains("gemini-pi-bridge")
+            || ep.contains("interactions");
+    }
+    false
 }
 
 /// Schema actually sent to the model.
@@ -307,6 +367,9 @@ pub struct ToolResultMessage {
 pub struct ToolChainRound {
     pub assistant: PendingAssistantTurn,
     pub results: Vec<ToolResultMessage>,
+    /// Mid-conversation `system_input` updates emitted immediately after this
+    /// tool round (e.g. stage transition, mounted Skill, or guardrail).
+    pub post_system_updates: Vec<MidTurnSystemUpdate>,
 }
 
 /// The immediately preceding assistant turn that emitted tool calls.
@@ -370,6 +433,10 @@ pub enum TimelineSegment {
         calls: Vec<TimelineToolCall>,
         results: Vec<TimelineToolResult>,
     },
+    /// Mid-conversation `system_input` emitted at this exact chronological
+    /// position in the session transcript so history replay keeps prefix cache
+    /// alignment intact on Gemini Interactions channels.
+    SystemUpdate(MidTurnSystemUpdate),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,6 +498,7 @@ impl TimelineSegment {
                     images: Vec::new(),
                 })
                 .collect(),
+            post_system_updates: Vec::new(),
         })
     }
 }
@@ -482,6 +550,12 @@ pub struct ChatRequest {
     /// Later turns of the same run drop the constraint so the model can
     /// finish in prose. Other SDKs ignore this field.
     pub forced_tools: Vec<String>,
+    /// Mid-conversation `system_input` updates emitted immediately before the
+    /// current user `prompt` (e.g. mode switch or setting change).
+    pub mid_turn_updates: Vec<MidTurnSystemUpdate>,
+    /// Mid-conversation `system_input` updates emitted after the in-flight
+    /// `tool_results` (before committing into `tool_chain`).
+    pub pending_post_system_updates: Vec<MidTurnSystemUpdate>,
 }
 
 impl ChatRequest {
@@ -491,6 +565,17 @@ impl ChatRequest {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this request targets a Gemini Interactions channel (native or
+    /// local OpenAI bridge) that supports `system_input` mid-conversation
+    /// updates.
+    pub fn supports_mid_turn_system_input(&self) -> bool {
+        provider_supports_mid_turn_system_input(
+            &self.provider.sdk,
+            &self.provider.endpoint,
+            &self.model,
+        )
     }
 }
 

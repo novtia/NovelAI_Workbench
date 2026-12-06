@@ -261,12 +261,16 @@ export function useAgentBridge() {
       });
       const u2 = await listen<{
         sessionId: string;
-        kind: "use" | "result" | "progress";
+        kind: "use" | "result" | "progress" | "system_update";
         id: string;
         tool: string;
         input?: Record<string, unknown>;
         output?: unknown;
         isError?: boolean;
+        reason?: string;
+        text?: string;
+        addedTools?: string[];
+        removedToolNames?: string[];
       }>("agent://tool", (e) => {
         useAgentSharedStore.getState().onToolEvent(e.payload);
       });

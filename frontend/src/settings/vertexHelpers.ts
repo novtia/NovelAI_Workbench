@@ -30,6 +30,8 @@ export const SDK_DEFAULT_ENDPOINTS: Record<string, string> = {
   "openai-responses": "https://api.openai.com/v1/responses",
   claude: "https://api.anthropic.com/v1/messages",
   gemini: "https://generativelanguage.googleapis.com/v1beta",
+  "gemini-interactions":
+    "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
   vertex:
     "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{model}:generateContent",
   grok: "https://api.x.ai/v1/chat/completions",

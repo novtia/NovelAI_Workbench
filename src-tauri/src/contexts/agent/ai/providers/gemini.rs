@@ -246,7 +246,7 @@ pub(crate) fn build_body(request: &ChatRequest, stream_function_args: bool) -> V
                             );
                         }
                     }
-                    TimelineSegment::AgentStage { .. } => {}
+                    TimelineSegment::AgentStage { .. } | TimelineSegment::SystemUpdate(_) => {}
                 }
             }
         } else if let Some(content) = history_turn_to_content(turn) {
@@ -1710,6 +1710,8 @@ mod tests {
             todo_snapshot: None,
             route_providers: Vec::new(),
             forced_tools: Vec::new(),
+            mid_turn_updates: Vec::new(),
+            pending_post_system_updates: Vec::new(),
         }
     }
 
@@ -1872,6 +1874,7 @@ mod tests {
                 tool_calls: Vec::new(),
             },
             results: Vec::new(),
+            post_system_updates: Vec::new(),
         });
         let body = build_body(&req, false);
         assert!(body.get("toolConfig").is_none());
@@ -2422,6 +2425,7 @@ mod tests {
                 is_error: false,
                 images: Vec::new(),
             }],
+            post_system_updates: Vec::new(),
         });
         let contents = build_body(&req, false)["contents"]
             .as_array()

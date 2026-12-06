@@ -247,6 +247,9 @@ fn estimate_timeline_tokens(segments: &[TimelineSegment]) -> i64 {
         .iter()
         .map(|seg| match seg {
             TimelineSegment::AgentStage { .. } => 0,
+            TimelineSegment::SystemUpdate(u) => {
+                MESSAGE_OVERHEAD_TOKENS + estimate_text_tokens(&u.text)
+            }
             TimelineSegment::Text {
                 text,
                 thinking_content,

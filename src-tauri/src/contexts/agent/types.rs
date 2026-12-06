@@ -31,6 +31,18 @@ pub struct ModelParamSettings {
     /// 当前会话绑定的漫画项目 ID（为空表示不限制项目范围）。
     #[serde(default, alias = "project_id", skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Gemini Interactions 会话冻结基线：锁死首轮顶层 `system_instruction`，
+    /// 后续模式切换 / 设置变更通过 `system_input` 增量下发以保住前缀缓存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactions_baseline: Option<InteractionsSessionBaseline>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionsSessionBaseline {
+    pub frozen_system_prompt: String,
+    pub last_agent_type: String,
+    pub last_bubble_mode: String,
 }
 
 impl ModelParamSettings {

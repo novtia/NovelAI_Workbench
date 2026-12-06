@@ -1,7 +1,8 @@
 use serde_json::{json, Value};
 
 use crate::contexts::agent::ai::chat::{
-    AttachmentBytes, ChatRequest, HistoryTurn, PendingAssistantTurn, ToolResultMessage,
+    AttachmentBytes, ChatRequest, HistoryTurn, MidTurnSystemUpdate, PendingAssistantTurn,
+    ToolResultMessage,
 };
 
 use super::super::common::data_url;
@@ -26,6 +27,7 @@ pub(crate) fn build_chat_body(request: &ChatRequest, allow_image_parts: bool) ->
     if !sys.is_empty() && !echo {
         messages.push(json!({ "role": "system", "content": sys }));
     }
+    let allow_mid_turn_system = request.supports_mid_turn_system_input();
     for turn in &request.history {
         if turn.role == "assistant" && !turn.timeline.is_empty() {
             // Replay the prior assistant turn segment-by-segment so tool
@@ -52,6 +54,20 @@ pub(crate) fn build_chat_body(request: &ChatRequest, allow_image_parts: bool) ->
                                 &round.results,
                                 allow_image_parts,
                             );
+                            if allow_mid_turn_system {
+                                append_openai_mid_turn_updates(
+                                    &mut messages,
+                                    &round.post_system_updates,
+                                );
+                            }
+                        }
+                    }
+                    crate::contexts::agent::ai::chat::TimelineSegment::SystemUpdate(upd) => {
+                        if allow_mid_turn_system {
+                            append_openai_mid_turn_updates(
+                                &mut messages,
+                                std::slice::from_ref(upd),
+                            );
                         }
                     }
                     crate::contexts::agent::ai::chat::TimelineSegment::AgentStage { .. } => {}
@@ -61,16 +77,25 @@ pub(crate) fn build_chat_body(request: &ChatRequest, allow_image_parts: bool) ->
             messages.push(message);
         }
     }
+    if allow_mid_turn_system {
+        append_openai_mid_turn_updates(&mut messages, &request.mid_turn_updates);
+    }
     messages.push(json!({ "role": "user", "content": user_content }));
 
     for round in &request.tool_chain {
         append_openai_assistant_tool_turn(&mut messages, &round.assistant);
         append_openai_tool_results(&mut messages, &round.results, allow_image_parts);
+        if allow_mid_turn_system {
+            append_openai_mid_turn_updates(&mut messages, &round.post_system_updates);
+        }
     }
     if let Some(pending) = &request.pending_assistant_turn {
         append_openai_assistant_tool_turn(&mut messages, pending);
     }
     append_openai_tool_results(&mut messages, &request.tool_results, allow_image_parts);
+    if allow_mid_turn_system {
+        append_openai_mid_turn_updates(&mut messages, &request.pending_post_system_updates);
+    }
     if let Some(snap) = request.todo_snapshot_text() {
         messages.push(json!({ "role": "user", "content": snap }));
     }
@@ -363,4 +388,114 @@ pub(crate) fn history_turn_to_chat_message(
             .insert("reasoning_content".into(), json!(thinking));
     }
     Some(msg)
+}
+
+fn append_openai_mid_turn_updates(messages: &mut Vec<Value>, updates: &[MidTurnSystemUpdate]) {
+    for upd in updates {
+        let text = upd.text.trim();
+        if text.is_empty() && upd.added_tools.is_empty() && upd.removed_tool_names.is_empty() {
+            continue;
+        }
+        let mut msg = serde_json::Map::new();
+        msg.insert("role".into(), json!("developer"));
+        msg.insert("content".into(), json!(text));
+        if !upd.removed_tool_names.is_empty() {
+            msg.insert("x_removed_tools".into(), json!(upd.removed_tool_names));
+        }
+        if !upd.added_tools.is_empty() {
+            let added: Vec<Value> = upd
+                .added_tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": crate::contexts::agent::ai::chat::with_declared_property_order(&t.schema),
+                    })
+                })
+                .collect();
+            msg.insert("x_added_tools".into(), Value::Array(added));
+        }
+        messages.push(Value::Object(msg));
+    }
+}
+
+#[cfg(test)]
+mod mid_turn_tests {
+    use super::*;
+    use crate::contexts::agent::ai::chat::{
+        MidTurnUpdateReason, ProviderConfig, ToolDefinition,
+    };
+    use crate::contexts::agent::ai::parameters;
+    use crate::contexts::agent::types::ModelParamSettings;
+
+    fn make_req(endpoint: &str, model: &str) -> ChatRequest {
+        ChatRequest {
+            provider: ProviderConfig {
+                id: "p".into(),
+                name: "Bridge".into(),
+                sdk: "openai".into(),
+                endpoint: endpoint.into(),
+                api_key: "sk-test".into(),
+                context_cache_enabled: false,
+                safety_threshold: None,
+                paygo: None,
+                batch_mode: false,
+                batch_gcs_bucket: String::new(),
+            },
+            model: model.into(),
+            prompt: "hi".into(),
+            attachments: Vec::new(),
+            system_prompt: "BASE".into(),
+            history: Vec::new(),
+            parameters: parameters::factory().build(
+                "auto".into(),
+                "auto".into(),
+                ModelParamSettings::default(),
+            ),
+            tools: Vec::new(),
+            tool_chain: Vec::new(),
+            tool_results: Vec::new(),
+            pending_assistant_turn: None,
+            previous_response_id: None,
+            context_cache_enabled: false,
+            context_window: None,
+            todo_snapshot: None,
+            route_providers: Vec::new(),
+            forced_tools: Vec::new(),
+            mid_turn_updates: vec![MidTurnSystemUpdate {
+                text: "Switch to PostDraw".into(),
+                added_tools: vec![ToolDefinition {
+                    name: "ComicTypeset".into(),
+                    description: "Typeset".into(),
+                    schema: json!({ "type": "object" }),
+                }],
+                removed_tool_names: vec!["GallerySearch".into()],
+                reason: MidTurnUpdateReason::SettingChange,
+            }],
+            pending_post_system_updates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn emits_developer_updates_only_for_gemini4_bridge() {
+        let bridge_req = make_req("http://127.0.0.1:8787/v1/chat/completions", "gemini-4-neon");
+        let bridge_body = build_chat_body(&bridge_req, true);
+        let msgs = bridge_body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "developer");
+        assert_eq!(msgs[1]["content"], "Switch to PostDraw");
+        assert_eq!(msgs[1]["x_removed_tools"][0], "GallerySearch");
+        assert_eq!(msgs[1]["x_added_tools"][0]["name"], "ComicTypeset");
+        assert_eq!(msgs[2]["role"], "user");
+
+        let standard_req = make_req("https://api.openai.com/v1/chat/completions", "gpt-5");
+        let standard_body = build_chat_body(&standard_req, true);
+        let std_msgs = standard_body["messages"].as_array().unwrap();
+        assert_eq!(std_msgs.len(), 2);
+        assert_eq!(std_msgs[0]["role"], "system");
+        assert_eq!(std_msgs[1]["role"], "user");
+    }
 }

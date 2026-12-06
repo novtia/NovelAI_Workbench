@@ -144,6 +144,18 @@ pub enum MessageEvent {
         delay_ms: u64,
         reason: String,
     },
+    /// Mid-conversation `system_input` injected into the Gemini Interactions
+    /// timeline (mode switch, setting change, stage transition, Skill mount,
+    /// or guardrail).
+    SystemUpdate {
+        id: MessageId,
+        reason: String,
+        text: String,
+        #[serde(default)]
+        added_tools: Vec<String>,
+        #[serde(default)]
+        removed_tool_names: Vec<String>,
+    },
 }
 
 /// Token accounting for one query / agent run.

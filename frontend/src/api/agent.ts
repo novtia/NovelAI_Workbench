@@ -130,9 +130,31 @@ export type AgentAttachment = {
   createdAt: number;
 };
 
+export type SystemUpdateReason =
+  | "mode_switch"
+  | "setting_change"
+  | "stage_transition"
+  | "skill_mount"
+  | "guardrail";
+
+export type MidTurnSystemUpdateDto = {
+  reason: SystemUpdateReason | string;
+  text: string;
+  addedTools?: Array<{ name: string } | string>;
+  removedToolNames?: string[];
+};
+
 export type AssistantBlock =
   | { type: "thinking"; content: string; started_at?: number; duration_ms?: number }
   | { type: "text"; content: string }
+  | {
+      type: "system_update";
+      id?: string;
+      reason: SystemUpdateReason | string;
+      text: string;
+      addedTools?: string[];
+      removedToolNames?: string[];
+    }
   | {
       type: "tool_use";
       id: string;
@@ -172,6 +194,7 @@ export type AgentMessage = {
     compactedMessages?: number;
     interrupted?: boolean;
     cancelled?: boolean;
+    pre_system_updates?: MidTurnSystemUpdateDto[];
   };
   attachments: AgentAttachment[];
   createdAt: number;

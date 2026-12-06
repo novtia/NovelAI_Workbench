@@ -122,7 +122,7 @@ export function applyStreamDelta(
   if (thinkingDelta) {
     let segStart = 0;
     for (let i = next.length - 1; i >= 0; i--) {
-      if (next[i].type === "tool_use") {
+      if (next[i].type === "tool_use" || next[i].type === "system_update") {
         segStart = i + 1;
         break;
       }
@@ -164,15 +164,33 @@ export function applyStreamDelta(
 export function applyToolEvent(
   blocks: AssistantBlock[],
   evt: {
-    kind: "use" | "result" | "progress";
+    kind: "use" | "result" | "progress" | "system_update";
     id: string;
     tool: string;
     input?: Record<string, unknown>;
     output?: unknown;
     isError?: boolean;
+    reason?: string;
+    text?: string;
+    addedTools?: string[];
+    removedToolNames?: string[];
   },
 ): AssistantBlock[] {
   const next = blocks.slice();
+  if (evt.kind === "system_update") {
+    const idx = evt.id ? next.findIndex((b) => b.type === "system_update" && b.id === evt.id) : -1;
+    const block: AssistantBlock = {
+      type: "system_update",
+      id: evt.id,
+      reason: evt.reason || "stage_transition",
+      text: evt.text || "",
+      addedTools: evt.addedTools,
+      removedToolNames: evt.removedToolNames,
+    };
+    if (idx >= 0) next[idx] = block;
+    else next.push(block);
+    return next;
+  }
   if (evt.kind === "use") {
     const idx = next.findIndex((b) => b.type === "tool_use" && b.id === evt.id);
     const block: AssistantBlock = {
@@ -256,12 +274,16 @@ export type AgentSharedState = {
   }) => void;
   onToolEvent: (payload: {
     sessionId: string;
-    kind: "use" | "result" | "progress";
+    kind: "use" | "result" | "progress" | "system_update";
     id: string;
     tool: string;
     input?: Record<string, unknown>;
     output?: unknown;
     isError?: boolean;
+    reason?: string;
+    text?: string;
+    addedTools?: string[];
+    removedToolNames?: string[];
   }) => void;
   onStatusEvent: (payload: {
     sessionId: string;

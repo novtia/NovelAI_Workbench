@@ -244,6 +244,43 @@ impl QueryEngine for ProviderQueryEngine {
             let mut final_images = Vec::new();
             let mut final_videos = Vec::new();
 
+            // Mid-conversation `system_input` controllers — strictly gated to
+            // Gemini Interactions channels (`supports_mid_turn_system_input`).
+            let mid_turn_enabled = chat.supports_mid_turn_system_input();
+            let mut emitted_system_updates: Vec<
+                crate::contexts::agent::ai::chat::MidTurnSystemUpdate,
+            > = Vec::new();
+            let mut mounted_skills: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let is_post_draw = chat.system_prompt.contains("post_draw")
+                || chat.system_prompt.contains("后期直接绘气泡嵌字")
+                || chat
+                    .mid_turn_updates
+                    .iter()
+                    .rev()
+                    .find(|u| u.text.contains("bubble_mode"))
+                    .is_some_and(|u| u.text.contains("post_draw"));
+            let initial_bubble_mode = if is_post_draw {
+                crate::contexts::agent::ai::agent::config::prompts::BubblePromptMode::PostDraw
+            } else {
+                crate::contexts::agent::ai::agent::config::prompts::BubblePromptMode::NaiBubble
+            };
+            let initial_stage = if context.agent_type.as_deref() == Some("Plan") {
+                crate::contexts::agent::ai::agent::exec::stage::CreativeStage::Discovery
+            } else {
+                crate::contexts::agent::ai::agent::exec::stage::CreativeStage::PromptAndGenerate
+            };
+            let mut stage_controller =
+                crate::contexts::agent::ai::agent::exec::stage::StageController::new(
+                    initial_stage,
+                    initial_bubble_mode,
+                    &chat.tools,
+                );
+            let mut guardrail_monitor =
+                crate::contexts::agent::ai::agent::exec::guardrail::GuardrailMonitor::new(
+                    is_post_draw,
+                );
+
             // When the model tries to stop with unfinished TodoList items,
             // keep looping and re-inject the live ✔/☐ snapshot at the END
             // of the next request. History nudges get buried once the
@@ -280,6 +317,7 @@ impl QueryEngine for ProviderQueryEngine {
                         videos: final_videos,
                         response_id: chat.previous_response_id.clone(),
                         observed_context_window,
+                        system_updates: emitted_system_updates,
                     });
                 }
 
@@ -481,6 +519,7 @@ impl QueryEngine for ProviderQueryEngine {
                         videos: final_videos,
                         response_id: chat.previous_response_id.clone(),
                         observed_context_window,
+                        system_updates: emitted_system_updates,
                     });
                 }
 
@@ -733,6 +772,97 @@ impl QueryEngine for ProviderQueryEngine {
                     tool_call_count += 1;
                 }
 
+                if mid_turn_enabled {
+                    // 1. ReadSkill → system_input high-authority mount (deduplicated)
+                    for (req, res) in tool_uses.iter().zip(chat.tool_results.iter_mut()) {
+                        if req.tool_name
+                            == crate::contexts::agent::ai::agent::tools::read_skill::TOOL_NAME
+                            && !res.is_error
+                        {
+                            let has_resource_path = req
+                                .input
+                                .get("resource_path")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty());
+                            if !has_resource_path {
+                                let skill_id = res
+                                    .content
+                                    .get("skillId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                let skill_name = res
+                                    .content
+                                    .get("name")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or(&skill_id)
+                                    .to_string();
+                                let body = res
+                                    .content
+                                    .get("body")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if !skill_id.is_empty()
+                                    && !body.is_empty()
+                                    && mounted_skills.insert(skill_id.clone())
+                                {
+                                    let upd = crate::contexts::agent::ai::chat::MidTurnSystemUpdate {
+                                        text: format!(
+                                            "<mounted_skill id=\"{skill_id}\" name=\"{skill_name}\">\n{body}\n</mounted_skill>"
+                                        ),
+                                        added_tools: Vec::new(),
+                                        removed_tool_names: Vec::new(),
+                                        reason: crate::contexts::agent::ai::chat::MidTurnUpdateReason::SkillMount,
+                                    };
+                                    fire_system_update_event(&on_tool_event, &mut events, &upd);
+                                    chat.pending_post_system_updates.push(upd.clone());
+                                    emitted_system_updates.push(upd);
+                                    if let Some(obj) = res.content.as_object_mut() {
+                                        obj.insert(
+                                            "body".into(),
+                                            serde_json::json!(
+                                                "该技能完整指令已作为高权重系统指令挂载（<mounted_skill>），请直接遵照系统指令执行。"
+                                            ),
+                                        );
+                                        obj.insert(
+                                            "mountedAsSystemInstruction".into(),
+                                            serde_json::json!(true),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. StageController: creative phase transition + tool delta
+                    let stage_obs: Vec<(&str, bool)> = tool_uses
+                        .iter()
+                        .zip(chat.tool_results.iter())
+                        .map(|(req, res)| (req.tool_name.as_str(), res.is_error))
+                        .collect();
+                    if let Some(stage_upd) = stage_controller.observe_round(&stage_obs) {
+                        fire_system_update_event(&on_tool_event, &mut events, &stage_upd);
+                        chat.pending_post_system_updates.push(stage_upd.clone());
+                        emitted_system_updates.push(stage_upd);
+                    }
+
+                    // 3. GuardrailMonitor: anti-drift guardrails with cooldown
+                    let guard_obs: Vec<(&str, &serde_json::Value, bool)> = tool_uses
+                        .iter()
+                        .zip(chat.tool_results.iter())
+                        .map(|(req, res)| (req.tool_name.as_str(), &req.input, res.is_error))
+                        .collect();
+                    if let Some(guard_upd) = guardrail_monitor.observe_round(&guard_obs) {
+                        fire_system_update_event(&on_tool_event, &mut events, &guard_upd);
+                        chat.pending_post_system_updates.push(guard_upd.clone());
+                        emitted_system_updates.push(guard_upd);
+                    }
+                }
+
                 // Persist this round into tool_chain so the next loop
                 // iteration sends the full in-turn tool history.
                 commit_tool_round(&mut chat);
@@ -759,6 +889,26 @@ fn fire_tool_event(cb: &Option<ToolEventCallback>, event: &MessageEvent) {
     if let Some(cb) = cb.as_ref() {
         cb(event);
     }
+}
+
+fn fire_system_update_event(
+    cb: &Option<ToolEventCallback>,
+    events: &mut Vec<MessageEvent>,
+    upd: &crate::contexts::agent::ai::chat::MidTurnSystemUpdate,
+) {
+    let reason = serde_json::to_value(upd.reason)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "stage_transition".to_string());
+    let evt = MessageEvent::SystemUpdate {
+        id: MessageId::new(),
+        reason,
+        text: upd.text.clone(),
+        added_tools: upd.added_tools.iter().map(|t| t.name.clone()).collect(),
+        removed_tool_names: upd.removed_tool_names.clone(),
+    };
+    fire_tool_event(cb, &evt);
+    events.push(evt);
 }
 
 fn now_epoch_ms() -> i64 {
@@ -1058,6 +1208,7 @@ fn commit_tool_round(chat: &mut ChatRequest) {
     chat.tool_chain.push(crate::contexts::agent::ai::chat::ToolChainRound {
         assistant: pending,
         results: std::mem::take(&mut chat.tool_results),
+        post_system_updates: std::mem::take(&mut chat.pending_post_system_updates),
     });
 }
 
