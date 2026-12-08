@@ -4,7 +4,8 @@
 use super::accounts::Account;
 use super::application::GenerationService;
 use super::domain::GenerationJob;
-use super::nai_images::{composite_infill, decode_image_b64, embed_workbench_meta, image_to_png};
+use super::nai_images::{composite_infill, decode_image_b64, image_to_png};
+use super::workbench_meta;
 use super::nai_payload::*;
 use crate::kernel::blobs::{png_size, Bucket};
 use crate::kernel::clock::now_ms;
@@ -55,10 +56,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 fn with_workbench_meta(png: Vec<u8>, meta: &Value) -> Vec<u8> {
-    match meta.get("workbenchMeta").filter(|v| v.is_object()) {
-        Some(wb) => embed_workbench_meta(&png, wb),
-        None => png,
-    }
+    workbench_meta::apply_to_png(png, meta)
 }
 
 /// 局部重绘的接口结果是整张新图，蒙版外面要贴回原图，和官网一样。

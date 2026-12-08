@@ -521,26 +521,35 @@ export function formFromMeta(meta: Record<string, unknown> | null | undefined): 
     uc?: string;
   } | null;
   const comment = (src.rawComment && typeof src.rawComment === "object" ? src.rawComment : {}) as Record<string, unknown>;
-  const v4 = src.v4Prompt as { caption?: { base_caption?: string }; use_coords?: boolean } | undefined;
+  const v4 = (src.v4Prompt || src.v4_prompt || comment.v4_prompt) as
+    | { caption?: { base_caption?: string }; use_coords?: boolean }
+    | undefined;
   const prompt = String(wb?.prompt || src.prompt || v4?.caption?.base_caption || "");
+  const characters = charactersFromParams(src);
+  const hasExplicitCoords = characters.some(
+    (c) => Math.abs((c.x ?? 0.5) - 0.5) > 0.01 || Math.abs((c.y ?? 0.5) - 0.5) > 0.01,
+  );
+  const rawNoise = src.noiseSchedule ?? src.noise_schedule ?? comment.noise_schedule;
+  const rawCfgRescale = src.cfgRescale ?? src.cfg_rescale ?? comment.cfg_rescale ?? comment.cfgRescale;
   return {
     prompt,
     uc: String(wb?.uc || src.uc || ""),
-    characters: charactersFromParams(src),
+    characters,
     model: uiModel(String(src.model || comment.model || "")),
     effort: effortFrom(src.model || comment.model, src.effort ?? comment.effort),
     width: src.width != null ? Number(src.width) : undefined,
     height: src.height != null ? Number(src.height) : undefined,
     sampler: src.sampler ? String(src.sampler) : undefined,
-    noiseSchedule: src.noiseSchedule ? String(src.noiseSchedule) : undefined,
+    noiseSchedule: rawNoise ? String(rawNoise) : undefined,
     steps: src.steps != null ? Number(src.steps) : undefined,
     scale: src.scale != null ? Number(src.scale) : undefined,
-    cfgRescale: Number.isFinite(Number(comment.cfg_rescale ?? comment.cfgRescale ?? src.cfgRescale))
-      ? Number(comment.cfg_rescale ?? comment.cfgRescale ?? src.cfgRescale)
-      : undefined,
+    cfgRescale:
+      rawCfgRescale != null && Number.isFinite(Number(rawCfgRescale))
+        ? Number(rawCfgRescale)
+        : undefined,
     seed: src.seed != null ? Number(src.seed) : undefined,
     v5Mode: /\bfur dataset\b/i.test(prompt) ? "furry" : "anime",
-    useCoords: Boolean(v4?.use_coords || comment.use_coords),
+    useCoords: Boolean(v4?.use_coords || comment.use_coords || hasExplicitCoords),
     quality: "off",
   };
 }

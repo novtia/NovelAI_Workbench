@@ -27,6 +27,7 @@ use crate::contexts::agent::rollback::TurnOpRecorder;
 use crate::contexts::comic::bubble_draw::draw_coord_grid;
 use crate::contexts::gallery::application::GalleryService;
 use crate::contexts::generation::application::GenerationService;
+use crate::contexts::generation::workbench_meta::{self, RawCharacter, WorkbenchPrompt};
 use crate::kernel::blobs::Bucket;
 use crate::kernel::bus::Kernel;
 use crate::util::to_client;
@@ -742,16 +743,22 @@ impl Tool for NovelAIInpaintTool {
                 studio_form.as_ref().and_then(|f| f.get(k)).and_then(Value::as_f64)
             };
 
+            // 原始（含 `[[#分组|...]]`）提示词，发给 NAI 前统一由 workbench_meta 模块剥离分组
+            let base_raw = |k: &str| -> Option<String> {
+                reuse_payload
+                    .as_ref()
+                    .and_then(|p| workbench_meta::raw_text_of(p, k))
+            };
             let prompt = input
                 .get("prompt")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or_else(|| base_str("prompt"))
+                .or_else(|| base_raw("prompt"))
                 .or_else(|| studio_str("prompt"))
                 .unwrap_or_default();
-            if prompt.is_empty() {
+            if workbench_meta::strip_prompt_groups(&prompt).trim().is_empty() {
                 return Ok(ToolResult::error(
                     "无法确定局部重绘提示词：请传入 prompt，或确保原图/生图室已有提示词",
                 ));
@@ -762,7 +769,7 @@ impl Tool for NovelAIInpaintTool {
                 .get("uc")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .or_else(|| base_str("uc"))
+                .or_else(|| base_raw("uc"))
                 .or_else(|| studio_str("uc"))
                 .unwrap_or_else(|| {
                     cfg.value("generation", "uc")
@@ -845,36 +852,32 @@ impl Tool for NovelAIInpaintTool {
                 .unwrap_or(1)
                 .clamp(1, 4);
 
-            let characters: Value = if let Some(arr) = input.get("characters").and_then(Value::as_array) {
-                Value::Array(
-                    arr.iter()
-                        .map(|c| {
-                            json!({
-                                "prompt": c.get("prompt").and_then(Value::as_str).unwrap_or(""),
-                                "uc": c.get("uc").and_then(Value::as_str).unwrap_or(""),
-                                "x": c.get("x").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
-                                "y": c.get("y").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
-                                "gender": c.get("gender").and_then(Value::as_str).unwrap_or("f"),
-                                "enabled": c.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                            })
-                        })
-                        .collect(),
-                )
-            } else if let Some(arr) = reuse_payload
-                .as_ref()
-                .and_then(|p| p.get("characters"))
-                .and_then(Value::as_array)
-            {
-                Value::Array(arr.clone())
+            let raw_chars: Vec<Value> = if let Some(arr) = input.get("characters").and_then(Value::as_array) {
+                arr.iter()
+                    .filter(|c| c.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+                    .cloned()
+                    .collect()
+            } else if let Some(arr) = reuse_payload.as_ref().and_then(workbench_meta::raw_characters_of) {
+                arr
             } else if let Some(arr) = studio_form
                 .as_ref()
                 .and_then(|f| f.get("characters"))
                 .and_then(Value::as_array)
             {
-                Value::Array(arr.clone())
+                arr.iter()
+                    .filter(|c| c.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+                    .cloned()
+                    .collect()
             } else {
-                json!([])
+                Vec::new()
             };
+            let mut wb_prompt = WorkbenchPrompt {
+                prompt,
+                uc,
+                characters: raw_chars.iter().filter_map(RawCharacter::from_value).collect(),
+            };
+            wb_prompt.retain_valid_characters();
+            let characters = Value::Array(wb_prompt.request_characters());
 
             let has_chars = characters.as_array().map(|a| !a.is_empty()).unwrap_or(false);
             let use_coords = input
@@ -892,8 +895,8 @@ impl Tool for NovelAIInpaintTool {
             payload.insert("inpaintStrength".into(), json!(inpaint_strength));
             payload.insert("strength".into(), json!(strength));
             payload.insert("noise".into(), json!(noise));
-            payload.insert("prompt".into(), json!(prompt));
-            payload.insert("uc".into(), json!(uc));
+            payload.insert("prompt".into(), json!(wb_prompt.request_prompt()));
+            payload.insert("uc".into(), json!(wb_prompt.request_uc()));
             payload.insert("model".into(), json!(model));
             payload.insert("effort".into(), json!("high"));
             payload.insert("v5Mode".into(), json!(v5_mode));
@@ -907,6 +910,7 @@ impl Tool for NovelAIInpaintTool {
             payload.insert("nSamples".into(), json!(1));
             payload.insert("characters".into(), characters);
             payload.insert("useCoords".into(), json!(use_coords));
+            wb_prompt.attach_to_map(&mut payload);
             let base_seed = input.get("seed").and_then(Value::as_i64);
 
             let mut job_ids: Vec<String> = Vec::with_capacity(n_samples as usize);

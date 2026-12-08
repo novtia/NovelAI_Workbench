@@ -115,6 +115,11 @@ function resolveStudioTabId(
   }
 
   if (!openIfMissing) return null;
+  const existingStudio = tabs.find((t) => t.view === "studio");
+  if (existingStudio) {
+    if (focusTab && existingStudio.id !== activeId) activateTab(existingStudio.id);
+    return existingStudio.id;
+  }
   return openTab("studio");
 }
 

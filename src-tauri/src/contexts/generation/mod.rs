@@ -5,4 +5,5 @@ pub mod nai_client;
 pub mod nai_images;
 pub mod nai_payload;
 pub mod projectors;
+pub mod workbench_meta;
 pub mod worker;

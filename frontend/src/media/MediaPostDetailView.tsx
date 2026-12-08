@@ -17,11 +17,14 @@ import {
   UserPlus,
 } from "lucide-react";
 import { mediaApi } from "@/api";
+import { focusStudioTab } from "@/state/agentBridge";
 import {
   buildArtistGrabMeta,
   copyText,
+  formFromMeta,
   isSingleArtistAlbum,
   mediaProxyImageUrl,
+  mergeStudioForm,
   queryKeys,
   resolvePostArtists,
   SINGLE_ARTIST_ALBUM_ID,
@@ -402,15 +405,21 @@ export function MediaPostDetailView({
   }
 
   function handleSendToStudio() {
-    const tabId = useTabs.getState().openTab("studio");
+    const tabId = focusStudioTab();
+    if (!tabId) return;
     const store = useStudioStore.forTab(tabId);
     const curForm = store.getState().form;
-    store.getState().setForm({
-      ...curForm,
-      prompt: prompt || curForm.prompt,
-      uc: negativePrompt || curForm.uc,
-    });
-    pushToast("已带入生图室");
+    const mergedMeta: Record<string, unknown> = {
+      ...pageParams,
+      prompt: prompt || pageParams.prompt,
+      uc: negativePrompt || pageParams.uc,
+      model: model && model !== "—" ? model : pageParams.model,
+      width: pageW || pageParams.width,
+      height: pageH || pageParams.height,
+    };
+    const nextForm = mergeStudioForm(curForm, formFromMeta(mergedMeta));
+    store.getState().setForm(nextForm);
+    pushToast("已将完整参数带入生图室");
   }
 
   async function handleImportCurrentPage() {

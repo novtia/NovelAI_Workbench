@@ -4,6 +4,8 @@ import { galleryApi } from "@/api";
 import { queryKeys } from "@/data";
 import type { Artwork } from "@/data/types";
 import { confirmDialog, pushToast, useAlbumsQuery, useCommands, useItemsQuery, useSession, useSettings, useTabs } from "@/state";
+import { focusStudioTab } from "@/state/agentBridge";
+import { runInTab } from "@/state/scoped";
 import { AlbumCanvas } from "./AlbumCanvas";
 import { AlbumParams } from "./AlbumParams";
 import { AlbumRail } from "./AlbumRail";
@@ -42,8 +44,11 @@ export function AlbumDetailView() {
   }
 
   function openInStudio(item: Artwork) {
-    useTabs.getState().openTab("studio");
-    generateFrom(item);
+    const tabId = focusStudioTab();
+    if (!tabId) return;
+    runInTab(tabId, () => {
+      generateFrom(item);
+    });
   }
 
   async function remove(item: Artwork) {

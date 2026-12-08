@@ -14,6 +14,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { mediaApi } from "@/api";
+import { focusStudioTab } from "@/state/agentBridge";
 import {
   buildArtistGrabMeta,
   cleanMediaErrorMessage,
@@ -126,7 +127,8 @@ export function DanbooruArtistDetailView({
   }
 
   function handleSendArtistToStudio() {
-    const tabId = useTabs.getState().openTab("studio");
+    const tabId = focusStudioTab();
+    if (!tabId) return;
     const store = useStudioStore.forTab(tabId);
     const curForm = store.getState().form;
     const nextPrompt = curForm.prompt.trim()

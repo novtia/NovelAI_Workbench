@@ -1,41 +1,12 @@
 //! `NovelAI` 工具：直接对接画师串工作台现有的多账号 `GenerationService` 队列。
 //! 生成的图片自动进入工作台后台任务与历史记录，同时返回 `wb://` 协议地址在 Agent 气泡内展示。
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use regex::Regex;
 use serde_json::{json, Value};
 
-fn strip_prompt_groups(text: &str) -> String {
-    static ADJ_RE: OnceLock<Regex> = OnceLock::new();
-    static SEP_RE: OnceLock<Regex> = OnceLock::new();
-    static GROUP_RE: OnceLock<Regex> = OnceLock::new();
-    static DUP_COMMA_RE: OnceLock<Regex> = OnceLock::new();
-    static DOT_COMMA_RE: OnceLock<Regex> = OnceLock::new();
-
-    let adj_re = ADJ_RE.get_or_init(|| {
-        Regex::new(r"\]\]\s*§+\s*\[\[#|\]\]\s*\n+\s*\[\[#|\]\]\[\[#").expect("valid adj regex")
-    });
-    let sep_re = SEP_RE.get_or_init(|| Regex::new(r"\s*§+\s*").expect("valid sep regex"));
-    let group_re = GROUP_RE.get_or_init(|| {
-        Regex::new(r"\[\[#[^|\[\]\r\n]+\|(?s:(.*?))\]\]").expect("valid prompt group regex")
-    });
-    let dup_comma = DUP_COMMA_RE.get_or_init(|| Regex::new(r",\s*,+").expect("valid comma regex"));
-    let dot_comma = DOT_COMMA_RE.get_or_init(|| Regex::new(r"\.\s*,").expect("valid dot regex"));
-
-    let mut out = adj_re.replace_all(text, "]], [[#").into_owned();
-    out = sep_re.replace_all(&out, ", ").into_owned();
-    loop {
-        let next = group_re.replace_all(&out, "$1").into_owned();
-        if next == out {
-            break;
-        }
-        out = next;
-    }
-    out = dup_comma.replace_all(&out, ", ").into_owned();
-    dot_comma.replace_all(&out, ".").into_owned()
-}
+use crate::contexts::generation::workbench_meta::{self, RawCharacter, WorkbenchPrompt};
 
 use crate::assets;
 use crate::contexts::agent::ai::agent::tools::read_image::prepare_image_bytes;
@@ -262,18 +233,17 @@ impl Tool for NovelAITool {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
 
-            let mut prompt = if let Some(p) = explicit_prompt {
-                strip_prompt_groups(p)
+            // 原始（含 `[[#分组|...]]`）提示词：显式入参优先，其次复用任务的 workbenchMeta / 顶层 prompt
+            let mut raw_prompt = if let Some(p) = explicit_prompt {
+                p.to_string()
             } else {
                 base_payload
                     .as_ref()
-                    .and_then(|b| b.get("prompt"))
-                    .and_then(Value::as_str)
-                    .map(|s| strip_prompt_groups(s.trim()))
+                    .and_then(|b| workbench_meta::raw_text_of(b, "prompt"))
                     .unwrap_or_default()
             };
 
-            if prompt.trim().is_empty() {
+            if workbench_meta::strip_prompt_groups(&raw_prompt).trim().is_empty() {
                 return Ok(ToolResult::error("NovelAI: 复用或传入的 `prompt` 为空"));
             }
 
@@ -290,7 +260,7 @@ impl Tool for NovelAITool {
                         .map(|n| format!("artist:{n}"))
                         .collect();
                     if !tags.is_empty() {
-                        prompt = format!("{}, {prompt}", tags.join(", "));
+                        raw_prompt = format!("{}, {raw_prompt}", tags.join(", "));
                     }
                 }
             }
@@ -468,58 +438,41 @@ impl Tool for NovelAITool {
                 .get("seed")
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let uc = if let Some(u) = invocation.input.get("uc").and_then(Value::as_str) {
-                strip_prompt_groups(u)
+            let raw_uc = if let Some(u) = invocation.input.get("uc").and_then(Value::as_str) {
+                u.to_string()
             } else if let Some(u) = base_payload
                 .as_ref()
-                .and_then(|b| b.get("uc"))
-                .and_then(Value::as_str)
+                .and_then(|b| workbench_meta::raw_text_of(b, "uc"))
             {
-                strip_prompt_groups(u)
+                u
             } else if let Some(u) = studio_form
                 .as_ref()
                 .and_then(|f| f.get("uc"))
                 .and_then(Value::as_str)
             {
-                strip_prompt_groups(u)
+                u.to_string()
             } else {
                 String::new()
             };
 
-            let raw_chars = invocation
+            let raw_chars: Vec<Value> = invocation
                 .input
                 .get("characters")
                 .and_then(Value::as_array)
-                .or_else(|| {
-                    base_payload
-                        .as_ref()
-                        .and_then(|b| b.get("characters"))
-                        .and_then(Value::as_array)
-                });
-
-            let characters: Vec<Value> = raw_chars
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|c| {
-                            let p = strip_prompt_groups(
-                                c.get("prompt").and_then(Value::as_str)?.trim(),
-                            );
-                            if p.trim().is_empty() {
-                                return None;
-                            }
-                            let cuc = strip_prompt_groups(
-                                c.get("uc").and_then(Value::as_str).unwrap_or(""),
-                            );
-                            Some(json!({
-                                "prompt": p,
-                                "uc": cuc,
-                                "x": c.get("x").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
-                                "y": c.get("y").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
-                            }))
-                        })
-                        .collect()
-                })
+                .cloned()
+                .or_else(|| base_payload.as_ref().and_then(workbench_meta::raw_characters_of))
                 .unwrap_or_default();
+
+            // 统一由 workbench_meta 模块生成：纯文本（发给 NAI）+ 原始分组（写回 PNG）
+            let mut wb_prompt = WorkbenchPrompt {
+                prompt: raw_prompt,
+                uc: raw_uc,
+                characters: raw_chars.iter().filter_map(RawCharacter::from_value).collect(),
+            };
+            wb_prompt.retain_valid_characters();
+            let prompt = wb_prompt.request_prompt();
+            let uc = wb_prompt.request_uc();
+            let characters: Vec<Value> = wb_prompt.request_characters();
 
             let mut payload = json!({
                 "source": "studio",
@@ -563,6 +516,7 @@ impl Tool for NovelAITool {
                     obj.insert("client".into(), json!({ "tabId": tid }));
                 }
             }
+            wb_prompt.attach_to(&mut payload);
 
             let mut job_ids: Vec<String> = Vec::with_capacity(n_samples as usize);
             for i in 0..n_samples {

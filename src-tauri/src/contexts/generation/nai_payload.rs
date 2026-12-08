@@ -461,8 +461,8 @@ pub fn build_payload(body: &Value) -> NaiRes<(Value, Value)> {
         "requestType": "generate",
         "straightAlpha": straight_alpha,
     });
-    if let Some(wb) = body.get("workbenchMeta").filter(|v| v.is_object()) {
-        meta["workbenchMeta"] = wb.clone();
+    if let Some(wb) = super::workbench_meta::get(body) {
+        meta[super::workbench_meta::FIELD] = wb.clone();
     }
     Ok((payload, meta))
 }
