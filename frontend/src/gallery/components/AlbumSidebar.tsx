@@ -35,6 +35,7 @@ export function AlbumSidebar() {
     moveDocTo,
     updateAlbumMetaById,
     exportCurrentFolder,
+    moveEntriesBatch,
   } = useCommands();
   const expandedAlbums = useSession((s) => s.expandedAlbums);
   const toggleAlbumExpanded = useSession((s) => s.toggleAlbumExpanded);
@@ -141,6 +142,25 @@ export function AlbumSidebar() {
     e.stopPropagation();
     setDropTargetId(null);
     if (isSingleArtistAlbum(target)) return;
+    const rawEntries = e.dataTransfer.getData("application/x-wb-entries");
+    if (rawEntries) {
+      try {
+        const b = JSON.parse(rawEntries) as {
+          albumIds: string[];
+          docIds: string[];
+          itemIds: string[];
+          from?: string;
+        };
+        await moveEntriesBatch(
+          { albumIds: b.albumIds || [], docIds: b.docIds || [], itemIds: b.itemIds || [] },
+          target.id,
+          b.from,
+        );
+        return;
+      } catch {
+        // fall through to legacy payloads
+      }
+    }
     const rawBatch = e.dataTransfer.getData("application/x-wb-artworks");
     if (rawBatch) {
       try {

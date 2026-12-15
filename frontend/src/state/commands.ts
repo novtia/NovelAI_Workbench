@@ -292,6 +292,98 @@ export function useCommands() {
     pushToast(`已删除 ${itemIds.length} 张图片`);
   }
 
+  type EntryBatch = { albumIds: string[]; docIds: string[]; itemIds: string[] };
+
+  /** 文件管理器式混合删除：目录 / 文档 / 图片一次确认。 */
+  async function deleteEntriesBatch(batch: EntryBatch) {
+    const { albumId, albums } = read();
+    const albumIds = batch.albumIds.filter((id) => {
+      const a = albums.find((x) => x.id === id);
+      return a && !isSingleArtistAlbum(a);
+    });
+    const { docIds, itemIds } = batch;
+    const total = albumIds.length + docIds.length + itemIds.length;
+    if (!total) return;
+    const bits = [
+      albumIds.length ? `${albumIds.length} 个目录（含其中全部内容）` : "",
+      docIds.length ? `${docIds.length} 份文档` : "",
+      itemIds.length ? `${itemIds.length} 张图片` : "",
+    ].filter(Boolean);
+    if (!(await confirmDialog(`删除选中的 ${bits.join("、")}？会同时删除本地文件，无法恢复。`, { title: "删除", confirmText: "删除" }))) return;
+    let failed = 0;
+    for (const id of itemIds) {
+      try { await galleryApi.deleteItem(id); } catch { failed += 1; }
+    }
+    for (const id of docIds) {
+      try { await galleryApi.deleteDoc(id); } catch { failed += 1; }
+    }
+    for (const id of albumIds) {
+      try { await galleryApi.deleteAlbum(id); } catch { failed += 1; }
+    }
+    const s = useSession.getState();
+    s.clearSelectedItems();
+    if (s.openId && itemIds.includes(s.openId)) s.setOpenId(null);
+    if (s.openDocId && docIds.includes(s.openDocId)) s.setOpenDocId(null);
+    await refresh(albumId);
+    pushToast(failed ? `已删除 ${total - failed} 项，${failed} 项失败` : `已删除 ${total} 项`, failed ? "warn" : "ok");
+  }
+
+  /** 文件管理器式混合移动（拖拽 / 剪切粘贴 / 移动到）。 */
+  async function moveEntriesBatch(batch: EntryBatch, targetAlbumId: string, fromAlbumId?: string) {
+    const { albums } = read();
+    const from = fromAlbumId || useSession.getState().albumId;
+    const target = albums.find((a) => a.id === targetAlbumId);
+    if (!target) return;
+    let moved = 0;
+    let skipped = 0;
+    for (const id of batch.albumIds) {
+      const a = albums.find((x) => x.id === id);
+      if (
+        !a ||
+        isSingleArtistAlbum(a) ||
+        (a.parentId || "") === targetAlbumId ||
+        isDescendantOrSelf(albums, targetAlbumId, id) ||
+        isComicProjectAlbum(a)
+      ) {
+        skipped += 1;
+        continue;
+      }
+      try { await galleryApi.moveAlbum(id, targetAlbumId); moved += 1; } catch { skipped += 1; }
+    }
+    for (const id of batch.docIds) {
+      try { await galleryApi.moveDoc(id, targetAlbumId); moved += 1; } catch { skipped += 1; }
+    }
+    if (batch.itemIds.length && targetAlbumId !== from) {
+      for (const id of batch.itemIds) {
+        try { await galleryApi.moveItem(id, targetAlbumId); moved += 1; } catch { skipped += 1; }
+      }
+    } else {
+      skipped += batch.itemIds.length;
+    }
+    const s = useSession.getState();
+    s.clearSelectedItems();
+    if (s.openId && batch.itemIds.includes(s.openId)) s.setOpenId(null);
+    if (s.openDocId && batch.docIds.includes(s.openDocId)) s.setOpenDocId(null);
+    if (moved) s.setAlbumExpanded(targetAlbumId, true);
+    await refresh(from, targetAlbumId);
+    pushToast(
+      skipped ? `已移动 ${moved} 项到「${target.name}」，${skipped} 项跳过` : `已移动 ${moved} 项到「${target.name}」`,
+      moved ? "ok" : "warn",
+    );
+  }
+
+  async function renameAlbumById(id: string, name: string) {
+    const clean = name.trim();
+    if (!clean) return;
+    try {
+      await galleryApi.renameAlbum(id, clean);
+      await refresh(id);
+      pushToast("已重命名", "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "重命名失败", "warn");
+    }
+  }
+
   async function renameItemById(id: string, name: string, albumId?: string) {
     const clean = name.trim();
     if (!clean) return;
@@ -401,7 +493,7 @@ export function useCommands() {
         await refresh();
         session.setAlbumExpanded(created.id, true);
         session.setAlbumId(created.id);
-        session.setLayoutMode("icons");
+        session.setLayoutMode("files");
         pushToast("已创建漫画项目", "ok");
         return;
       } else if (dialog.mode === "createSubfolder" && dialog.parentId) {
@@ -447,6 +539,9 @@ export function useCommands() {
     moveItemsBatch,
     deleteOpenItem,
     deleteItemsBatch,
+    deleteEntriesBatch,
+    moveEntriesBatch,
+    renameAlbumById,
     renameItemById,
     reorderAlbumItems,
     clearCurrentAlbum,

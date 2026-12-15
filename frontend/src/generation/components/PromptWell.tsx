@@ -1,6 +1,7 @@
 import {
   memo,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -12,9 +13,22 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  ClipboardPaste,
+  Copy,
+  FolderPlus,
+  Pencil,
+  Redo2,
+  Scissors,
+  TextSelect,
+  Undo2,
+  Ungroup,
+} from "lucide-react";
+import {
   applySuggestionText,
+  copyText,
   filterArtistNames,
   formatWeight,
+  insertGroupAt,
   parseWeightInput,
   PROMPT_GROUP_PRESETS,
   stepWeight,
@@ -29,6 +43,7 @@ import {
 } from "@/data";
 import { useSettings } from "@/state/settingsStore";
 import { armArtistLibrary, useArtistHover, useArtistLibrary, useArtistPreviews } from "@/ui/ArtistHover";
+import { useContextMenu, useContextMenuStore, useRegisterMenu, type MenuEntry } from "@/ui/contextMenu";
 import {
   buildEditor,
   caretAfterRender,
@@ -60,13 +75,12 @@ import {
 } from "@/ui/promptDom";
 
 type Suggest = { items: string[]; index: number; left: number; top?: number; bottom?: number };
-type GroupMenu = {
-  x: number;
-  y: number;
+type PromptMenuCtx = {
   selection: { start: number; end: number } | null;
-  groupEl: HTMLElement | null;
+  selectedText: string;
+  caret: number | null;
+  hitGroup: HTMLElement | null;
   groupTitle: string;
-  mode: "create" | "rename";
 };
 type Snap = { v: string; c: number };
 
@@ -109,10 +123,7 @@ export function PromptWell({
   const [sug, setSug] = useState<Suggest | null>(null);
   const sugRef = useRef(sug);
   sugRef.current = sug;
-  const [groupMenu, setGroupMenu] = useState<GroupMenu | null>(null);
-  const [groupInput, setGroupInput] = useState("");
-  const menuRef = useRef<HTMLDivElement>(null);
-  const menuInputRef = useRef<HTMLInputElement>(null);
+  const menuScope = `prompt.editor:${useId()}`;
 
   const el = () => rootRef.current!;
 
@@ -499,48 +510,64 @@ export function PromptWell({
       if (gEl) applyUngroup(gEl);
       return;
     }
+    const insertBtn = t.closest<HTMLElement>("button.pg-sep-btn");
+    if (insertBtn && !lockedRef.current) {
+      const sepEl = insertBtn.closest<HTMLElement>(".pg-sep");
+      if (sepEl) openInsertGroupMenu(sepEl, insertBtn);
+      return;
+    }
   }
 
-  useEffect(() => {
-    if (!groupMenu) return;
-    window.setTimeout(() => menuInputRef.current?.focus(), 0);
-    const onDocDown = (ev: globalThis.MouseEvent) => {
-      if (menuRef.current?.contains(ev.target as Node)) return;
-      setGroupMenu(null);
-    };
-    const onKey = (ev: globalThis.KeyboardEvent) => {
-      if (ev.key === "Escape") setGroupMenu(null);
-    };
-    document.addEventListener("mousedown", onDocDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [groupMenu]);
+  function openInsertGroupMenu(sepEl: HTMLElement, anchorEl: HTMLElement) {
+    const root = el();
+    if (!root.contains(sepEl)) return;
+    const start = offsetBeforeNode(root, sepEl);
+    const end = offsetAfterNode(root, sepEl);
+    const rect = anchorEl.getBoundingClientRect();
+    setSug(null);
+    useContextMenuStore.getState().openMenu(rect.left, rect.bottom + 4, [
+      {
+        input: true,
+        id: "insert-custom",
+        placeholder: "输入分组名（如：画师串）",
+        submitLabel: "添加",
+        autoFocus: true,
+        onSubmit: (name) => applyInsertGroup(name, { start, end }),
+      },
+      { separator: true },
+      ...PROMPT_GROUP_PRESETS.map((preset) => ({
+        id: `insert-${preset}`,
+        label: preset,
+        onSelect: () => applyInsertGroup(preset, { start, end }),
+      })),
+    ]);
+  }
 
-  function applyNewGroup(name: string) {
-    const sel = groupMenu?.selection;
-    if (!sel) return;
+  function applyInsertGroup(name: string, sel: { start: number; end: number }) {
     const s = serializeNode(el());
-    const next = wrapRangeWithGroup(s, sel.start, sel.end, name);
-    setGroupMenu(null);
+    const next = insertGroupAt(s, sel.start, sel.end, name);
     if (next.text === s) return;
     el().focus({ preventScroll: true });
     rebuild(next.text, next.caret);
     emit(false);
   }
 
-  function applyRenameGroup(name: string) {
-    const gEl = groupMenu?.groupEl;
-    setGroupMenu(null);
+  function applyNewGroup(name: string, sel: { start: number; end: number }) {
+    const s = serializeNode(el());
+    const next = wrapRangeWithGroup(s, sel.start, sel.end, name);
+    if (next.text === s) return;
+    el().focus({ preventScroll: true });
+    rebuild(next.text, next.caret);
+    emit(false);
+  }
+
+  function applyRenameGroup(name: string, gEl: HTMLElement | null) {
     if (!gEl || !el().contains(gEl)) return;
     renameGroupEl(gEl, name);
     emit(false);
   }
 
   function applyUngroup(gEl: HTMLElement | null) {
-    setGroupMenu(null);
     if (!gEl || !el().contains(gEl)) return;
     const at = offsetBeforeNode(el(), gEl);
     unwrapGroupEl(gEl);
@@ -548,33 +575,212 @@ export function PromptWell({
     if (document.activeElement === el()) setCaretOffset(el(), at);
   }
 
-  function onContextMenu(e: MouseEvent<HTMLDivElement>) {
-    if (lockedRef.current) return;
-    const root = el();
-    const sel = getSelectionRangeOffsets(root);
-    const hitGroup = groupOf(root, e.target as Node);
-    if (!sel && !hitGroup) return;
-    e.preventDefault();
+  function cutSelectionRange(ctx: PromptMenuCtx) {
+    if (!ctx.selection || !ctx.selectedText) return;
+    void copyText(ctx.selectedText);
+    const s = serializeNode(el());
+    const start = Math.max(0, Math.min(ctx.selection.start, s.length));
+    const end = Math.max(start, Math.min(ctx.selection.end, s.length));
+    const next = s.slice(0, start) + s.slice(end);
+    el().focus({ preventScroll: true });
+    rebuild(next, start);
+    emit(false);
     setSug(null);
-    const menuW = 248;
-    const menuH = 210;
-    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
-    const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
-    const title = hitGroup ? groupName(hitGroup) : "";
-    setGroupInput(sel ? "" : title);
-    setGroupMenu({
-      x,
-      y,
-      selection: sel,
-      groupEl: hitGroup,
-      groupTitle: title,
-      mode: sel ? "create" : "rename",
-    });
   }
 
+  async function pasteAtContext(ctx: PromptMenuCtx) {
+    if (lockedRef.current) return;
+    let clip = "";
+    try {
+      clip = await navigator.clipboard.readText();
+    } catch {
+      return;
+    }
+    const text = clip.replace(/\r\n?/g, "\n");
+    if (!text) return;
+    const s = serializeNode(el());
+    const start = ctx.selection
+      ? Math.max(0, Math.min(ctx.selection.start, s.length))
+      : ctx.caret != null
+        ? Math.max(0, Math.min(ctx.caret, s.length))
+        : s.length;
+    const end = ctx.selection ? Math.max(start, Math.min(ctx.selection.end, s.length)) : start;
+    const next = s.slice(0, start) + text + s.slice(end);
+    el().focus({ preventScroll: true });
+    rebuild(next, start + text.length);
+    emit(false);
+    setSug(null);
+  }
+
+  function selectAllContent() {
+    const root = el();
+    root.focus({ preventScroll: true });
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  const openEditorContextMenu = useContextMenu<PromptMenuCtx>(menuScope, (e) => {
+    const root = el();
+    setSug(null);
+    const selection = getSelectionRangeOffsets(root);
+    const selectedText = selection ? serializeSelection(root) : "";
+    const caret = getCaretOffset(root);
+    const hitGroup = groupOf(root, e.target as Node);
+    return {
+      selection,
+      selectedText,
+      caret,
+      hitGroup,
+      groupTitle: hitGroup ? groupName(hitGroup) : "",
+    };
+  });
+
+  useRegisterMenu<PromptMenuCtx>(menuScope, {
+    id: "prompt.edit",
+    group: 1,
+    order: 0,
+    build: (ctx) => {
+      const ro = lockedRef.current;
+      const hasText = serializeNode(el()).length > 0;
+      return [
+        {
+          id: "cut",
+          label: "剪切",
+          icon: <Scissors size={14} />,
+          hint: "Ctrl+X",
+          disabled: ro || !ctx.selection,
+          onSelect: () => cutSelectionRange(ctx),
+        },
+        {
+          id: "copy",
+          label: "复制",
+          icon: <Copy size={14} />,
+          hint: "Ctrl+C",
+          disabled: !ctx.selectedText,
+          onSelect: () => void copyText(ctx.selectedText),
+        },
+        {
+          id: "paste",
+          label: "粘贴",
+          icon: <ClipboardPaste size={14} />,
+          hint: "Ctrl+V",
+          disabled: ro,
+          onSelect: () => void pasteAtContext(ctx),
+        },
+        {
+          id: "select-all",
+          label: "全选",
+          icon: <TextSelect size={14} />,
+          hint: "Ctrl+A",
+          disabled: !hasText,
+          onSelect: () => selectAllContent(),
+        },
+      ];
+    },
+  });
+
+  useRegisterMenu<PromptMenuCtx>(menuScope, {
+    id: "prompt.history",
+    group: 2,
+    order: 0,
+    build: () => {
+      if (lockedRef.current) return null;
+      const h = hist.current;
+      return [
+        {
+          id: "undo",
+          label: "撤销",
+          icon: <Undo2 size={14} />,
+          hint: "Ctrl+Z",
+          disabled: h.idx <= 0,
+          onSelect: () => undo(),
+        },
+        {
+          id: "redo",
+          label: "重做",
+          icon: <Redo2 size={14} />,
+          hint: "Ctrl+Y",
+          disabled: h.idx >= h.stack.length - 1,
+          onSelect: () => redo(),
+        },
+      ];
+    },
+  });
+
+  useRegisterMenu<PromptMenuCtx>(menuScope, {
+    id: "prompt.group",
+    group: 3,
+    order: 0,
+    build: (ctx) => {
+      if (lockedRef.current) return null;
+      const items: MenuEntry[] = [];
+      if (ctx.selection) {
+        const sel = ctx.selection;
+        items.push({
+          id: "wrap-group",
+          label: "设为分组",
+          icon: <FolderPlus size={14} />,
+          children: [
+            {
+              input: true,
+              id: "wrap-custom",
+              placeholder: "自定义分组名…",
+              submitLabel: "确定",
+              onSubmit: (name) => applyNewGroup(name, sel),
+            },
+            { separator: true },
+            ...PROMPT_GROUP_PRESETS.map((preset) => ({
+              id: `wrap-${preset}`,
+              label: preset,
+              onSelect: () => applyNewGroup(preset, sel),
+            })),
+          ],
+        });
+      }
+      if (ctx.hitGroup) {
+        const hitGroup = ctx.hitGroup;
+        items.push(
+          {
+            id: "rename-group",
+            label: `重命名分组「${ctx.groupTitle}」`,
+            icon: <Pencil size={14} />,
+            children: [
+              {
+                input: true,
+                id: "rename-custom",
+                placeholder: "输入新分组名…",
+                defaultValue: ctx.groupTitle,
+                submitLabel: "确定",
+                onSubmit: (name) => applyRenameGroup(name, hitGroup),
+              },
+              { separator: true },
+              ...PROMPT_GROUP_PRESETS.map((preset) => ({
+                id: `rename-${preset}`,
+                label: preset,
+                onSelect: () => applyRenameGroup(preset, hitGroup),
+              })),
+            ],
+          },
+          {
+            id: "ungroup",
+            label: `取消分组「${ctx.groupTitle}」`,
+            icon: <Ungroup size={14} />,
+            danger: true,
+            onSelect: () => applyUngroup(hitGroup),
+          },
+        );
+      }
+      return items.length ? items : null;
+    },
+  });
+
   function onMouseDown(e: MouseEvent<HTMLDivElement>) {
-    // 点加减或取消分组按钮不能抢走编辑器的焦点和光标。
-    if ((e.target as HTMLElement).closest("button.ac-btn, button.ac-del, .ac-name, button.pg-ungroup")) e.preventDefault();
+    // 点加减、取消分组或插入分组按钮不能抢走编辑器的焦点和光标。
+    if ((e.target as HTMLElement).closest("button.ac-btn, button.ac-del, .ac-name, button.pg-ungroup, .pg-sep")) e.preventDefault();
     else setSug(null);
   }
 
@@ -653,7 +859,7 @@ export function PromptWell({
         onInput={onInput}
         onKeyDown={onKeyDown}
         onClick={onClick}
-        onContextMenu={onContextMenu}
+        onContextMenu={openEditorContextMenu}
         onMouseDown={onMouseDown}
         onFocus={onFocus}
         onMouseUp={onMouseUp}
@@ -702,68 +908,6 @@ export function PromptWell({
             <div className="as-pic" style={{ width: PIC_W }}>
               {pic ? <img key={pic.thumbUrl} src={pic.thumbUrl} alt="" /> : <span>暂无测试图</span>}
             </div>
-          </div>,
-          document.body,
-        )}
-      {groupMenu &&
-        createPortal(
-          <div
-            ref={menuRef}
-            className="pg-ctx"
-            role="menu"
-            style={{ left: groupMenu.x, top: groupMenu.y }}
-          >
-            <div className="pg-ctx-title">
-              {groupMenu.mode === "create" ? "将选中提示词设为分组" : `编辑分组「${groupMenu.groupTitle}」`}
-            </div>
-            <form
-              className="pg-ctx-form"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                const name = groupInput.trim();
-                if (!name) return;
-                if (groupMenu.mode === "create") applyNewGroup(name);
-                else applyRenameGroup(name);
-              }}
-            >
-              <input
-                ref={menuInputRef}
-                type="text"
-                className="pg-ctx-input"
-                placeholder={groupMenu.mode === "create" ? "输入分组名（如：画师串）" : "输入新分组名"}
-                value={groupInput}
-                onChange={(ev) => setGroupInput(ev.target.value)}
-              />
-              <button type="submit" className="pg-ctx-ok" disabled={!groupInput.trim()}>
-                确定
-              </button>
-            </form>
-            <div className="pg-ctx-presets">
-              {PROMPT_GROUP_PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  className="pg-ctx-chip"
-                  onClick={() => {
-                    if (groupMenu.mode === "create") applyNewGroup(preset);
-                    else applyRenameGroup(preset);
-                  }}
-                >
-                  {preset}
-                </button>
-              ))}
-            </div>
-            {groupMenu.groupEl ? (
-              <div className="pg-ctx-foot">
-                <button
-                  type="button"
-                  className="pg-ctx-danger"
-                  onClick={() => applyUngroup(groupMenu.groupEl)}
-                >
-                  取消「{groupMenu.groupTitle}」分组
-                </button>
-              </div>
-            ) : null}
           </div>,
           document.body,
         )}

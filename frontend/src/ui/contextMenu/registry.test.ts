@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { childrenOf, isSeparator, registerMenu, resetMenus, resolveMenu, tidy, type MenuEntry } from "./registry";
+import { childrenOf, isInputEntry, isSeparator, registerMenu, resetMenus, resolveMenu, tidy, type MenuEntry } from "./registry";
 
-const labels = (entries: MenuEntry[]) => entries.map((e) => (isSeparator(e) ? "-" : e.label));
+const labels = (entries: MenuEntry[]) =>
+  entries.map((e) => (isSeparator(e) ? "-" : isInputEntry(e) ? `[input:${e.placeholder ?? ""}]` : e.label));
 
 describe("context menu registry", () => {
   beforeEach(resetMenus);
@@ -49,7 +50,7 @@ describe("context menu registry", () => {
     registerMenu("s", { id: "save", build: () => [{ label: "保存", children: lazy }] });
     const [item] = resolveMenu("s", null);
     expect(lazy).not.toHaveBeenCalled();
-    if (isSeparator(item)) throw new Error("expected item");
+    if (isSeparator(item) || isInputEntry(item)) throw new Error("expected item");
     expect(labels(childrenOf(item))).toEqual(["收藏夹 1", "-", "收藏夹 2"]);
     expect(lazy).toHaveBeenCalledTimes(1);
     expect(childrenOf({ label: "plain" })).toEqual([]);

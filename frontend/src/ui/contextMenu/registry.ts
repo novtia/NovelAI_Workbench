@@ -15,10 +15,23 @@ export type MenuItem = {
 };
 
 export type MenuSeparator = { separator: true };
-export type MenuEntry = MenuItem | MenuSeparator;
+export type MenuInput = {
+  input: true;
+  id?: string;
+  placeholder?: string;
+  defaultValue?: string;
+  submitLabel?: string;
+  autoFocus?: boolean;
+  onSubmit: (value: string) => void;
+};
+export type MenuEntry = MenuItem | MenuSeparator | MenuInput;
 
 export function isSeparator(entry: MenuEntry): entry is MenuSeparator {
   return "separator" in entry && entry.separator === true;
+}
+
+export function isInputEntry(entry: MenuEntry): entry is MenuInput {
+  return "input" in entry && entry.input === true;
 }
 
 /**
@@ -31,7 +44,7 @@ export type MenuDef<C = unknown> = {
   group?: number;
   order?: number;
   /** 返回 null 或空数组表示这次不显示。 */
-  build: (ctx: C) => MenuItem[] | null | undefined;
+  build: (ctx: C) => MenuEntry[] | null | undefined;
 };
 
 type Stored = { def: MenuDef<any>; seq: number };

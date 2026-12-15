@@ -241,6 +241,7 @@ pub enum MidTurnUpdateReason {
     StageTransition,
     SkillMount,
     Guardrail,
+    ImageReview,
 }
 
 /// A mid-conversation system-level update mapped to Gemini Interactions API's

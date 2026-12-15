@@ -8,9 +8,18 @@
 use std::collections::HashSet;
 
 use crate::contexts::agent::ai::agent::config::prompts::{
-    stage_prompt_prompt_and_gen, stage_prompt_typeset, stage_prompt_visual_repair,
-    BubblePromptMode,
+    image_review_reminder, stage_prompt_prompt_and_gen, stage_prompt_typeset,
+    stage_prompt_visual_repair, BubblePromptMode,
 };
+
+/// 产出新画面的工具：成功执行后每轮都插入验图提醒。
+const IMAGE_PRODUCING_TOOLS: &[&str] = &[
+    "NovelAI",
+    "NovelAIInpaint",
+    "ImageOverlay",
+    "image_liquify",
+    "color_block_paint",
+];
 use crate::contexts::agent::ai::chat::{MidTurnSystemUpdate, MidTurnUpdateReason, ToolDefinition};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,9 +60,37 @@ impl StageController {
 
     /// Observe tools executed in the just-completed round and emit a stage
     /// transition `MidTurnSystemUpdate` if a new phase has been entered.
+    /// Whenever an image-producing tool succeeded this round, an image review
+    /// reminder is appended (or emitted on its own when no transition fires).
     pub fn observe_round(
         &mut self,
         executed_tools: &[(&str, bool)], // (tool_name, is_error)
+    ) -> Option<MidTurnSystemUpdate> {
+        let produced_image = executed_tools
+            .iter()
+            .any(|&(name, is_error)| !is_error && IMAGE_PRODUCING_TOOLS.contains(&name));
+        let stage_update = self.observe_stage(executed_tools);
+        if !produced_image {
+            return stage_update;
+        }
+        match stage_update {
+            Some(mut upd) => {
+                upd.text.push_str("\n\n");
+                upd.text.push_str(image_review_reminder());
+                Some(upd)
+            }
+            None => Some(MidTurnSystemUpdate {
+                text: image_review_reminder().to_string(),
+                added_tools: Vec::new(),
+                removed_tool_names: Vec::new(),
+                reason: MidTurnUpdateReason::ImageReview,
+            }),
+        }
+    }
+
+    fn observe_stage(
+        &mut self,
+        executed_tools: &[(&str, bool)],
     ) -> Option<MidTurnSystemUpdate> {
         let mut target: Option<CreativeStage> = None;
 
@@ -70,7 +107,7 @@ impl StageController {
                         target = Some(CreativeStage::VisualRepair);
                     }
                 }
-                "NovelAIInpaint" | "ImageOverlay" => {
+                "NovelAIInpaint" | "ImageOverlay" | "image_liquify" | "color_block_paint" => {
                     if target != Some(CreativeStage::Typeset) {
                         target = Some(CreativeStage::VisualRepair);
                     }
@@ -164,6 +201,17 @@ mod tests {
             .observe_round(&[("NovelAI", false)])
             .expect("should enter VisualRepair");
         assert!(u2.text.contains("visual_repair"));
+        assert!(u2.text.contains("image_review_reminder"));
+
+        // Every further generation re-injects the review reminder.
+        let r1 = sc
+            .observe_round(&[("NovelAI", false)])
+            .expect("should remind after every generation");
+        assert_eq!(r1.reason, MidTurnUpdateReason::ImageReview);
+        assert!(r1.text.contains("5 根手指"));
+        assert!(sc.observe_round(&[("NovelAIInpaint", false)]).is_some());
+        // Failed generations do not trigger it.
+        assert!(sc.observe_round(&[("NovelAI", true)]).is_none());
 
         let u3 = sc
             .observe_round(&[("ComicTypeset", false)])

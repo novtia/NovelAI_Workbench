@@ -48,7 +48,7 @@ export function useCollection() {
 
   const isComicContext = useMemo(() => isInsideComicProject(albums, albumId), [albums, albumId]);
   const projectRoot = useMemo(() => findProjectRoot(albums, albumId), [albums, albumId]);
-  const itemSort = isComicContext || layoutMode === "icons" || layoutMode === "reader" ? "manual" : undefined;
+  const itemSort = isComicContext || layoutMode === "files" || layoutMode === "reader" ? "manual" : undefined;
 
   // items 恒为当前收藏夹（默认集）的图，决定画师的顺序、位置、数量；
   // 选了测试集时，测试集里的图放在 skinItems，只作为「皮肤」按画师覆盖，不改变布局。

@@ -5,14 +5,13 @@ import {
   ChevronRight,
   Download,
   FilePlus,
-  FolderKanban,
+  FolderOpen,
   FolderPlus,
-  LayoutGrid,
   MessageSquareText,
 } from "lucide-react";
 import { isComicProjectAlbum, isSingleArtistAlbum } from "@/data";
 import type { GalleryIconSize } from "@/data/types";
-import { useCommands, useCollection, useSession, useSettings, useSettingsStore } from "@/state";
+import { useCommands, useCollection, useSession } from "@/state";
 import { openBubbleEditorInGallery, useBubbleEditorStore } from "@/state/bubbleEditorStore";
 import { IconPlus } from "@/generation/components/icons";
 
@@ -36,17 +35,14 @@ export function GalleryToolbar() {
     layoutMode,
     query,
   } = useCollection();
-  const compact = useSettings((s) => s.gallery.density === "compact");
   const setQuery = useSession((s) => s.setQuery);
   const setLayoutMode = useSession((s) => s.setLayoutMode);
   const bubbleEditorOpen = useBubbleEditorStore((s) => s.open);
   const closeBubbleEditor = useBubbleEditorStore((s) => s.close);
   const iconSize = useSession((s) => s.iconSize);
   const setIconSize = useSession((s) => s.setIconSize);
-  const setSetting = useSettingsStore((s) => s.set);
   const openCreateSubfolderDialog = useSession((s) => s.openCreateSubfolderDialog);
   const openCreateDocDialog = useSession((s) => s.openCreateDocDialog);
-  const toggleCompact = () => setSetting("gallery", "density", compact ? "comfortable" : "compact");
   const { pickFiles, clearCurrentAlbum, selectAlbum, exportCurrentFolder, reorderAlbumItems } = useCommands();
 
   const sortByNaturalName = () => {
@@ -146,25 +142,14 @@ export function GalleryToolbar() {
         <div className="wb-seg" role="group" aria-label="视图模式">
           <button
             type="button"
-            className={!bubbleEditorOpen && layoutMode === "grid" ? "active" : ""}
-            title="画廊网格视图"
+            className={!bubbleEditorOpen && layoutMode === "files" ? "active" : ""}
+            title="文件显示（支持超大/大/中/小切换与拖拽排序）"
             onClick={() => {
               closeBubbleEditor();
-              setLayoutMode("grid");
+              setLayoutMode("files");
             }}
           >
-            <LayoutGrid size={13} /> 网格
-          </button>
-          <button
-            type="button"
-            className={!bubbleEditorOpen && layoutMode === "icons" ? "active" : ""}
-            title="文件管理器图标视图（支持超大/大/中/小图标切换与拖拽排序）"
-            onClick={() => {
-              closeBubbleEditor();
-              setLayoutMode("icons");
-            }}
-          >
-            <FolderKanban size={13} /> 图标
+            <FolderOpen size={13} /> 文件
           </button>
           <button
             type="button"
@@ -187,7 +172,7 @@ export function GalleryToolbar() {
           </button>
         </div>
 
-        {!bubbleEditorOpen && layoutMode === "icons" && (
+        {!bubbleEditorOpen && layoutMode === "files" && (
           <div className="wb-seg wb-size-seg" role="group" aria-label="图标大小">
             {ICON_SIZE_OPTIONS.map((opt) => (
               <button
@@ -204,12 +189,6 @@ export function GalleryToolbar() {
         )}
 
         <div className="wb-toolbar-actions">
-          {layoutMode === "grid" && (
-            <button className="btn" type="button" title="切换画廊密度" onClick={toggleCompact}>
-              {compact ? "舒适" : "紧凑"}
-            </button>
-          )}
-
           {!single && albumId && (
             <>
               <button

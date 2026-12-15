@@ -25,6 +25,7 @@ export {
   isTestSetAlbum,
   TEST_SET_ID_PREFIX,
   singleArtistImportError,
+  singleArtistName,
   splitArtistTokens,
   uniqueArtistKeys,
 } from "./singleArtist";
@@ -59,6 +60,7 @@ export {
   extractArtistGroup,
   formatPromptGroup,
   groupColorIndex,
+  insertGroupAt,
   parsePromptGroups,
   sanitizeGroupName,
   stripPromptGroups,

@@ -414,19 +414,16 @@ impl GalleryService {
     fn attach_style_profile(
         item: &mut Value,
         profiles: &HashMap<String, (Vec<String>, String)>,
+        allow_single_artist_profile: bool,
     ) {
-        let first_artist = item
-            .get("artists")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let key = tag_key(first_artist);
-        if !key.is_empty() {
-            if let Some((tags, note)) = profiles.get(&key) {
-                item["styleTags"] = json!(tags);
-                item["styleNote"] = json!(note);
-                return;
+        if allow_single_artist_profile {
+            let keys = unique_artist_keys(item.get("artists").unwrap_or(&Value::Null));
+            if keys.len() == 1 {
+                if let Some((tags, note)) = profiles.get(&keys[0]) {
+                    item["styleTags"] = json!(tags);
+                    item["styleNote"] = json!(note);
+                    return;
+                }
             }
         }
         item["styleTags"] = json!([]);
@@ -913,8 +910,14 @@ impl GalleryService {
             "manual" => " ORDER BY sort_order ASC, added_at ASC, id ASC",
             _ => " ORDER BY added_at DESC, id DESC",
         });
+        let allow_style_profile =
+            is_single_artist_album(album.as_ref()) || is_test_set_album(album.as_ref());
         let conn = self.k.store.connect()?;
-        let profiles = Self::load_profile_map(&conn)?;
+        let profiles = if allow_style_profile {
+            Self::load_profile_map(&conn)?
+        } else {
+            HashMap::new()
+        };
         let mut out = Vec::new();
         if let Some(limit) = limit {
             sql.push_str(" LIMIT ?2 OFFSET ?3");
@@ -924,7 +927,7 @@ impl GalleryService {
             for r in rows {
                 let mut item = r?;
                 Self::hydrate_item_params(&conn, &mut item);
-                Self::attach_style_profile(&mut item, &profiles);
+                Self::attach_style_profile(&mut item, &profiles, allow_style_profile);
                 out.push(item);
             }
         } else {
@@ -933,7 +936,7 @@ impl GalleryService {
             for r in rows {
                 let mut item = r?;
                 Self::hydrate_item_params(&conn, &mut item);
-                Self::attach_style_profile(&mut item, &profiles);
+                Self::attach_style_profile(&mut item, &profiles, allow_style_profile);
                 out.push(item);
             }
         }
@@ -980,8 +983,20 @@ impl GalleryService {
                     return Ok(None);
                 }
                 Self::hydrate_item_params(&conn, &mut item);
-                let profiles = Self::load_profile_map(&conn)?;
-                Self::attach_style_profile(&mut item, &profiles);
+                let album_id = item["albumId"].as_str().unwrap_or("");
+                let album = if album_id.is_empty() {
+                    None
+                } else {
+                    self.get_album(album_id).ok().flatten()
+                };
+                let allow_style_profile =
+                    is_single_artist_album(album.as_ref()) || is_test_set_album(album.as_ref());
+                let profiles = if allow_style_profile {
+                    Self::load_profile_map(&conn)?
+                } else {
+                    HashMap::new()
+                };
+                Self::attach_style_profile(&mut item, &profiles, allow_style_profile);
                 Ok(Some(item))
             }
             None => Ok(None),

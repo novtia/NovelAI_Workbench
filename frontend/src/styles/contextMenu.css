@@ -21,3 +21,14 @@
 .ctx-item.danger:hover:not(:disabled) .ctx-hint, .ctx-item.danger.on:not(:disabled) .ctx-hint { color: rgba(255, 255, 255, .8); }
 .ctx-arrow { width: 14px; height: 14px; flex: none; color: var(--ink-4); }
 .ctx-sep { height: 1px; margin: 5px 4px; background: var(--line); }
+.ctx-input-row { display: flex; align-items: center; gap: 5px; padding: 4px 4px 2px; }
+.ctx-input {
+  flex: 1; min-width: 0; height: 28px; padding: 0 8px; font-size: 12px;
+  border: 1px solid var(--line-2); border-radius: 2px; background: var(--paper); color: var(--ink);
+}
+.ctx-input:focus { outline: none; border-color: var(--zhu); }
+.ctx-input-ok {
+  flex: none; height: 28px; padding: 0 10px; font-size: 12px; border-radius: 2px;
+  border: 1px solid var(--zhu); background: var(--zhu); color: var(--paper-3, #fff); cursor: pointer;
+}
+.ctx-input-ok:disabled { opacity: .45; cursor: not-allowed; }

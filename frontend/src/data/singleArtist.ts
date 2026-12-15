@@ -1,4 +1,4 @@
-import { tagKey } from "./hashKey";
+import { stripArtist, tagKey } from "./hashKey";
 import type { Album, Artwork } from "./types";
 
 export const SINGLE_ARTIST_ALBUM_ID = "single-artist";
@@ -44,6 +44,16 @@ export function uniqueArtistKeys(artists: unknown) {
 
 export function singleArtistImportError(artists: unknown) {
   return uniqueArtistKeys(artists).length === 1 ? null : SINGLE_ARTIST_IMPORT_ERROR;
+}
+
+/** 检测图片是否为单画师；仅当去重后恰有 1 位画师时返回规范化画师名，否则返回 null。 */
+export function singleArtistName(artists: unknown): string | null {
+  if (!Array.isArray(artists)) return null;
+  const keys = uniqueArtistKeys(artists);
+  if (keys.length !== 1) return null;
+  const match = artists.find((raw) => tagKey(String(raw || "")) === keys[0]);
+  const name = stripArtist(String(match || "")).trim();
+  return name || null;
 }
 
 export function splitSingleArtistSections(items: Artwork[]): ArtistSections {

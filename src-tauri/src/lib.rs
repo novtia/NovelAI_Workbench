@@ -4,6 +4,7 @@ pub mod assets;
 pub mod commands;
 pub mod contexts;
 pub mod kernel;
+pub mod mcp_server;
 pub mod protocol;
 pub mod pyjson;
 pub mod pyrandom;
@@ -107,6 +108,7 @@ pub fn run() {
             }
             services.agent.set_app_handle(app.handle().clone());
             contexts::generation::worker::start_workers(services.generation.clone());
+            mcp_server::start(services.clone());
             let debug_mode = services.settings.value_bool("system", "debugMode", false);
             let auto_open = services
                 .settings

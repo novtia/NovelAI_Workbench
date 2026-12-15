@@ -134,6 +134,9 @@ export function parsePromptGroups(text: string): PromptGroupSegment[] {
 /** 剥离所有 `[[#分组名|...]]` 外壳，并将分组分隔符 `§`（或相邻分组边界）转为 `, `，返回纯净提示词。 */
 export function stripPromptGroups(text: string): string {
   let out = String(text || "");
+  // 先清除仅含空白的空分组及其多余分隔符，避免生图时出现多余逗号
+  out = out.replace(/\[\[#[^|\[\]\r\n]+\|\s*\]\]/g, "");
+  out = out.replace(/^\s*§+\s*|\s*§+\s*$/g, "");
   // 相邻分组间仅用 § 或空白隔开时统一补英文逗号分隔
   out = out.replace(/\]\]\s*§+\s*\[\[#|\]\]\s*\n+\s*\[\[#|\]\]\[\[#/g, "]], [[#");
   out = out.replace(/\s*§+\s*/g, ", ");
@@ -143,7 +146,7 @@ export function stripPromptGroups(text: string): string {
     out = out.replace(GROUP_RE, (_, _name, body: string) => body);
   }
   // 清理因分组尾部本身已带逗号导致的重复逗号
-  out = out.replace(/,\s*,+/g, ", ").replace(/\.\s*,/g, ".");
+  out = out.replace(/(?:,\s*){2,}/g, ", ").replace(/\.\s*,/g, ".");
   return out;
 }
 
@@ -177,4 +180,27 @@ export function wrapRangeWithGroup(text: string, start: number, end: number, nam
   const wrapped = formatPromptGroup(clean, selected);
   const next = before + wrapped + after;
   return { text: next, caret: before.length + wrapped.length };
+}
+
+/** 在序列化文本的 `[start, end)` 处（通常为分组间隔）插入一个新分组，并将光标定位到新分组正文起点。 */
+export function insertGroupAt(
+  text: string,
+  start: number,
+  end: number,
+  name: string,
+): { text: string; caret: number } {
+  const clean = sanitizeGroupName(name);
+  const s = String(text || "");
+  const a = Math.max(0, Math.min(start, end, s.length));
+  const b = Math.max(a, Math.min(Math.max(start, end), s.length));
+  if (!clean) return { text: s, caret: b };
+
+  const before = s.slice(0, a);
+  const after = s.slice(b);
+  const prefix = before.length > 0 && !before.endsWith(GROUP_SEP) ? GROUP_SEP : "";
+  const suffix = after.length > 0 && !after.startsWith(GROUP_SEP) ? GROUP_SEP : "";
+  const group = formatPromptGroup(clean, " ");
+  const next = before + prefix + group + suffix + after;
+  const caret = before.length + prefix.length + 3 + clean.length + 1;
+  return { text: next, caret };
 }

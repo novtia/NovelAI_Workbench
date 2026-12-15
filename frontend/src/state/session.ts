@@ -86,7 +86,7 @@ export const useSession = createTabScopedStore<SessionState>((tabId) => (set, ge
   selectionReady: lastSelection != null,
   openId: null,
   openDocId: null,
-  layoutMode: "grid",
+  layoutMode: "files",
   iconSize: "lg",
   expandedAlbums: {},
   selectedItemIds: [],

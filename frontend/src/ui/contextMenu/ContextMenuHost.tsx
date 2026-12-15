@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { ChevronRight } from "lucide-react";
-import { childrenOf, isSeparator, tidy, type MenuEntry, type MenuItem } from "./registry";
+import { childrenOf, isInputEntry, isSeparator, tidy, type MenuEntry, type MenuInput, type MenuItem } from "./registry";
 import { useMenuDismiss } from "./hooks";
 import { closeContextMenu, useContextMenuStore } from "./store";
 
@@ -9,7 +9,46 @@ type Anchor = { kind: "point"; x: number; y: number } | { kind: "rect"; rect: DO
 const EDGE = 8;
 
 function canFocus(entry: MenuEntry): entry is MenuItem {
-  return !isSeparator(entry) && !entry.disabled;
+  return !isSeparator(entry) && !isInputEntry(entry) && !entry.disabled;
+}
+
+function InputRow({ entry, onDone }: { entry: MenuInput; onDone: () => void }) {
+  const [val, setVal] = useState(entry.defaultValue ?? "");
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!entry.autoFocus) return;
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [entry.autoFocus]);
+
+  return (
+    <form
+      className="ctx-input-row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const trimmed = val.trim();
+        if (!trimmed) return;
+        onDone();
+        entry.onSubmit(trimmed);
+      }}
+    >
+      <input
+        ref={inputRef}
+        type="text"
+        className="ctx-input"
+        placeholder={entry.placeholder || ""}
+        value={val}
+        onChange={(e) => setVal(e.target.value)}
+      />
+      <button type="submit" className="ctx-input-ok" disabled={!val.trim()}>
+        {entry.submitLabel || "确定"}
+      </button>
+    </form>
+  );
 }
 
 function firstEnabled(entries: MenuEntry[], from = -1, step = 1) {
@@ -66,7 +105,7 @@ function Panel({
   }, [anchor, entries]);
 
   const activeEntry = active >= 0 ? entries[active] : undefined;
-  const sub = activeEntry && !isSeparator(activeEntry) && activeEntry.children && !activeEntry.disabled ? activeEntry : null;
+  const sub = activeEntry && !isSeparator(activeEntry) && !isInputEntry(activeEntry) && activeEntry.children && !activeEntry.disabled ? activeEntry : null;
   const subEntries = sub ? tidy(childrenOf(sub)) : [];
   const subRect = sub && itemRefs.current[active] ? itemRefs.current[active]!.getBoundingClientRect() : null;
 
@@ -87,6 +126,7 @@ function Panel({
       >
         {entries.map((entry, i) => {
           if (isSeparator(entry)) return <div key={`sep-${i}`} className="ctx-sep" role="separator" />;
+          if (isInputEntry(entry)) return <InputRow key={entry.id || `input-${i}`} entry={entry} onDone={closeContextMenu} />;
           const hasSub = Boolean(entry.children);
           return (
             <button
@@ -160,7 +200,7 @@ export function ContextMenuHost() {
     const out: MenuEntry[][] = [entries];
     for (let l = 0; l < path.length - 1; l += 1) {
       const e = out[l][path[l]];
-      if (!e || isSeparator(e) || !e.children) break;
+      if (!e || isSeparator(e) || isInputEntry(e) || !e.children) break;
       out.push(tidy(childrenOf(e)));
     }
     return out;
@@ -174,6 +214,7 @@ export function ContextMenuHost() {
         closeContextMenu();
         return;
       }
+      if (e.target instanceof HTMLElement && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
       if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Enter", " "].includes(e.key)) return;
       e.preventDefault();
       const all = levels();
@@ -188,7 +229,7 @@ export function ContextMenuHost() {
         return;
       }
       const entry = cur >= 0 ? list[cur] : undefined;
-      const item = entry && !isSeparator(entry) ? entry : null;
+      const item = entry && !isSeparator(entry) && !isInputEntry(entry) ? entry : null;
       if (e.key === "ArrowLeft") {
         if (path.length > 1) setPath(path.slice(0, -1));
         return;

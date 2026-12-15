@@ -135,7 +135,8 @@ export type SystemUpdateReason =
   | "setting_change"
   | "stage_transition"
   | "skill_mount"
-  | "guardrail";
+  | "guardrail"
+  | "image_review";
 
 export type MidTurnSystemUpdateDto = {
   reason: SystemUpdateReason | string;

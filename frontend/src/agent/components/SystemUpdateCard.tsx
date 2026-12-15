@@ -30,6 +30,7 @@ const REASON_META: Record<
   stage_transition: { label: "阶段指令热插拔", tone: "stage" },
   skill_mount: { label: "挂载系统级 Skill", tone: "skill" },
   guardrail: { label: "自动防遗忘护栏", tone: "guardrail" },
+  image_review: { label: "出图后验图提醒", tone: "guardrail" },
 };
 
 function renderReasonIcon(tone: string) {
@@ -66,6 +67,9 @@ function summarizeSystemUpdate(reason: string, text: string): string {
       };
       return map[m[1]] ?? m[1];
     }
+  }
+  if (reason === "image_review") {
+    return "检查手指、肢体、五官与性器官是否畸形";
   }
   if (reason === "mode_switch") {
     const m = trimmed.match(/from="([^"]+)"\s+to="([^"]+)"/);

@@ -1,11 +1,10 @@
 //! Dynamic anti-drift guardrail monitor for long multi-turn creative loops.
 //!
 //! Only activated on Gemini Interactions channels (`supports_mid_turn_system_input`).
-//! Inspects each completed tool round for common failure modes (global UC
-//! mutation in PostDraw mode, overlapping character coordinates, typesetting
-//! without grid / hardcoded bubble sizes, repeated tool errors or blind
-//! re-generations) and emits a high-authority `MidTurnSystemUpdate` guardrail
-//! with per-rule cooldown so it never spams.
+//! Inspects each completed tool round for high-signal structural failure modes
+//! (global UC mutation in PostDraw mode, typesetting without grid / hardcoded
+//! bubble sizes, repeated tool errors) and emits a high-authority
+//! `MidTurnSystemUpdate` guardrail with per-rule cooldown so it never spams.
 
 use std::collections::HashMap;
 
@@ -20,7 +19,6 @@ pub struct GuardrailMonitor {
     round: u32,
     post_draw_mode: bool,
     seen_comic_grid: bool,
-    consecutive_nai_without_review: u32,
     consecutive_tool_errors: HashMap<String, u32>,
     last_fired_round: HashMap<&'static str, u32>,
 }
@@ -58,19 +56,7 @@ impl GuardrailMonitor {
             }
 
             match name {
-                "ReadImage" if !is_error => {
-                    self.consecutive_nai_without_review = 0;
-                }
                 "NovelAI" => {
-                    if !is_error {
-                        self.consecutive_nai_without_review += 1;
-                        if self.consecutive_nai_without_review >= 3 {
-                            warnings.push((
-                                "blind_regen",
-                                "已连续多次调用 `NovelAI` 出图且未进行 `ReadImage` 目视审图。请先调用 `ReadImage` 检查已生成画面的构图、坐标与缺陷，再有针对性地调整坐标或局部修补，避免盲目抽卡。",
-                            ));
-                        }
-                    }
                     if self.post_draw_mode {
                         if let Some(uc) = input.get("uc").and_then(Value::as_str) {
                             if !uc.trim().is_empty() {
@@ -181,5 +167,14 @@ mod tests {
             .expect("should warn");
         assert!(upd.text.contains("grid"));
         assert!(upd.text.contains("width"));
+    }
+
+    #[test]
+    fn consecutive_novelai_does_not_force_read_image() {
+        let mut mon = GuardrailMonitor::new(true);
+        let ok_nai = json!({ "prompt": "1girl, solo" });
+        for _ in 0..5 {
+            assert!(mon.observe_round(&[("NovelAI", &ok_nai, false)]).is_none());
+        }
     }
 }

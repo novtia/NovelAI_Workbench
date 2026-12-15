@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { defaultForm, formToPayload } from "./studio";
 import {
   groupColorIndex,
+  insertGroupAt,
   parsePromptGroups,
   stripPromptGroups,
   wrapRangeWithGroup,
@@ -50,5 +51,22 @@ describe("promptGroups", () => {
     const payload = formToPayload(form);
     expect(payload.prompt).toBe("artist:ciloranko, 1girl, silver hair");
     expect(payload.uc).toBe("lowres, bad anatomy");
+  });
+
+  it("inserts a new group between, before, or after existing groups", () => {
+    const base = "[[#画质画风|best quality]]§[[#人物外貌|1girl]]";
+    const sepAt = base.indexOf("§");
+    const mid = insertGroupAt(base, sepAt, sepAt + 1, "画师串");
+    expect(mid.text).toBe("[[#画质画风|best quality]]§[[#画师串| ]]§[[#人物外貌|1girl]]");
+    expect(mid.text.slice(mid.caret, mid.caret + 1)).toBe(" ");
+    expect(stripPromptGroups(mid.text)).toBe("best quality, 1girl");
+
+    const top = insertGroupAt(base, 0, 0, "画师串");
+    expect(top.text).toBe("[[#画师串| ]]§[[#画质画风|best quality]]§[[#人物外貌|1girl]]");
+    expect(stripPromptGroups(top.text)).toBe("best quality, 1girl");
+
+    const bottom = insertGroupAt(base, base.length, base.length, "画面剧情");
+    expect(bottom.text).toBe("[[#画质画风|best quality]]§[[#人物外貌|1girl]]§[[#画面剧情| ]]");
+    expect(stripPromptGroups(bottom.text)).toBe("best quality, 1girl");
   });
 });

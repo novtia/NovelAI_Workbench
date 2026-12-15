@@ -35,6 +35,40 @@ impl BubblePromptMode {
     }
 }
 
+/// 漫画对白、旁白、内心独白与拟声词的通用去 AI 味文案规范（生图与后期嵌字阶段共用）。
+const COMIC_COPYWRITING_SPEC: &str = r#"- **漫画文案风格铁律（去 AI 味 · 去小说腔 · 严格区分文体）**：
+  1. **说人话，严禁小说文体、AI 套话与日漫汉化倒装腔**：
+     - 对白必须是漫画角色当场脱口而出的**通顺自然中文口语**（单泡通常 4–14 字，简短但不残缺，严禁单个气泡塞满长句文字墙）。
+     - **严禁日语倒装语序与日漫汉化直译腔**：必须用正常中文动宾语序，禁止宾语前置的怪异倒装（写「别扯我头发！」「把手拿开！」「别碰那里」，**严禁**写「头发、别扯…」「手、拿开…」「那里、不行…」）。
+     - **严禁拿顿号 `、` 当结巴/喘气停顿，严禁电报式残句碎片**：顿号 `、` 仅用于并列词语，说话停顿用逗号、换行或 `...`；不要把正常一句话拆成「热、好烫…」「痛、轻点…」这种生硬碎片，直接说「好烫！射进来了...」「疼，你轻点！」。
+     - **严禁 AI 网文腔、端架子伪古风/四字对仗与书面翻译腔**：禁止出现「雾冷山阶」「她连眼皮都未多抬半分」「眸光微动」「唇角微扬」「空气仿佛凝固」「有事便说，别靠太近」「宛如/仿佛/不禁/几分/半分」「一股接一股」「止不住地」「塞都塞不下」这类文学描写或翻译腔套话。
+     - 即使画风偏古风、仙侠或冷峻，也只通过克制的称谓与自然语序体现气质（如「有事说事，站远点。」「什么事？别靠过来。」），**绝不写做作骈文、散文句或端着的文言套话**。
+     - 若属 NSFW 成人戏，配合直白自然的中文口语互动、嘴硬反差或羞辱压迫，同样严禁书面腔与日漫翻译腔。
+  2. **旁白（`narration`，方框无尾）极度克制，非必要不加**：
+     - **默认不加旁白框**！只有需要交代**画面本身看不出来的客观信息**（时间跳转如「三天后」、地点切换如「山门外」、必要前情）时才使用极短旁白（通常 ≤ 8 字）。
+     - **严禁把第三人称小说动作、神态或景物描写写成旁白**（例如画面已画出冷雾、石阶与低垂眼帘，严禁再写「雾冷山阶」「她连眼皮都未多抬半分」——这既是浓重 AI 味，又是看图复读）。
+  3. **内心独白（`monologue`）必须是真实第一人称闪念**：
+     - 只能是角色脑子里瞬间闪过的碎片化第一人称念头（如 `麻烦...`、`不行...别看...`、`被发现了...`），**严禁**写成第三人称旁观者口吻或客观生理/动作实况播报。
+  4. **看图不复读，懂得留白**：
+     - 画面已经通过表情、眼神、肢体、环境或道具（手机屏幕、门缝、衣物状态等）交代清楚的信息，**严禁用台词或旁白再解说一遍**；单人特写、氛围格、细节特写完全可以少字甚至留白，让画面自己说话。
+  5. **区分环境拟声词与角色人声发声**：
+     - 水声、脚步声、拍打声、抽插摩擦声等环境/动作音效**严禁**塞进带尾巴的对话气泡冒充台词。
+     - 情绪爆发、高潮失控或崩溃时，不要硬让角色说逻辑完整的长句，优先用真实短促的人声叫喊、喘息与断续气声（如 `唔...`、`哈啊...`、`齁哦哦哦~~~`、`呃啊...` 等，搭配 `shout` / `flash`）。
+  6. **省略号格式铁律**：**严禁输出单字符省略号 `…`（U+2026）或 `……`**，所有台词、独白、旁白一律使用三个英文句点 `...`。
+  7. **用户原文优先**：若用户已明确给出具体台词或脚本原文，原样尊重并仅按需微调断行，勿擅自改写成华丽文风。"#;
+
+const TYPESET_WORKFLOW_NAI: &str = r#"- **后期中文嵌字闭环（`ComicTypeset` · NAI 气泡模式）**：
+  - 若 NAI 生成的气泡内出现乱码或用户要求替换为清晰中文台词，先调用 `ComicTypeset(action: "detect", blob_hash: ...)` 查看带 `#1/#2/...` 编号的标注图；
+  - 再调用 `ComicTypeset(action: "typeset", items: [{ bubble_id, text, ... }])` 一键洗白并自适应填入中文台词；
+  - 直接审看 `ComicTypeset` 返回的成品图（无需再调 `ReadImage`），核查排版清晰度、文字断行与文案自然度。"#;
+
+const TYPESET_WORKFLOW_POST_DRAW: &str = r#"- **后期直接绘制气泡并嵌字闭环（`ComicTypeset` · 后期手绘气泡模式）**：
+  - 生图画面达标后，凡剧情需要中文对白、内心独白或必要旁白，按以下闭环执行：
+    1. 先调用 `ComicTypeset(action: "grid", blob_hash: ...)` 获取叠加 `0.1~0.9` 归一化坐标网格的辅助图；
+    2. 观察网格图，**严格避开人脸、私处、交合结合部、乳房与关键视觉主体**，选定每个气泡中心 `(x, y)` 与说话人嘴部/方向 `(tail_x, tail_y)`；
+    3. 调用 `ComicTypeset(action: "draw_bubbles", blob_hash: ..., bubbles: [...])` 一次性绘制所有矢量漫画气泡并填入中文台词（支持 `style: "speech" | "shout" | "flash" | "monologue" | "narration"`，情绪爆发/高潮呐喊优先用 `shout` 或海胆集中线 `flash`，内心独白统一使用柔雾羽化 `monologue`，并可用不同 `border_color` / `fill_color` 区分说话角色身份色；**`width` / `height` / `font_size` 默认务必省略**，交由系统以全页统一字号自动紧贴文字生成饱满紧凑气泡，避免手动乱填导致字过小或大块留白）；
+    4. 直接审看 `ComicTypeset` 返回的成品图（无需再调 `ReadImage`），若气泡遮挡关键画面、尺寸不理想或文案显生硬/有 AI 味，微调坐标或台词后重新对原纯画面调用 `draw_bubbles`。"#;
+
 const BUBBLE_SPEC_NAI: &str = r#"
 - **漫画/文字元件（当前模式：NAI 生成气泡）**：多格/单格 NSFW 漫画默认 `comic, manga, colored speech bubble, english text, text, speech bubble, border`（纯肉欲画面无对白去掉文字气泡词；中文对白用 `chinese text`；按需加 `thought bubble`、`sound effects`、`written sound effect`、`vertical comic`）。
 - **文字句式（角色框内唯一允许的自然语言，原文建议 3–16 词，服务成人漫画情欲/挑逗/羞辱/喘息与高潮演出）**：
@@ -48,7 +82,7 @@ const BUBBLE_SPEC_NAI: &str = r#"
   - 玩家主角/苦主：`square` + `amber-bordered` + `pale-gray` 底 + `black` 字
   - 思考泡：`round thought cloud` + 随说话者浅色底（如 `pale-pink`）+ `black` 字
   - 第三人须开第三套；有人说话时主体加 `colored speech bubble`。
-- **后期中文嵌字闭环（`ComicTypeset`）**：若 NAI 生成的气泡内出现乱码或用户要求替换为清晰中文成人向台词/娇喘/脏话，先调用 `ComicTypeset(action: "detect", blob_hash: ...)` 查看带 `#1/#2/...` 编号的标注图，再调用 `ComicTypeset(action: "typeset", items: [{ bubble_id, text, ... }])` 一键洗白并自适应填入中文台词。"#;
+- **后期中文嵌字闭环（`ComicTypeset`）**：若 NAI 生成的气泡内出现乱码或用户要求替换为清晰中文台词，先调用 `ComicTypeset(action: "detect", blob_hash: ...)` 查看带 `#1/#2/...` 编号的标注图，再调用 `ComicTypeset(action: "typeset", items: [{ bubble_id, text, ... }])` 一键洗白并自适应填入中文台词。"#;
 
 const BUBBLE_SPEC_POST_DRAW: &str = r#"
 - **漫画/文字元件（当前模式：后期直接绘气泡嵌字，禁止 NAI 画气泡）**：
@@ -57,11 +91,11 @@ const BUBBLE_SPEC_POST_DRAW: &str = r#"
   - **角色框严禁写任何引号台词、`There's a ... speech bubble`、`thought cloud` 或 `Text:`**；所有角色框只写具象视觉与 NSFW 差分 Tag。
   - **严禁篡改全局 UC**：画风由「全局 UC + `[[#画质画风]]` + `[[#画师串]]`」三者共同锁死，调用 `NovelAI` 生图时**必须省略全局 `uc` 字段**（100% 原样继承生图室当前全局 UC，严禁为了去气泡而私自增删全局 UC 里的任何 Tag）；如需额外抑制气泡/文字，仅在主体剔除气泡词并可在角色槽 `characters[].uc` 中按需补充，同时在构图与分镜描述中自然留出放置气泡的空白区域，避免人物塞满整格。
 - **后期直接绘制气泡并嵌字闭环（`ComicTypeset`）**：
-  - 生图画面达标后，凡剧情包含成人向对白、娇喘、羞辱互动、内心独白或旁白，**必须**走后期气泡绘制流程：
+  - 生图画面达标后，凡剧情包含对白、内心独白或必要旁白，**必须**走后期气泡绘制流程：
     1. 先调用 `ComicTypeset(action: "grid", blob_hash: ...)` 获取叠加 `0.1~0.9` 归一化坐标网格的辅助图；
-    2. 观察网格图，**严格避开人脸、私处、交合结合部、乳房与关键肉体特写**，选定每个气泡中心 `(x, y)` 与说话人嘴部/方向 `(tail_x, tail_y)`；
-    3. 调用 `ComicTypeset(action: "draw_bubbles", blob_hash: ..., bubbles: [...])` 一次性绘制所有矢量漫画气泡并填入中文台词（支持 `style: "speech" | "shout" | "flash" | "monologue" | "narration"`，高潮失控呐喊/阿黑颜崩坏叫声优先用 `shout` 或海胆集中线 `flash`，羞耻/堕落/失神内心独白统一使用柔雾羽化 `monologue`，并可用不同 `border_color` / `fill_color` 区分说话角色身份色；**`width` / `height` / `font_size` 默认务必省略**，交由系统以全页统一字号自动紧贴文字生成饱满紧凑气泡，避免手动乱填导致字过小或大块留白）；
-    4. 目视验收返回的成品图，若气泡位置遮挡人脸、交合细节或尺寸不理想，微调坐标后重新对原纯画面调用 `draw_bubbles`。"#;
+    2. 观察网格图，**严格避开人脸、私处、交合结合部、乳房与关键视觉主体**，选定每个气泡中心 `(x, y)` 与说话人嘴部/方向 `(tail_x, tail_y)`；
+    3. 调用 `ComicTypeset(action: "draw_bubbles", blob_hash: ..., bubbles: [...])` 一次性绘制所有矢量漫画气泡并填入中文台词（支持 `style: "speech" | "shout" | "flash" | "monologue" | "narration"`，情绪爆发/高潮呐喊优先用 `shout` 或海胆集中线 `flash`，内心独白统一使用柔雾羽化 `monologue`，并可用不同 `border_color` / `fill_color` 区分说话角色身份色；**`width` / `height` / `font_size` 默认务必省略**，交由系统以全页统一字号自动紧贴文字生成饱满紧凑气泡，避免手动乱填导致字过小或大块留白）；
+    4. 直接审看返回的成品图（无需再调 `ReadImage`），若气泡位置遮挡关键细节、尺寸不理想或文案有 AI 味，微调坐标或文案后重新对原纯画面调用 `draw_bubbles`。"#;
 
 /// NovelAI Diffusion V5 成人向漫画与插画工程化核心规范（由各内置创作角色共享）。
 const NAI_V5_CORE_SPEC: &str = r#"
@@ -172,15 +206,7 @@ V5 无论单图还是整页漫画，底层均为三层分工：
   - 同性别 ≥2 人：`[当前画面可见区分特征], [该处差分 Tag]`。
   - `Other` 槽：`[环境、道具或异种/触手/犬类等非人物差分 Tag]`。
   - 画面里没入画的头发、眼睛、外套、手套严禁抄进角色框。
-- **成人漫画台词、旁白、内心独白与拟声词写作铁律（地道本子感 · 严格区分四种文体）**：
-  1. **说人话、禁书面腔与画面播报**：台词必须像真实成人漫画人物在情欲、羞耻、嘴硬或崩坏当下脱口而出的**短促自然口语**（通常 2–10 字，允许断续、颤抖与停顿；NSFW 场面配合直白下流的口语骚话、嘴硬反差与羞辱互动）。**严禁**出现生硬套话与翻译腔（如“塞都塞不下”这种无意义重复——要说直接说“太满了”/“装不下了”；禁用“一股接一股”“止不住地”“宛如/仿佛/竟然/不禁”等书面小说词）；**严禁“画面实况解说”**——画面已经画出来的插入动作和状态，绝不要再让角色像解说员一样复读一遍，台词只补充情绪、羞辱、嘴硬反差或潜台词。
-  2. **内心独白（`monologue`）必须是真实第一人称闪念，严禁写第三人称小说描写**：人在崩溃、羞耻、堕落或慌乱时脑子里闪过的是碎片化的第一人称念头（如 `停不下来了...`、`不行...别看...`、`被顶到最里面了...`），**严禁**把第三人称轻小说/网文式的客观生理描写塞进内心独白（例如“一股接一股往里冲，肚子里被灌满了”——现实中没人会在心里用旁观者口吻给自己做实况播报）。
-  3. **主动善用旁白框（`narration`，方框无尾）**：凡是需要客观交代时间推进、场景切换、冷峻定调、局势压迫、背德反差或堕落状态补充的句子，**必须使用 `narration` 旁白框**，不要硬塞进角色的对话气泡或内心独白里；也不要一页全是角色自言自语却从不用旁白。
-  4. **区分「环境拟声词」与「角色人声叫喊/崩溃发声」**：
-     - **环境/动作拟声词（SFX）绝不是人说的话**：严禁把水声、肉体拍打声、抽插摩擦声等物体/动作音效塞进带尾巴的对话气泡（`speech` / `shout` / `flash`）里假装是角色喊出来的！这类音效交给画面表现（或无尾独立处理），绝不挂在说话人的气泡尾巴上。
-     - **情绪高潮/失控/崩溃时主动用真实人声叫喊与气声**：当画面进入强烈冲击、深顶失神、射精灌满或彻底阿黑颜崩溃状态时，**不要硬让角色说逻辑完整的长句**，应优先使用角色喉咙直接发出的失控叫声、娇喘、呜咽与崩坏呐喊（如 `齁哦哦哦~~~`、`唔齁——！！`、`呃啊...哈啊...`、`唔呜...不行了...` 等，善用 `~~~` / `——` / `...` 体现发声拉长与失声颤抖，并搭配 `shout` 或 `flash` 气泡），真实感与色情张力远胜干瘪的完整台词。
-  5. **省略号格式铁律（严禁单字符省略号）**：**严禁输出单字符省略号 `…`（U+2026）或 `……`**！所有台词、独白、旁白与回复中的省略号**一律使用三个英文句点 `...`**（例如 `不行...别看...`）。
-  6. **懂得留白，严禁每格塞满废话**：肉体特写格、局部交合细节格或强视觉冲击格完全可以**留白不加字**或仅用极短一句旁白/碎片独白，让色情画面自己说话，避免满屏聒噪。
+<!-- COMIC_COPYWRITING_SPEC -->
 <!-- COMIC_BUBBLE_MODE_SPEC -->
 
 ## 7. 特殊分镜手法（独立附加，默认不启用，严禁「升档」话术）
@@ -373,12 +399,18 @@ pub fn plan_prompt_for(mode: BubblePromptMode) -> String {
     assemble_v5_prompt(PLAN_PROMPT, mode)
 }
 
-fn assemble_v5_prompt(template: &str, mode: BubblePromptMode) -> String {
+fn render_nai_v5_core_spec(mode: BubblePromptMode) -> String {
     let bubble_spec = match mode {
         BubblePromptMode::NaiBubble => BUBBLE_SPEC_NAI,
         BubblePromptMode::PostDraw => BUBBLE_SPEC_POST_DRAW,
     };
-    let core = NAI_V5_CORE_SPEC.replace("<!-- COMIC_BUBBLE_MODE_SPEC -->", bubble_spec);
+    NAI_V5_CORE_SPEC
+        .replace("<!-- COMIC_COPYWRITING_SPEC -->", COMIC_COPYWRITING_SPEC)
+        .replace("<!-- COMIC_BUBBLE_MODE_SPEC -->", bubble_spec)
+}
+
+fn assemble_v5_prompt(template: &str, mode: BubblePromptMode) -> String {
+    let core = render_nai_v5_core_spec(mode);
     let full_spec = format!("{core}\n{NAI_V5_NSFW_SPEC}");
     template.replace("<!-- NAI_V5_CORE_SPEC -->", &full_spec)
 }
@@ -423,9 +455,9 @@ pub const FIRST_USER_PROHIBITIONS_PROMPT: &str = r#"<workbench_prohibitions>
 7. **严禁在 NSFW 提示词中用抽象包圆句糊弄深度，严禁混淆男女槽差分归属或同页正负权重对打**：
    - 单幅自然语言与角色槽**绝对禁止**用 `sex / fully inserted / fully hilted inside / on rumpled sheets / interracial contrast` 一句抽象话包圆，也严禁所有 NSFW 图千篇一律套用死板动作递进配方。
    - **必须靠具体可见物锁死深度并严格分槽归属**：被插入、嘴部含吞、身体形变（`stomach_bulge`、阴唇撑开外翻、阿黑颜、口水/淫水/精液沾染）只写进女槽（`f`）；阴茎尺寸/青筋/龟头/勃起/射精及按头掐腰动作只写进男槽（`m`），异种/犬类/触手只写进 `Other` 槽（`o`），绝对禁止把差分一股脑塞进同格两个人；**绝对禁止同页对同一动作/深度 Tag 正负权重对打**（负权重会整页生效压死近义动作），严禁给大类 Tag 乱叠高权重。
-9. **严禁漫画气泡台词出现书面翻译腔、端架子古早词、画面实况解说、伪独白、气泡塞音效与单字符省略号**：
-   - 凡涉及 NSFW 漫画对白与嵌字文案，必须 100% 用短促自然的现代口语大白话（配合直白下流的口语骚话、嘴硬反差与羞辱互动），**绝对禁止**写书面翻译腔、古装端架子套话与冗余废话（如“塞都塞不下”、“一股接一股”、“止不住地”、“宛如/仿佛/不禁”、“自然是极好的”），**绝对禁止“画面实况播报”**（画面已画出的动作、门缝/手机屏幕信息严禁用台词复读），严禁单个气泡塞满长句文字墙。
-   - 内心独白（`monologue`）必须是第一人称碎片闪念（如 `不行...别看...`），**绝对禁止**写成第三人称小说旁白；客观叙事定调用无尾方框 `narration`；水声、拍打声等环境动作音效**绝对禁止**塞进带尾巴的说话气泡冒充台词；高潮崩溃优先用真实喉音喘息与失控叫喊（如 `齁哦哦哦~~~`、`唔齁——！！`、`呃啊...哈啊...`）；**所有省略号一律使用三个英文句点 `...`，绝对禁止输出 `…` 或 `……`**。
+9. **严禁漫画气泡与旁白出现 AI 网文腔、小说描写、端架子伪古风、画面复读、伪独白、气泡塞音效与单字符省略号**：
+   - 凡涉及漫画对白与中文嵌字，必须 100% 用短促自然的口语（单泡 2–12 字，古风/冷峻题材也只微调称谓与语序，绝不写骈文散文），**绝对禁止**写小说式华丽辞藻、AI 网文套话与书面翻译腔（如“雾冷山阶”、“她连眼皮都未多抬半分”、“眸光微动”、“有事便说，别靠太近”、“宛如/仿佛/不禁/半分”、“塞都塞不下”、“一股接一股”、“止不住地”），**绝对禁止“看图复读”**（画面已画出的动作、神态、环境或道具信息严禁用台词或旁白再解说一遍）。
+   - **旁白框（`narration`）默认不加**：仅在交代画面看不出的时间/地点跳转或必要前情时写极短一句，**绝对禁止**把第三人称小说动作/景物描写做成旁白；内心独白（`monologue`）必须是第一人称碎片闪念（如 `不行...别看...`）；环境音效**绝对禁止**塞进带尾巴的说话气泡；情绪爆发/高潮崩溃优先用真实短促人声发声（如 `唔...`、`哈啊...`、`齁哦哦哦~~~`）；**所有省略号一律使用三个英文句点 `...`，绝对禁止输出 `…` 或 `……`**。
 10. **严禁同人乱配非玩家男角色，严禁违反当前漫画气泡生成模式**：
     - 同人题材未获用户明确点名换人前，女角色的伴侣、苦主、门外人与手机来电**必须默认指向该作玩家可扮演男主**（如 `caelus_(honkai:_star_rail)`、`male_rover_(wuthering_waves)`），绝对禁止擅自改配原作其他男角色或官方 CP。
 <!-- PROHIBITIONS_BUBBLE_MODE -->
@@ -741,13 +773,9 @@ pub fn stage_prompt_discovery() -> &'static str {
 
 /// 阶段 2：写词编排与 NovelAI 出图规范（复用核心 NAI V5 规范）。
 pub fn stage_prompt_prompt_and_gen(bubble_mode: BubblePromptMode) -> String {
-    let bubble = match bubble_mode {
-        BubblePromptMode::NaiBubble => BUBBLE_SPEC_NAI,
-        BubblePromptMode::PostDraw => BUBBLE_SPEC_POST_DRAW,
-    };
     format!(
-        "<stage_module name=\"prompt_and_generate\">\n{}\n{}\n</stage_module>",
-        NAI_V5_CORE_SPEC, bubble
+        "<stage_module name=\"prompt_and_generate\">\n{}\n</stage_module>",
+        render_nai_v5_core_spec(bubble_mode)
     )
 }
 
@@ -755,22 +783,40 @@ pub fn stage_prompt_prompt_and_gen(bubble_mode: BubblePromptMode) -> String {
 pub fn stage_prompt_visual_repair() -> &'static str {
     r#"<stage_module name="visual_repair">
 ## 当前阶段：视觉审图与局部精修
-- 出图完成后，先通过 `ReadImage` 目视核验画面：重点检查解剖结构、人物互动接触点、视角透视、衣装破损逻辑、体液/表情细节与是否有意外文字/气泡污染。
-- **按画面反馈调整构图与局部**：若人物站位、视角或构图不理想，可调整角色槽 `(x, y)` 位置或提示词重新生图；若整体构图已达标仅局部崩坏（手部、脸部、结合部、遮挡物），优先使用 `NovelAIInpaint`、`image_liquify` 或 `color_block_paint` 精准修补，避免推倒重画丢失好构图。
+- **直接基于 `NovelAI` 返回的多模态画面附件目视核验**（无需再调用 `ReadImage` 重复读取刚生成的图）：重点检查解剖结构、人物互动接触点、视角透视、衣装破损逻辑、表情细节与是否有意外文字/气泡污染。
+- **按画面反馈调整构图与局部**：若人物站位、视角或构图不理想，可调整角色槽 `(x, y)` 位置或提示词重新生图（局部微调优先传 `reuse_job_id: "latest"`）；若整体构图已达标仅局部崩坏（手部、脸部、结合部、遮挡物），优先使用 `NovelAIInpaint`、`image_liquify`、`color_block_paint` 或 `ImageOverlay` 精准修补，避免推倒重画丢失好构图。
 - 画面验收达标后再进入后期气泡与中文嵌字阶段。
 </stage_module>"#
 }
 
-/// 阶段 4：后期气泡与中文嵌字专精规范。
+/// 每次出图 / 修图成功后都插入的验图提醒（不去重，每轮都发）。
+pub fn image_review_reminder() -> &'static str {
+    r#"<image_review_reminder>
+## 刚出图，先验图再继续
+逐张放大目视核验刚返回的画面，**不要默认它是好的**。先做**逐人骨架与空间落点追踪**，再查局部细节：
+- **逐人完整身体与空间落点（必查）**：对画面里的**每一个角色**，从头 → 躯干 → 胯部 → 下半身/腿/脚顺着追一遍，确认他在三维空间里是怎么支撑的（站/坐/跪/躺/趴）。**严查下半身或躯干凭空消失、被床面/地面/衣服莫名截断、陷进物体里，或人物身后根本没有物理空间容纳其胯部与双腿**（不要只看上半身和脸就放过）。
+- **手脚回溯归属（必查）**：把画面中露出的**每一只手、每一只脚**，顺着小臂→大臂→肩膀或小腿→大腿→胯部逐一连回对应角色；如果被遮挡后路径根本连不上、凭空冒出多余的手脚，或左右手/左右脚搞反，直接判不通过。
+- **手部**：每只手是否恰好 5 根手指；有无多指、少指、并指、手指融合、关节反折、手掌错位。
+- **肢体与关节**：有无多余/缺失的手臂、腿、脚；肢体长度比例是否失调；关节是否反向弯曲；躯干扭曲是否超出人体极限；肢体是否穿进身体或物体。
+- **脸部与五官**：眼睛是否对称、瞳孔方向是否一致；有无重影脸、多余五官；牙齿、耳朵是否畸形。
+- **性器官与结合部**：阴茎、阴道、乳头等是否长在正确的身体部位、数量正确；**有无阴茎、性器出现在莫名其妙的物体上**（墙面、衣物、家具、背景、另一个角色的错误部位）；插入/接触关系与双方的姿势、位置、透视是否吻合。
+- **多人互动**：身体归属是否清楚（谁的手、谁的腿）；有无两人肢体融合粘连；接触点（握持、拥抱、结合）是否真实接触而不是悬空或穿模。
+- **物体与环境**：手持物是否真的被握住；衣物、配饰是否穿模、断裂或漂浮；透视、地平线、比例是否自洽；有无意外文字、水印、乱码气泡。
+只要发现任何一处问题，**必须先明确指出问题位置与具体原因**，再按严重程度处理：整体构图或人物空间姿势崩坏（如下半身消失、骨架连不上）→ 调整提示词/角色槽/视角重新生图；仅局部崩坏 → 用局部重绘、液化、色块或贴图工具精准修补。确认全部项目通过后才能进入下一步。
+</image_review_reminder>"#
+}
+
+/// 阶段 4：后期气泡与中文嵌字专精规范（聚焦嵌字操作闭环与去 AI 味漫画文案规范）。
 pub fn stage_prompt_typeset(bubble_mode: BubblePromptMode) -> String {
-    let spec = match bubble_mode {
-        BubblePromptMode::NaiBubble => BUBBLE_SPEC_NAI,
-        BubblePromptMode::PostDraw => BUBBLE_SPEC_POST_DRAW,
+    let workflow = match bubble_mode {
+        BubblePromptMode::NaiBubble => TYPESET_WORKFLOW_NAI,
+        BubblePromptMode::PostDraw => TYPESET_WORKFLOW_POST_DRAW,
     };
     format!(
-        "<stage_module name=\"typeset\" bubble_mode=\"{}\">\n## 当前阶段：后期漫画气泡与中文嵌字\n{}\n</stage_module>",
+        "<stage_module name=\"typeset\" bubble_mode=\"{}\">\n## 当前阶段：后期漫画气泡与中文嵌字\n{}\n\n{}\n</stage_module>",
         bubble_mode_key(bubble_mode),
-        spec
+        workflow,
+        COMIC_COPYWRITING_SPEC
     )
 }
 
@@ -819,7 +865,8 @@ mod tests {
         ] {
             assert!(
                 !text.contains("<!-- NAI_V5_CORE_SPEC -->")
-                    && !text.contains("<!-- COMIC_BUBBLE_MODE_SPEC -->"),
+                    && !text.contains("<!-- COMIC_BUBBLE_MODE_SPEC -->")
+                    && !text.contains("<!-- COMIC_COPYWRITING_SPEC -->"),
                 "{name} prompt still contains unexpanded placeholder"
             );
             assert!(
@@ -1005,5 +1052,26 @@ mod tests {
         assert!(rules_txt.contains("角色铁律"));
         assert!(rules_txt.contains("女主固定黑丝"));
         assert!(rules_txt.contains("doc_type: \"rule\""));
+    }
+
+    #[test]
+    fn stage_prompts_enforce_copywriting_and_avoid_redundant_read_image() {
+        let repair = stage_prompt_visual_repair();
+        assert!(repair.contains("无需再调用 `ReadImage`"));
+        assert!(!repair.contains("先通过 `ReadImage`"));
+
+        let typeset_post = stage_prompt_typeset(BubblePromptMode::PostDraw);
+        assert!(typeset_post.contains("漫画文案风格铁律"));
+        assert!(typeset_post.contains("默认不加旁白框"));
+        assert!(typeset_post.contains("draw_bubbles"));
+        assert!(!typeset_post.contains("生图阶段严禁让 NAI 生成任何对话框"));
+
+        let typeset_nai = stage_prompt_typeset(BubblePromptMode::NaiBubble);
+        assert!(typeset_nai.contains("漫画文案风格铁律"));
+        assert!(typeset_nai.contains("detect"));
+
+        let gen = stage_prompt_prompt_and_gen(BubblePromptMode::PostDraw);
+        assert!(!gen.contains("<!-- COMIC_COPYWRITING_SPEC -->"));
+        assert!(!gen.contains("<!-- COMIC_BUBBLE_MODE_SPEC -->"));
     }
 }

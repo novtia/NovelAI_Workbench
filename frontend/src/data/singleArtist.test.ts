@@ -5,6 +5,7 @@ import {
   splitSingleArtistSections,
   indexArtistPreviews,
   isSingleArtistAlbum,
+  singleArtistName,
   splitArtistTokens,
   uniqueArtistKeys,
 } from "./singleArtist";
@@ -37,6 +38,14 @@ describe("single artist helpers", () => {
     expect(uniqueArtistKeys(["hiro_(dismaless)", "artist:Hiro_(dismaless)"])).toEqual(["hiro (dismaless)"]);
     expect(uniqueArtistKeys(["a", "b"])).toHaveLength(2);
     expect(uniqueArtistKeys([])).toEqual([]);
+  });
+
+  it("extracts single artist name only when exactly one unique artist exists", () => {
+    expect(singleArtistName(["artist:wlop"])).toBe("wlop");
+    expect(singleArtistName(["hiro_(dismaless)", "artist:Hiro_(dismaless)"])).toBe("hiro_(dismaless)");
+    expect(singleArtistName(["a", "b"])).toBeNull();
+    expect(singleArtistName([])).toBeNull();
+    expect(singleArtistName(undefined)).toBeNull();
   });
 
   it("keeps unique artists in the shared grid and splits duplicates below", () => {

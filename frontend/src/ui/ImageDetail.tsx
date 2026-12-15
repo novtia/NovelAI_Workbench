@@ -2,8 +2,23 @@ import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from
 import { useQueryClient } from "@tanstack/react-query";
 import { galleryApi } from "@/api";
 import { parseComicBubblesProject } from "@/api/comic";
-import { artistText, asMeta, charCaptions, copyText, negativeText, promptText, queryKeys, sourceLabel, writeStudioShotDrag } from "@/data";
-import type { Artwork } from "@/data/types";
+import {
+  SINGLE_ARTIST_ALBUM_ID,
+  TEST_SET_ID_PREFIX,
+  artistText,
+  asMeta,
+  charCaptions,
+  copyText,
+  isSingleArtistAlbum,
+  isTestSetAlbum,
+  negativeText,
+  promptText,
+  queryKeys,
+  sourceLabel,
+  uniqueArtistKeys,
+  writeStudioShotDrag,
+} from "@/data";
+import type { Album, Artwork } from "@/data/types";
 import { IconCopy, IconDownload, IconX } from "@/generation/components/icons";
 import { pushToast, useAgentStore, useArtistTaggingStore } from "@/state";
 import { openBubbleEditorInGallery } from "@/state/bubbleEditorStore";
@@ -54,7 +69,19 @@ export function ImageDetail({ item, onClose, onGenerate, onDelete, albumId, albu
   const p = asMeta(item?.params);
   const download = useDownloadPop();
   const [loadedRatio, setLoadedRatio] = useState<{ id: string; ratio: number } | null>(null);
-  const primaryArtist = (item?.artists || [])[0] || "";
+  const cachedAlbums = qc.getQueryData<Album[]>(queryKeys.albums);
+  const itemAlbum = item?.albumId ? cachedAlbums?.find((a) => a.id === item.albumId) : undefined;
+  const isSingleArtistScope = Boolean(
+    item?.albumId &&
+      (item.albumId === SINGLE_ARTIST_ALBUM_ID ||
+        item.albumId.startsWith(TEST_SET_ID_PREFIX) ||
+        isSingleArtistAlbum(itemAlbum) ||
+        isTestSetAlbum(itemAlbum)),
+  );
+  const primaryArtist =
+    isSingleArtistScope && uniqueArtistKeys(item?.artists).length === 1
+      ? (item?.artists || [])[0] || ""
+      : "";
   const [tagsDraft, setTagsDraft] = useState<string[]>([]);
   const [noteDraft, setNoteDraft] = useState("");
   const [tagInput, setTagInput] = useState("");

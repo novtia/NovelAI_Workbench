@@ -32,11 +32,29 @@ export function isGroupSepEl(n: Node | null | undefined): n is HTMLElement {
   return !!n && n.nodeType === 1 && (n as HTMLElement).hasAttribute(GROUP_SEP_ATTR);
 }
 
-function createGroupSepEl(): HTMLElement {
+function sepText(el: HTMLElement): string {
+  return el.getAttribute(GROUP_SEP_ATTR) === "0" ? "" : GROUP_SEP;
+}
+
+function createGroupSepEl(emitSep = true): HTMLElement {
   const s = document.createElement("span");
   s.className = "pg-sep";
   s.contentEditable = "false";
-  s.setAttribute(GROUP_SEP_ATTR, "");
+  s.setAttribute(GROUP_SEP_ATTR, emitSep ? "1" : "0");
+
+  const line = document.createElement("span");
+  line.className = "pg-sep-line";
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "pg-sep-btn";
+  btn.dataset.act = "insert-group";
+  btn.tabIndex = -1;
+  btn.title = "在此处添加新分组";
+  btn.setAttribute("aria-label", "在此处添加新分组");
+  btn.textContent = "+ 添加分组";
+
+  s.append(line, btn);
   return s;
 }
 
@@ -269,28 +287,38 @@ export function buildEditor(root: HTMLElement, value: string, opts?: { caret?: n
   root.textContent = "";
   const caret = opts?.caret;
   const parts = parsePromptGroups(value);
+  const hasGroup = parts.some((p) => p.type === "group");
+  if (hasGroup && parts[0]?.type === "group") {
+    root.appendChild(createGroupSepEl(false));
+  }
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
     if (part.type === "text") {
       const prevIsGroup = i > 0 && parts[i - 1].type === "group";
       const nextIsGroup = i + 1 < parts.length && parts[i + 1].type === "group";
-      // 两个分组之间仅有 § 或孤立逗号/空白时，渲染为隐藏分隔符，界面不再出现孤立逗号
+      // 两个分组之间仅有 § 或孤立逗号/空白时，渲染为分组间隔，界面不再出现孤立逗号
       if (prevIsGroup && nextIsGroup && /^[\s,，§]+$/.test(part.value)) {
-        root.appendChild(createGroupSepEl());
+        root.appendChild(createGroupSepEl(true));
         continue;
       }
       if (part.value === GROUP_SEP) {
-        root.appendChild(createGroupSepEl());
+        root.appendChild(createGroupSepEl(true));
         continue;
       }
       const rel = caret != null && caret >= part.start && caret <= part.end ? caret - part.start : null;
       appendSegments(root, part.value, rel);
       continue;
     }
+    if (i > 0 && parts[i - 1].type === "group") {
+      root.appendChild(createGroupSepEl(false));
+    }
     const gEl = createGroupEl(part.name);
     const rel = caret != null && caret >= part.bodyStart && caret <= part.bodyEnd ? caret - part.bodyStart : null;
     appendSegments(gEl, part.body, rel);
     root.appendChild(gEl);
+  }
+  if (hasGroup && parts[parts.length - 1]?.type === "group") {
+    root.appendChild(createGroupSepEl(false));
   }
   root.appendChild(endEl());
   refreshEmpty(root);
@@ -329,7 +357,7 @@ export function serializeNode(node: Node): string {
   node.childNodes.forEach((c) => {
     if (c.nodeType === 3) out += (c as Text).data;
     else if (isGroupBadgeEl(c)) return;
-    else if (isGroupSepEl(c)) out += GROUP_SEP;
+    else if (isGroupSepEl(c)) out += sepText(c);
     else if (isCardEl(c)) out += c.dataset.raw || "";
     else if (isGroupEl(c)) {
       const inner = serializeNode(c);
@@ -348,7 +376,7 @@ function groupPrefixLen(el: HTMLElement): number {
 function lenOf(n: Node): number {
   if (n.nodeType === 3) return (n as Text).data.length;
   if (isGroupBadgeEl(n)) return 0;
-  if (isGroupSepEl(n)) return GROUP_SEP.length;
+  if (isGroupSepEl(n)) return sepText(n).length;
   if (isCardEl(n)) return (n.dataset.raw || "").length;
   if (isGroupEl(n)) {
     const inner = serializeNode(n);
@@ -444,7 +472,7 @@ export function positionAt(root: HTMLElement, offset: number): { node: Node; off
       } else if (isGroupBadgeEl(c)) {
         continue;
       } else if (isGroupSepEl(c)) {
-        remaining = Math.max(0, remaining - GROUP_SEP.length);
+        remaining = Math.max(0, remaining - sepText(c).length);
         continue;
       } else if (isCardEl(c)) {
         if (remaining === 0) {
@@ -547,6 +575,10 @@ export function segmentBeforeCaret(root: HTMLElement): string | null {
   const take = (n: Node) => {
     if (n.nodeType === 3) text += (n as Text).data;
     else if (isGroupBadgeEl(n)) return;
+    else if (isGroupSepEl(n)) {
+      text += "\n";
+      return;
+    }
     else if (isCardEl(n)) text += "\n";
     else if (n.nodeName !== "BR") n.childNodes.forEach(take);
   };
