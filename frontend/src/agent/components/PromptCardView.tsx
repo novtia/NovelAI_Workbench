@@ -51,7 +51,7 @@ export type PromptCardData = {
 
 const MODE_LABELS: Record<string, string> = {
   illustration: "单张插画 / CG",
-  single_panel_comic: "单格漫画",
+  single_panel_comic: "单分镜漫画",
   multi_panel_comic: "多格漫画",
 };
 

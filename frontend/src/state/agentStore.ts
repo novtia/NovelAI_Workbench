@@ -650,7 +650,7 @@ export const useAgentStore = createTabScopedStore<AgentTabState>((tabId) => (set
         const session = await agentApi.createSession({
           providerId: cur?.providerId ?? undefined,
           model: cur?.model ?? undefined,
-          agentType: cur?.agentType ?? "general-purpose",
+          agentType: cur?.agentType ?? "default",
         });
         await useAgentSharedStore.getState().refreshSessions();
         set({

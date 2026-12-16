@@ -73,7 +73,14 @@ function summarizeSystemUpdate(reason: string, text: string): string {
   }
   if (reason === "mode_switch") {
     const m = trimmed.match(/from="([^"]+)"\s+to="([^"]+)"/);
-    if (m?.[1] && m?.[2]) return `${m[1]} → ${m[2]}`;
+    if (m?.[1] && m?.[2]) {
+      const modeNames: Record<string, string> = {
+        default: "默认模式",
+        comic: "漫画模式",
+        single_panel_comic: "单分镜漫画",
+      };
+      return `${modeNames[m[1]] ?? m[1]} → ${modeNames[m[2]] ?? m[2]}`;
+    }
   }
   if (reason === "setting_change") {
     if (trimmed.includes('mode="post_draw"')) return "气泡模式 → 后期手绘矢量气泡";

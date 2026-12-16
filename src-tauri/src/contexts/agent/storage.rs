@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
+use super::ai::agent::config::builtin::{normalize_agent_type, AGENT_DEFAULT};
 use super::error::{AppError, AppResult};
 use super::types::{
     AgentAttachment, AgentDailyUsageStat, AgentMessage, AgentModelUsageStat, AgentSession,
@@ -37,7 +38,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     title               TEXT NOT NULL,
     provider_id         TEXT,
     model               TEXT,
-    agent_type          TEXT NOT NULL DEFAULT 'general-purpose',
+    agent_type          TEXT NOT NULL DEFAULT 'default',
     system_prompt       TEXT NOT NULL DEFAULT '',
     history_turns       INTEGER NOT NULL DEFAULT 12,
     llm_params          TEXT,
@@ -212,7 +213,7 @@ impl AgentStore {
                 title: r.get(1)?,
                 provider_id: r.get(2)?,
                 model: r.get(3)?,
-                agent_type: r.get(4)?,
+                agent_type: normalize_agent_type(&r.get::<_, String>(4)?).to_string(),
                 updated_at: r.get(5)?,
                 created_at: r.get(6)?,
                 message_count: r.get(7)?,
@@ -259,9 +260,8 @@ impl AgentStore {
                 (!d.is_empty()).then(|| d.to_string())
             });
         let agent_type = agent_type
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("general-purpose")
+            .map(normalize_agent_type)
+            .unwrap_or(AGENT_DEFAULT)
             .to_string();
         let llm_params = settings.default_params.clone();
         let llm_params_json = serde_json::to_string(&llm_params)?;
@@ -310,7 +310,7 @@ impl AgentStore {
                     title: r.get(1)?,
                     provider_id: r.get(2)?,
                     model: r.get(3)?,
-                    agent_type: r.get(4)?,
+                    agent_type: normalize_agent_type(&r.get::<_, String>(4)?).to_string(),
                     system_prompt: r.get(5)?,
                     history_turns: r.get::<_, i64>(6).unwrap_or(DEFAULT_HISTORY_TURNS),
                     llm_params,
@@ -359,7 +359,7 @@ impl AgentStore {
         }
         if let Some(a) = agent_type {
             if !a.trim().is_empty() {
-                s.agent_type = a.trim().to_string();
+                s.agent_type = normalize_agent_type(a).to_string();
             }
         }
         if let Some(lp) = llm_params {

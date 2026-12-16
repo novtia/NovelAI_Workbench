@@ -265,14 +265,16 @@ impl QueryEngine for ProviderQueryEngine {
             } else {
                 crate::contexts::agent::ai::agent::config::prompts::BubblePromptMode::NaiBubble
             };
-            let initial_stage = if context.agent_type.as_deref() == Some("Plan") {
-                crate::contexts::agent::ai::agent::exec::stage::CreativeStage::Discovery
-            } else {
-                crate::contexts::agent::ai::agent::exec::stage::CreativeStage::PromptAndGenerate
-            };
+            let initial_creative_mode =
+                crate::contexts::agent::ai::agent::config::prompts::CreativeMode::from_agent_type(
+                    context.agent_type.as_deref().unwrap_or("default"),
+                );
+            let initial_stage =
+                crate::contexts::agent::ai::agent::exec::stage::CreativeStage::PromptAndGenerate;
             let mut stage_controller =
                 crate::contexts::agent::ai::agent::exec::stage::StageController::new(
                     initial_stage,
+                    initial_creative_mode,
                     initial_bubble_mode,
                     &chat.tools,
                 );

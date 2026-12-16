@@ -11,7 +11,8 @@ use super::ai::agent::config::definition::{AgentDefinition, AgentSource};
 use super::ai::agent::config::mcp::StaticMcpRegistry;
 use super::ai::agent::config::registry::AgentRegistry;
 use super::ai::agent::core::attachment::Attachment;
-use super::ai::agent::core::permission::{DefaultModeResolver, PlanModeResolver};
+use super::ai::agent::config::builtin::{normalize_agent_type, AGENT_DEFAULT};
+use super::ai::agent::core::permission::DefaultModeResolver;
 use super::ai::agent::core::task::TaskStore;
 use super::ai::agent::exec::engine::{ProviderEngine, ProviderQueryEngine};
 use super::ai::agent::exec::query::{QueryEngine, ToolEventCallback};
@@ -168,7 +169,7 @@ impl SubagentSessionHost for WorkbenchSubagentHost {
             Some(title),
             parent.as_ref().and_then(|s| s.provider_id.as_deref()),
             parent.as_ref().and_then(|s| s.model.as_deref()),
-            Some("general-purpose"),
+            Some(AGENT_DEFAULT),
             Some(parent_session_id),
             true,
         )?;
@@ -392,7 +393,7 @@ impl AgentService {
         );
 
         let resolver: Arc<dyn super::ai::agent::PermissionResolver> =
-            Arc::new(PlanModeResolver::new(DefaultModeResolver));
+            Arc::new(DefaultModeResolver);
         let query_engine: Arc<dyn QueryEngine> = Arc::new(ProviderQueryEngine::new(
             provider_engine.clone(),
             resolver,
@@ -1748,13 +1749,17 @@ impl AgentService {
         )?;
         let supports_mid_turn = chat_request.supports_mid_turn_system_input();
 
+        let resolved_agent_type = normalize_agent_type(&session.agent_type);
         let mut definition = self
             .registry
-            .get(&session.agent_type)
-            .or_else(|| self.registry.get("general-purpose"))
+            .get(resolved_agent_type)
+            .or_else(|| self.registry.get(AGENT_DEFAULT))
             .ok_or_else(|| AppError::Config("未找到可用的内置 Agent 定义".into()))?;
 
-        // 按「设置 → 漫画 → 气泡生成与嵌字模式」实时切换内置 Agent 提示词版本
+        let creative_mode =
+            super::ai::agent::config::prompts::CreativeMode::from_agent_type(&definition.agent_type);
+
+        // 按「设置 → 漫画 → 气泡生成与嵌字模式」实时切换漫画/单分镜模式提示词版本
         let bubble_mode = super::ai::agent::config::prompts::BubblePromptMode::from_setting(
             self.settings
                 .value("comic", "bubbleMode")
@@ -1768,33 +1773,23 @@ impl AgentService {
                 // 冻结首轮顶层 system_instruction 以保住前缀缓存
                 definition.system_prompt = baseline.frozen_system_prompt.clone();
             } else {
-                let initial_stage = if definition.agent_type == "Plan" {
-                    super::ai::agent::config::prompts::stage_prompt_discovery().to_string()
-                } else {
-                    super::ai::agent::config::prompts::stage_prompt_prompt_and_gen(bubble_mode)
-                };
+                let initial_stage =
+                    super::ai::agent::config::prompts::stage_prompt_prompt_and_gen(
+                        creative_mode,
+                        bubble_mode,
+                    );
                 definition.system_prompt = format!(
                     "{}\n\n{}",
                     super::ai::agent::config::prompts::INTERACTIONS_BASE_PROMPT,
                     initial_stage
                 );
             }
-        } else {
-            match definition.agent_type.as_str() {
-                "general-purpose" => {
-                    definition.system_prompt =
-                        super::ai::agent::config::prompts::general_purpose_prompt_for(bubble_mode);
-                }
-                "chat" => {
-                    definition.system_prompt =
-                        super::ai::agent::config::prompts::chat_prompt_for(bubble_mode);
-                }
-                "Plan" => {
-                    definition.system_prompt =
-                        super::ai::agent::config::prompts::plan_prompt_for(bubble_mode);
-                }
-                _ => {}
-            }
+        } else if matches!(
+            definition.agent_type.as_str(),
+            "default" | "comic" | "single_panel_comic"
+        ) {
+            definition.system_prompt =
+                super::ai::agent::config::prompts::prompt_for_mode(creative_mode, bubble_mode);
         }
 
         // 若当前会话在输入框绑定了有效的漫画项目，则注入 `<bound_project>` 项目提示词并透传给工具上下文
@@ -1929,10 +1924,11 @@ impl AgentService {
                 let mut baseline_dirty = false;
                 let mut updated = prev.clone();
 
-                if prev.last_agent_type != definition.agent_type {
+                let prev_agent_type = normalize_agent_type(&prev.last_agent_type);
+                if prev_agent_type != definition.agent_type {
                     let prev_tool_names: std::collections::HashSet<String> = self
                         .registry
-                        .get(&prev.last_agent_type)
+                        .get(prev_agent_type)
                         .map(|d| {
                             self.tools
                                 .filter_for_agent(&d.tools, &d.disallowed_tools)
@@ -1967,18 +1963,20 @@ impl AgentService {
                         .mid_turn_updates
                         .push(super::ai::chat::MidTurnSystemUpdate {
                             text: super::ai::agent::config::prompts::mode_switch_instruction(
-                                &prev.last_agent_type,
+                                prev_agent_type,
                                 &definition.agent_type,
+                                bubble_mode,
                             ),
                             added_tools,
                             removed_tool_names,
                             reason: super::ai::chat::MidTurnUpdateReason::ModeSwitch,
                         });
                     updated.last_agent_type = definition.agent_type.clone();
+                    updated.last_bubble_mode = bubble_mode_str.clone();
                     baseline_dirty = true;
-                }
-
-                if prev.last_bubble_mode != bubble_mode_str {
+                } else if creative_mode.uses_comic_bubbles()
+                    && prev.last_bubble_mode != bubble_mode_str
+                {
                     chat_request
                         .mid_turn_updates
                         .push(super::ai::chat::MidTurnSystemUpdate {

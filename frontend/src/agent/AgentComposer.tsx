@@ -7,10 +7,16 @@ import { useUiStore } from "@/state/uiStore";
 import { getThinkingControlSpec, resolveEffortForSpec } from "./thinkingCapabilities";
 
 const AGENT_MODES = [
-  { id: "general-purpose", label: "Agent" },
-  { id: "chat", label: "对话" },
-  { id: "Plan", label: "规划" },
+  { id: "default", label: "默认模式" },
+  { id: "comic", label: "漫画模式" },
+  { id: "single_panel_comic", label: "单分镜漫画" },
 ];
+
+function normalizeCreativeMode(raw: string | null | undefined): string {
+  const trimmed = (raw || "").trim();
+  if (trimmed === "comic" || trimmed === "single_panel_comic") return trimmed;
+  return "default";
+}
 
 type DraftNsfwCmd =
   | { kind: "none" }
@@ -111,7 +117,7 @@ export function AgentComposer() {
     currentProvider?.models[0]?.id ||
     "";
   const currentValue = currentProviderId && currentModel ? `${currentProviderId}::${currentModel}` : "";
-  const agentType = activeSession?.agentType || "general-purpose";
+  const agentType = normalizeCreativeMode(activeSession?.agentType);
 
   const { data: allAlbums = [] } = useAlbumsQuery();
   const comicProjects = useMemo(
@@ -521,7 +527,7 @@ export function AgentComposer() {
             className="ag-select ag-mode-select"
             value={agentType}
             onChange={(e) => void updateModel({ agentType: e.target.value })}
-            title="切换 Agent 模式"
+            title="切换创作模式"
           >
             {AGENT_MODES.map((m) => (
               <option key={m.id} value={m.id}>

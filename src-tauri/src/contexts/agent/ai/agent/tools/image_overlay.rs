@@ -81,10 +81,10 @@ impl ImageOverlayTool {
         Self {
             spec: ToolSpec {
                 name: TOOL_NAME.into(),
-                description: "将一张或多张高清单图遮盖/合成到底图（漫画整页或单图）指定区域，用于修补多格漫画远景/小格脸部鬼图、整格高清替换或局部叠图。\
+                description: "将一张或多张高清单图遮盖/合成到底图（漫画整页或单图）指定区域，仅用于修补已生成多格漫画的远景/小格脸部鬼图或整格高清替换（严禁用于代替 NAI V5 原生生成单分镜叠图）。\
                     支持两种动作：\
                     1) action=\"grid\"：给底图叠加 0.1~0.9 归一化坐标网格并返回视觉附件与宽高，方便精准读出目标区域 [x1, y1, x2, y2]；\
-                    2) action=\"composite\"：按归一化坐标将单图缩放裁切并遮盖到底图上，支持 canvas_scale（如 1.5~2.0 倍放大底图以保留高清单图细节）、src_crop 源图裁切、cover/contain/stretch 适配、矩形/椭圆软羽化融合与可选边框。\
+                    2) action=\"composite\"：按归一化坐标将单图缩放裁切并遮盖到底图上，支持 canvas_scale（如 1.5~2.0 倍放大底图以保留高清单图细节）、src_crop 源图裁切、cover/contain/stretch 适配、矩形/椭圆软羽化融合与可选极细描边。\
                     成图自动保留原图元数据、存入工作台历史并返回 wb:// 地址与视觉附件供模型自检。"
                     .into(),
                 schema: json!({
@@ -210,8 +210,8 @@ impl ImageOverlayTool {
                                     "border_width": {
                                         "type": "integer",
                                         "minimum": 0,
-                                        "maximum": 40,
-                                        "description": "可选：在 rect 贴图四周描边宽度（像素，默认 0；需要补齐漫画白沟或细黑框时可设 2~6）。"
+                                        "maximum": 8,
+                                        "description": "可选：在 rect 贴图四周描边宽度（像素，默认 0 无边框；确需补齐极细漫画分割线时仅设 1~2，严禁粗白边）。"
                                     },
                                     "border_color": {
                                         "type": "string",
@@ -599,7 +599,7 @@ impl Tool for ImageOverlayTool {
                         .get("border_width")
                         .and_then(Value::as_u64)
                         .unwrap_or(0)
-                        .min(40) as u32,
+                        .min(8) as u32,
                     border_color: item
                         .get("border_color")
                         .and_then(Value::as_str)

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::contexts::agent::ai::agent::config::builtin::{AGENT_FORK, AGENT_GENERAL_PURPOSE};
+use crate::contexts::agent::ai::agent::config::builtin::{AGENT_DEFAULT, AGENT_FORK};
 use crate::contexts::agent::ai::agent::config::definition::AgentDefinition;
 use crate::contexts::agent::ai::agent::config::mcp::McpRegistry;
 use crate::contexts::agent::ai::agent::config::registry::AgentRegistry;
@@ -527,7 +527,7 @@ impl AgentTool {
         if self.fork_enabled && !self.is_forked_worker {
             return Ok(AGENT_FORK.into());
         }
-        Ok(AGENT_GENERAL_PURPOSE.into())
+        Ok(AGENT_DEFAULT.into())
     }
 
     /// Describe a finished run to the parent.
