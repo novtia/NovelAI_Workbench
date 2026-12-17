@@ -259,3 +259,17 @@ export async function exportFolder(
     numberPages: opts?.numberPages ?? true,
   });
 }
+
+export async function exportEntries(
+  batch: { itemIds?: string[]; docIds?: string[]; albumIds?: string[] },
+  opts?: { destDir?: string; recursive?: boolean; numberPages?: boolean },
+) {
+  return call<ExportFolderResult>("gallery_export_entries", {
+    itemIds: batch.itemIds ?? [],
+    docIds: batch.docIds ?? [],
+    albumIds: batch.albumIds ?? [],
+    destDir: opts?.destDir,
+    recursive: opts?.recursive ?? true,
+    numberPages: opts?.numberPages ?? false,
+  });
+}

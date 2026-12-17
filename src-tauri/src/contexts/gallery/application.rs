@@ -1606,6 +1606,136 @@ impl GalleryService {
         Ok(json!({ "roots": roots }))
     }
 
+    fn sanitize_export_name(raw: &str, fallback: &str) -> String {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    || c.is_control()
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+        if trimmed.is_empty() {
+            fallback.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn dedupe_export_name(used: &mut std::collections::HashSet<String>, fname: String) -> String {
+        if used.insert(fname.to_lowercase()) {
+            return fname;
+        }
+        let path = std::path::Path::new(&fname);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&fname);
+        let ext = path.extension().and_then(|s| s.to_str());
+        let mut n = 2usize;
+        loop {
+            let candidate = match ext {
+                Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
+                _ => format!("{stem}_{n}"),
+            };
+            if used.insert(candidate.to_lowercase()) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_album_recursive(
+        &self,
+        aid: &str,
+        cur_dir: &std::path::Path,
+        all_albums: &[Value],
+        recursive: bool,
+        number_pages: bool,
+        image_count: &mut usize,
+        doc_count: &mut usize,
+        folder_count: &mut usize,
+        depth: usize,
+    ) -> Res<()> {
+        std::fs::create_dir_all(cur_dir)
+            .map_err(|e| DomainError::internal(format!("创建目录失败：{e}")))?;
+        let mut used_names = std::collections::HashSet::new();
+        let items = self.list_items(aid, false, None, 0, "manual")?;
+        let pad = if items.len() >= 100 { 3 } else { 2 };
+        for (idx, it) in items.iter().enumerate() {
+            let hash = it["hash"].as_str().unwrap_or("");
+            let Some(bytes) = self.k.blobs.get(hash) else {
+                continue;
+            };
+            let ext = file_ext(&bytes);
+            let raw_name = it["name"].as_str().unwrap_or("page");
+            let safe = Self::sanitize_export_name(raw_name, &format!("page_{}", idx + 1));
+            let has_ext = std::path::Path::new(&safe)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| !s.is_empty() && s.len() <= 5)
+                .unwrap_or(false);
+            let base_with_ext = if has_ext { safe } else { format!("{safe}.{ext}") };
+            let fname = if number_pages {
+                format!("{:0width$}_{}", idx + 1, base_with_ext, width = pad)
+            } else {
+                base_with_ext
+            };
+            let final_name = Self::dedupe_export_name(&mut used_names, fname);
+            let dest = cur_dir.join(final_name);
+            std::fs::write(&dest, &bytes)
+                .map_err(|e| DomainError::internal(format!("写入图片失败：{e}")))?;
+            *image_count += 1;
+        }
+        for doc in self.list_docs(aid).unwrap_or_default() {
+            let raw_name = doc["name"].as_str().unwrap_or("note");
+            let safe = Self::sanitize_export_name(raw_name, "note");
+            let fname = if safe.ends_with(".md") || safe.ends_with(".txt") {
+                safe
+            } else {
+                format!("{safe}.md")
+            };
+            let final_name = Self::dedupe_export_name(&mut used_names, fname);
+            let content = doc["content"].as_str().unwrap_or("");
+            std::fs::write(cur_dir.join(final_name), content.as_bytes())
+                .map_err(|e| DomainError::internal(format!("写入文档失败：{e}")))?;
+            *doc_count += 1;
+        }
+        if recursive && depth < 16 {
+            for child in all_albums {
+                if child["parentId"].as_str() == Some(aid) {
+                    if let Some(cid) = child["id"].as_str() {
+                        let cname = Self::sanitize_export_name(
+                            child["name"].as_str().unwrap_or("folder"),
+                            "folder",
+                        );
+                        let final_cname = Self::dedupe_export_name(&mut used_names, cname);
+                        *folder_count += 1;
+                        self.export_album_recursive(
+                            cid,
+                            &cur_dir.join(final_cname),
+                            all_albums,
+                            recursive,
+                            number_pages,
+                            image_count,
+                            doc_count,
+                            folder_count,
+                            depth + 1,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 将目录（可选递归子目录）中的图片与文本文档按页序批量导出到本地磁盘文件夹。
     pub fn export_folder_to_disk(
         &self,
@@ -1618,27 +1748,6 @@ impl GalleryService {
             .get_album(album_id)?
             .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
             .ok_or_else(|| DomainError::not_found("目录不存在"))?;
-        let sanitize = |raw: &str, fallback: &str| -> String {
-            let cleaned: String = raw
-                .trim()
-                .chars()
-                .map(|c| {
-                    if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-                        || c.is_control()
-                    {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
-            if trimmed.is_empty() {
-                fallback.to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
 
         let all_albums: Vec<Value> = self
             .list_albums(false)?
@@ -1646,7 +1755,10 @@ impl GalleryService {
             .filter(|a| !is_test_set_album(Some(a)))
             .collect();
 
-        let root_name = sanitize(root_album["name"].as_str().unwrap_or("export"), "export");
+        let root_name = Self::sanitize_export_name(
+            root_album["name"].as_str().unwrap_or("export"),
+            "export",
+        );
         let export_dir = dest_root.join(&root_name);
         std::fs::create_dir_all(&export_dir)
             .map_err(|e| DomainError::internal(format!("创建导出目录失败：{e}")))?;
@@ -1655,96 +1767,12 @@ impl GalleryService {
         let mut doc_count = 0usize;
         let mut folder_count = 1usize;
 
-        #[allow(clippy::too_many_arguments)]
-        fn export_one(
-            svc: &GalleryService,
-            aid: &str,
-            cur_dir: &std::path::Path,
-            all_albums: &[Value],
-            recursive: bool,
-            number_pages: bool,
-            sanitize: &dyn Fn(&str, &str) -> String,
-            image_count: &mut usize,
-            doc_count: &mut usize,
-            folder_count: &mut usize,
-            depth: usize,
-        ) -> Res<()> {
-            std::fs::create_dir_all(cur_dir)
-                .map_err(|e| DomainError::internal(format!("创建目录失败：{e}")))?;
-            let items = svc.list_items(aid, false, None, 0, "manual")?;
-            let pad = if items.len() >= 100 { 3 } else { 2 };
-            for (idx, it) in items.iter().enumerate() {
-                let hash = it["hash"].as_str().unwrap_or("");
-                let Some(bytes) = svc.k.blobs.get(hash) else {
-                    continue;
-                };
-                let ext = file_ext(&bytes);
-                let raw_name = it["name"].as_str().unwrap_or("page");
-                let safe = sanitize(raw_name, &format!("page_{}", idx + 1));
-                let has_ext = std::path::Path::new(&safe)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| !s.is_empty() && s.len() <= 5)
-                    .unwrap_or(false);
-                let base_with_ext = if has_ext { safe } else { format!("{safe}.{ext}") };
-                let fname = if number_pages {
-                    format!("{:0width$}_{}", idx + 1, base_with_ext, width = pad)
-                } else {
-                    base_with_ext
-                };
-                let dest = cur_dir.join(fname);
-                std::fs::write(&dest, &bytes)
-                    .map_err(|e| DomainError::internal(format!("写入图片失败：{e}")))?;
-                *image_count += 1;
-            }
-            for doc in svc.list_docs(aid).unwrap_or_default() {
-                let raw_name = doc["name"].as_str().unwrap_or("note");
-                let safe = sanitize(raw_name, "note");
-                let fname = if safe.ends_with(".md") || safe.ends_with(".txt") {
-                    safe
-                } else {
-                    format!("{safe}.md")
-                };
-                let content = doc["content"].as_str().unwrap_or("");
-                std::fs::write(cur_dir.join(fname), content.as_bytes())
-                    .map_err(|e| DomainError::internal(format!("写入文档失败：{e}")))?;
-                *doc_count += 1;
-            }
-            if recursive && depth < 16 {
-                for child in all_albums {
-                    if child["parentId"].as_str() == Some(aid) {
-                        if let Some(cid) = child["id"].as_str() {
-                            let cname =
-                                sanitize(child["name"].as_str().unwrap_or("folder"), "folder");
-                            *folder_count += 1;
-                            export_one(
-                                svc,
-                                cid,
-                                &cur_dir.join(cname),
-                                all_albums,
-                                recursive,
-                                number_pages,
-                                sanitize,
-                                image_count,
-                                doc_count,
-                                folder_count,
-                                depth + 1,
-                            )?;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        export_one(
-            self,
+        self.export_album_recursive(
             album_id,
             &export_dir,
             &all_albums,
             recursive,
             number_pages,
-            &sanitize,
             &mut image_count,
             &mut doc_count,
             &mut folder_count,
@@ -1753,6 +1781,125 @@ impl GalleryService {
 
         Ok(json!({
             "exportDir": export_dir.to_string_lossy(),
+            "imageCount": image_count,
+            "docCount": doc_count,
+            "folderCount": folder_count,
+        }))
+    }
+
+    /// 将选中的图片、文档与目录批量导出到本地磁盘文件夹（选中几项导出几项）。
+    pub fn export_entries_to_disk(
+        &self,
+        item_ids: &[String],
+        doc_ids: &[String],
+        album_ids: &[String],
+        dest_root: &std::path::Path,
+        recursive: bool,
+        number_pages: bool,
+    ) -> Res<Value> {
+        std::fs::create_dir_all(dest_root)
+            .map_err(|e| DomainError::internal(format!("创建导出目录失败：{e}")))?;
+
+        let mut used_names = std::collections::HashSet::new();
+        let mut seen_items = std::collections::HashSet::new();
+        let mut seen_docs = std::collections::HashSet::new();
+        let mut seen_albums = std::collections::HashSet::new();
+
+        let mut image_count = 0usize;
+        let mut doc_count = 0usize;
+        let mut folder_count = 0usize;
+
+        let pad = if item_ids.len() >= 100 { 3 } else { 2 };
+        for (idx, id) in item_ids.iter().enumerate() {
+            if !seen_items.insert(id.as_str()) {
+                continue;
+            }
+            let Some(it) = self.get_item(id, false)? else {
+                continue;
+            };
+            let hash = it["hash"].as_str().unwrap_or("");
+            let Some(bytes) = self.k.blobs.get(hash) else {
+                continue;
+            };
+            let ext = file_ext(&bytes);
+            let raw_name = it["name"].as_str().unwrap_or("image");
+            let safe = Self::sanitize_export_name(raw_name, &format!("image_{}", idx + 1));
+            let has_ext = std::path::Path::new(&safe)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| !s.is_empty() && s.len() <= 5)
+                .unwrap_or(false);
+            let base_with_ext = if has_ext { safe } else { format!("{safe}.{ext}") };
+            let fname = if number_pages {
+                format!("{:0width$}_{}", idx + 1, base_with_ext, width = pad)
+            } else {
+                base_with_ext
+            };
+            let final_name = Self::dedupe_export_name(&mut used_names, fname);
+            std::fs::write(dest_root.join(final_name), &bytes)
+                .map_err(|e| DomainError::internal(format!("写入图片失败：{e}")))?;
+            image_count += 1;
+        }
+
+        for id in doc_ids {
+            if !seen_docs.insert(id.as_str()) {
+                continue;
+            }
+            let Some(doc) = self.get_doc(id)? else {
+                continue;
+            };
+            let raw_name = doc["name"].as_str().unwrap_or("note");
+            let safe = Self::sanitize_export_name(raw_name, "note");
+            let fname = if safe.ends_with(".md") || safe.ends_with(".txt") {
+                safe
+            } else {
+                format!("{safe}.md")
+            };
+            let final_name = Self::dedupe_export_name(&mut used_names, fname);
+            let content = doc["content"].as_str().unwrap_or("");
+            std::fs::write(dest_root.join(final_name), content.as_bytes())
+                .map_err(|e| DomainError::internal(format!("写入文档失败：{e}")))?;
+            doc_count += 1;
+        }
+
+        if !album_ids.is_empty() {
+            let all_albums: Vec<Value> = self
+                .list_albums(false)?
+                .into_iter()
+                .filter(|a| !is_test_set_album(Some(a)))
+                .collect();
+            for aid in album_ids {
+                if !seen_albums.insert(aid.as_str()) {
+                    continue;
+                }
+                let Some(album) = self
+                    .get_album(aid)?
+                    .filter(|a| !a["deleted"].as_bool().unwrap_or(false))
+                else {
+                    continue;
+                };
+                let cname = Self::sanitize_export_name(
+                    album["name"].as_str().unwrap_or("folder"),
+                    "folder",
+                );
+                let final_cname = Self::dedupe_export_name(&mut used_names, cname);
+                folder_count += 1;
+                self.export_album_recursive(
+                    aid,
+                    &dest_root.join(final_cname),
+                    &all_albums,
+                    recursive,
+                    true,
+                    &mut image_count,
+                    &mut doc_count,
+                    &mut folder_count,
+                    0,
+                )?;
+            }
+        }
+
+        Ok(json!({
+            "exportDir": dest_root.to_string_lossy(),
             "imageCount": image_count,
             "docCount": doc_count,
             "folderCount": folder_count,
@@ -2078,6 +2225,25 @@ mod tests {
             .join("脚本分镜")
             .join("第01话分镜.md")
             .exists());
+
+        // 6.5 按选中条目批量导出（选中几张导出几张）
+        let sel_export_one = dir.path().join("exported_sel_one");
+        let rep_one = svc
+            .export_entries_to_disk(std::slice::from_ref(&id2), &[], &[], &sel_export_one, true, false)
+            .unwrap();
+        assert_eq!(rep_one["imageCount"].as_u64(), Some(1));
+        assert!(sel_export_one.join("封面.png").exists());
+        assert!(!sel_export_one.join("p1.png").exists());
+
+        let sel_export_two = dir.path().join("exported_sel_two");
+        let rep_two = svc
+            .export_entries_to_disk(&[id1.clone(), id2.clone()], std::slice::from_ref(&doc_id), &[], &sel_export_two, true, false)
+            .unwrap();
+        assert_eq!(rep_two["imageCount"].as_u64(), Some(2));
+        assert_eq!(rep_two["docCount"].as_u64(), Some(1));
+        assert!(sel_export_two.join("p1.png").exists());
+        assert!(sel_export_two.join("封面.png").exists());
+        assert!(sel_export_two.join("第01话分镜.md").exists());
 
         // 7. 递归删除项目，子目录与文档应一并清理
         svc.delete_album(&proj_id).unwrap();

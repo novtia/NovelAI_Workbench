@@ -75,6 +75,7 @@ import { createLogger } from "@/lib/logger";
 const log = createLogger("studio");
 
 const notified = new Set<string>();
+const trackedJobs = new Set<string>();
 let draftTimer = 0;
 /** 最近一次拖进来的图片文件；元数据弹窗里点「图生图」时拿它当底图。 */
 let lastDropped: File | null = null;
@@ -216,7 +217,10 @@ function pushSessionItems(job: Job) {
     added.push({ ...rec, jobId: job.id, sample: added.length });
   }
   s.setSession([...added, ...rest]);
-  if (!watch) return;
+  if (!watch) {
+    if (!s.currentId && added[0]) showShot(added[0]);
+    return;
+  }
   const index = Math.min(watch.sample ?? 0, Math.max(0, added.length - 1));
   showShot(added[index] || added[0] || rest.find((shot) => !shot.pending) || null);
 }
@@ -257,13 +261,15 @@ function applyStudioJob(job: Job) {
   if (job.source !== "studio") return;
   const s = useStudioStore.getState();
   if (jobIsActive(job)) {
+    trackedJobs.add(job.id);
     startBusy(job);
     return;
   }
-  if (s.studioJobId && job.id !== s.studioJobId) return;
-  if (!s.studioJobId && !notified.has(job.id)) return;
+  const isTracked = trackedJobs.has(job.id) || (Boolean(s.studioJobId) && job.id === s.studioJobId);
+  if (!isTracked) return;
   if (notified.has(job.id)) return;
   notified.add(job.id);
+  trackedJobs.delete(job.id);
   if (job.status === "done") {
     pushSessionItems(job);
     pushToast(`已生成 ${(job.items || []).length} 张`, "ok");
@@ -425,16 +431,19 @@ function dropForeignPending(mine: Job[], known: Job[]) {
 }
 
 /** 同步「当前标签」的生图任务（外面用 runInTab 指定标签）。 */
-function syncTabJobs(studio: Job[], all: Job[]) {
+export function syncTabJobs(studio: Job[], all: Job[]) {
   dropForeignPending(studio, all);
   const active = studio.filter((j) => jobIsActive(j));
   const s = useStudioStore.getState();
-  const current = (s.studioJobId && studio.find((j) => j.id === s.studioJobId)) || active[0];
-  if (current && jobIsActive(current)) {
+  const hadSelection = Boolean(s.currentId);
+  for (const job of active) {
+    trackedJobs.add(job.id);
+    ensurePending(job);
+    paintPending(job);
+  }
+  const current = (s.studioJobId && active.find((j) => j.id === s.studioJobId)) || active[0];
+  if (current) {
     startBusy(current);
-    const hadSelection = Boolean(useStudioStore.getState().currentId);
-    ensurePending(current);
-    paintPending(current);
     if (!hadSelection) {
       const slot = useStudioStore.getState().session.find((shot) => shot.pending && shot.jobId === current.id && shot.sample === 0);
       if (slot) showShot(slot);
@@ -444,8 +453,9 @@ function syncTabJobs(studio: Job[], all: Job[]) {
     if (jobIsActive(job)) continue;
     applyStudioJob(job);
   }
-  if (!active.length && s.busy && s.studioJobId) {
-    log.debug("syncTabJobs.clear_busy", { studioJobId: s.studioJobId, totalStudioJobs: studio.length });
+  const after = useStudioStore.getState();
+  if (!active.length && after.busy && after.studioJobId) {
+    log.debug("syncTabJobs.clear_busy", { studioJobId: after.studioJobId, totalStudioJobs: studio.length });
     endBusy();
   }
 }
@@ -662,6 +672,7 @@ export function useStudioActions() {
       setJobTab(job.id, tabId);
       runInTab(tabId, () => {
         notified.delete(job.id);
+        trackedJobs.add(job.id);
         startBusy(job);
         ensurePending(job);
         const slot = useStudioStore.getState().session.find((shot) => shot.pending && shot.jobId === job.id && shot.sample === 0);

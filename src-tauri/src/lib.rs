@@ -72,6 +72,22 @@ pub fn run() {
         })
         .register_asynchronous_uri_scheme_protocol("wb", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
+            if request.uri().path().trim_end_matches('/') == "/media/proxy" {
+                tauri::async_runtime::spawn(async move {
+                    let response = match app.try_state::<Arc<app::Services>>() {
+                        Some(svc) => protocol::handle_media_proxy(svc.inner(), &request).await,
+                        None => {
+                            let mut r = tauri::http::Response::new(std::borrow::Cow::Borrowed(
+                                &b"starting"[..],
+                            ));
+                            *r.status_mut() = tauri::http::StatusCode::SERVICE_UNAVAILABLE;
+                            r
+                        }
+                    };
+                    responder.respond(response);
+                });
+                return;
+            }
             tauri::async_runtime::spawn_blocking(move || {
                 let response = match app.try_state::<Arc<app::Services>>() {
                     Some(svc) => protocol::handle(svc.inner(), &request),
@@ -168,6 +184,7 @@ pub fn run() {
             commands::gallery_move_doc,
             commands::gallery_delete_doc,
             commands::gallery_export_folder,
+            commands::gallery_export_entries,
             commands::lottery_get_board,
             commands::lottery_put_board,
             commands::lottery_list_batches,
@@ -210,6 +227,7 @@ pub fn run() {
             commands::media_search_artists,
             commands::media_get_artist_preview,
             commands::media_get_post,
+            commands::media_fetch_url,
             commands::media_open_cf_verify,
             commands::media_check_cf_status,
             commands::media_import_to_album,

@@ -59,10 +59,14 @@ function MediaPostCard({
   onOpenDetail: (mergedPost: MediaPost) => void;
 }) {
   const isAiTag = post.siteKind === "aitag";
-  // AI TAG 列表项自动拉取详情缓存，修正首图缩略图地址
+  const [imgFailed, setImgFailed] = useState(false);
+  // 列表项本身已包含缩略图地址，避免一页 60 张卡片同时触发 N+1 详情请求风暴；
+  // 仅当首图缺失或加载失败时，才按需拉取单条详情以修正缩略图地址。
+  const needDetailFallback =
+    isAiTag && (imgFailed || !(post.previewUrl || post.sampleUrl || post.fileUrl));
   const detailQ = useMediaPostDetailQuery(
-    isAiTag ? post.siteId : "",
-    isAiTag ? post.id : null,
+    needDetailFallback ? post.siteId : "",
+    needDetailFallback ? post.id : null,
   );
 
   const qc = useQueryClient();
@@ -154,6 +158,9 @@ function MediaPostCard({
             alt={merged.title}
             loading="lazy"
             decoding="async"
+            onError={() => {
+              if (isAiTag && !imgFailed) setImgFailed(true);
+            }}
           />
         ) : null}
         {merged.aiType ? (

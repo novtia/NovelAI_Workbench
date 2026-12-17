@@ -1,19 +1,26 @@
 import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Images,
+  Link2,
   RefreshCw,
   Search,
   ShieldCheck,
   Users,
   X,
 } from "lucide-react";
+import { mediaApi } from "@/api";
 import {
+  cleanMediaErrorMessage,
+  isCfChallengeError,
+  queryKeys,
   splitBuiltinAndCustomSites,
   type MediaTagCategory,
   type MediaTagSuggestion,
 } from "@/data";
 import {
+  pushToast,
   useMediaSitesQuery,
   useMediaStore,
   useMediaTagSuggestQuery,
@@ -73,6 +80,8 @@ export function MediaToolbar({
   const setRating = useMediaStore((s) => s.setRating);
   const setAiTypeFilter = useMediaStore((s) => s.setAiTypeFilter);
   const setShowR18 = useMediaStore((s) => s.setShowR18);
+  const openPostDetail = useMediaStore((s) => s.openPostDetail);
+  const qc = useQueryClient();
 
   const sitesQ = useMediaSitesQuery();
   const { builtins } = splitBuiltinAndCustomSites(sitesQ.data || []);
@@ -84,6 +93,8 @@ export function MediaToolbar({
 
   const [draftQuery, setDraftQuery] = useState(query);
   const [draftPrompt, setDraftPrompt] = useState(promptQuery);
+  const [draftUrl, setDraftUrl] = useState("");
+  const [urlLoading, setUrlLoading] = useState(false);
   const [suggestCategory, setSuggestCategory] = useState<"all" | "artist">("all");
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [debouncedToken, setDebouncedToken] = useState("");
@@ -136,9 +147,88 @@ export function MediaToolbar({
     submitSearch(nextQuery.trim(), isAiTag ? draftPrompt : "");
   }
 
+  async function handleFetchUrl(rawUrl: string) {
+    const clean = rawUrl.trim();
+    if (!clean || urlLoading) return;
+    setUrlLoading(true);
+    try {
+      const res = await mediaApi.fetchByUrl(clean, siteId);
+      if (res.kind === "post") {
+        qc.setQueryData(queryKeys.mediaPost(res.siteId, res.post.id), res.post);
+        openPostDetail(res.post);
+        pushToast(`已加载作品 #${res.post.id}`);
+      } else if (res.kind === "feed") {
+        const nextSort: MediaSort =
+          res.sort === "monthly" || res.sort === "score" || res.sort === "favcount"
+            ? res.sort
+            : "new";
+        const nextAiType: MediaAiTypeFilter =
+          res.aiTypeFilter === "NAI" ||
+          res.aiTypeFilter === "SD" ||
+          res.aiTypeFilter === "ComfyUI"
+            ? res.aiTypeFilter
+            : "all";
+        const targetSiteId = res.siteId || siteId;
+        qc.setQueryData(
+          queryKeys.mediaFeed(
+            targetSiteId,
+            res.query,
+            res.promptQuery,
+            res.page,
+            nextSort,
+            rating,
+            nextAiType,
+            res.showR18,
+          ),
+          {
+            site: res.site,
+            page: res.page,
+            hasMore: res.hasMore,
+            total: res.total,
+            posts: res.posts,
+          },
+        );
+        if (targetSiteId !== siteId) {
+          enterSite(targetSiteId, res.query, "feed");
+        }
+        submitSearch(res.query, res.promptQuery);
+        setSort(nextSort);
+        if (targetSiteId === "aitag") {
+          setAiTypeFilter(nextAiType);
+          setShowR18(res.showR18);
+        }
+        if (res.page > 1) {
+          setPage(res.page);
+        }
+        pushToast(`已按 URL 加载第 ${res.page} 页数据（${res.posts.length} 条）`);
+      } else {
+        pushToast("已成功获取目标 API 数据");
+      }
+    } catch (err) {
+      if (isCfChallengeError(err)) {
+        onOpenVerify();
+        pushToast("站点需要完成安全验证，已为您打开验证窗口", "error");
+      } else {
+        pushToast(cleanMediaErrorMessage(err), "error");
+      }
+    } finally {
+      setUrlLoading(false);
+    }
+  }
+
+  function onUrlSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    void handleFetchUrl(draftUrl);
+  }
+
   function onSearchSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSuggestOpen(false);
+    const trimmed = draftQuery.trim();
+    if (/^https?:\/\//i.test(trimmed)) {
+      void handleFetchUrl(trimmed);
+      return;
+    }
     submitSearch(draftQuery, isAiTag ? draftPrompt : "");
   }
 
@@ -312,6 +402,40 @@ export function MediaToolbar({
 
             <button type="submit" className="btn btn-primary m-search-submit">
               检索
+            </button>
+          </form>
+        ) : null}
+
+        {/* AI TAG 专属 URL 直达框：支持直接填写作品链接或搜索/排行链接获取数据 */}
+        {mode === "feed" && isAiTag ? (
+          <form className="m-url-form" onSubmit={onUrlSubmit}>
+            <div className="m-search-box url">
+              <Link2 className="m-search-ico" aria-hidden="true" />
+              <input
+                type="text"
+                placeholder="直接填写 AI TAG URL（如 https://aitag.win/i/123456）…"
+                value={draftUrl}
+                disabled={urlLoading}
+                onChange={(e) => setDraftUrl(e.target.value)}
+              />
+              {draftUrl ? (
+                <button
+                  type="button"
+                  className="m-search-clear"
+                  title="清空 URL"
+                  onClick={() => setDraftUrl("")}
+                >
+                  <X />
+                </button>
+              ) : null}
+            </div>
+            <button
+              type="submit"
+              className="btn m-url-submit"
+              disabled={urlLoading || !draftUrl.trim()}
+              title="直接解析该 AI TAG 链接并获取数据"
+            >
+              {urlLoading ? "获取中…" : "直达"}
             </button>
           </form>
         ) : null}

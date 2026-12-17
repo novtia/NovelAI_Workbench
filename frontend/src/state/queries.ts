@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { galleryApi, generationApi, lotteryApi, mediaApi } from "@/api";
 import { queryKeys } from "@/data/queryKeys";
 import { isTestSetAlbum } from "@/data/singleArtist";
@@ -136,6 +136,8 @@ export function useMediaFeedQuery(enabled = true) {
         showR18,
       }),
     enabled: enabled && mode === "feed" && Boolean(siteId),
+    staleTime: 2 * 60 * 1000,
+    placeholderData: keepPreviousData,
     retry: false,
   });
 }
@@ -186,6 +188,8 @@ export function useMediaArtistsQuery(enabled = true) {
         limit: 24,
       }),
     enabled: enabled && mode === "artists" && Boolean(siteId),
+    staleTime: 2 * 60 * 1000,
+    placeholderData: keepPreviousData,
     retry: false,
   });
 }
@@ -215,6 +219,8 @@ export function useMediaArtistPostsQuery(artistName: string, page: number, enabl
         rating: "all",
       }),
     enabled: enabled && Boolean(clean),
+    staleTime: 2 * 60 * 1000,
+    placeholderData: keepPreviousData,
     retry: false,
   });
 }

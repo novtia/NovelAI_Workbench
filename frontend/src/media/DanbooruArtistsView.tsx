@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
@@ -46,8 +46,32 @@ function ArtistCard({
   singleAlbumId: string;
   onOpenDetail: () => void;
 }) {
-  // 自动为该画师抓取 1 张代表作品图（解决原版 Danbooru 画师列表无图痛点）
-  const previewQ = useMediaArtistPreviewQuery(artist.name, true);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [inView, setInView] = useState(false);
+
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el || inView) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "320px 0px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [inView]);
+
+  // 仅在画师有作品且卡片接近视口时再抓取 1 张代表作品图，避免整页 24 个并发请求风暴
+  const shouldFetchPreview = inView && artist.postCount > 0 && !artist.previewPost;
+  const previewQ = useMediaArtistPreviewQuery(artist.name, shouldFetchPreview);
   const previewPost = previewQ.data?.post || artist.previewPost || null;
   const thumbUrl = previewPost
     ? mediaProxyImageUrl(
@@ -90,6 +114,7 @@ function ArtistCard({
 
   return (
     <div
+      ref={cardRef}
       className="m-db-artist-card"
       role="button"
       tabIndex={0}

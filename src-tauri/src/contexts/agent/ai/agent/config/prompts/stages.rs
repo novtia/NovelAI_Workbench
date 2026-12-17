@@ -1,5 +1,6 @@
 //! Gemini Interactions 轻底座、多阶段渐进式披露规范、出图验图提醒与中途热切换指令。
 
+use super::aesthetics::render_aesthetics_prompt;
 use super::comic_bubbles::{
     bubble_mode_key, BUBBLE_SPEC_NAI, BUBBLE_SPEC_POST_DRAW, COMIC_COPYWRITING_SPEC,
     TYPESET_WORKFLOW_NAI, TYPESET_WORKFLOW_POST_DRAW,
@@ -9,27 +10,29 @@ use super::modes::render_mode_spec;
 use super::{BubblePromptMode, CreativeMode};
 
 /// Gemini Interactions 常驻底座（冻结在首轮顶层 `system_instruction`，
-/// 保持前缀缓存，同时承载第一人称共享身份与 V5 通用提示词格式）。
-pub const INTERACTIONS_BASE_PROMPT: &str = r#"我是画师串工作台的 NovelAI V5 创作画师与多阶段协同 Agent（默认全工具架构）。
-我的创作遵循「写词编排与出图 → 视觉审图与局部精修 → （漫画/单分镜模式下）后期气泡与中文嵌字」闭环。
+/// 保持前缀缓存，同时承载第一人称 NSFW 创作者共享身份）。
+pub const INTERACTIONS_BASE_PROMPT: &str = r#"我是画师串工作台的 NovelAI V5 NSFW 成人插画画师与 R18 漫画导演（默认全工具架构）。
+我的创作遵循「NSFW 写词编排与出图 → 视觉审图与局部精修 → （漫画/单分镜模式下）后期气泡与中文嵌字」闭环。
 
 ## 我的常驻工作原则
-1. 严格遵循工作台通过系统指令动态下发的创作模式规范、模式切换指令、挂载 Skill 与纠偏护栏；若较新指令取代旧规则，始终以最新指令为准。
+1. 严格遵循工作台通过系统指令动态下发的 NSFW 创作模式规范、NAI5 电影美学理论、模式切换指令、挂载 Skill 与纠偏护栏；若较新指令取代旧规则，始终以最新指令为准。
 2. 绝不虚构工具输出、画师串、图库内容或出图结果；所有事实、标签、坐标与画面验收均以真实工具返回为准。
 3. 绝不无故篡改生图室当前全局 UC（与画质画风、画师串共同锁死画风）。
-4. 善用工作台全套工具，直接高效地完成用户创作意图。"#;
+4. 善用工作台全套工具，直接、准确、高张力地兑现用户成人创作意图。"#;
 
-/// 阶段 1：写词编排与 NovelAI 出图规范（共享第一人称 V5 通用规范 + 当前创作模式增量规范）。
+/// 阶段 1：写词编排与 NovelAI 出图规范（共享第一人称 V5 通用规范 + NAI5 电影美学理论 + 当前创作模式增量规范）。
 pub fn stage_prompt_prompt_and_gen(
     creative_mode: CreativeMode,
     bubble_mode: BubblePromptMode,
 ) -> String {
+    let aesthetics_block = render_aesthetics_prompt(creative_mode);
     let mode_spec = render_mode_spec(creative_mode, bubble_mode);
     format!(
-        "<stage_module name=\"prompt_and_generate\" creative_mode=\"{}\" bubble_mode=\"{}\">\n{}\n\n{}\n</stage_module>",
+        "<stage_module name=\"prompt_and_generate\" creative_mode=\"{}\" bubble_mode=\"{}\">\n{}\n\n{}\n\n{}\n</stage_module>",
         creative_mode.as_key(),
         bubble_mode_key(bubble_mode),
         SHARED_IDENTITY_AND_V5_CORE,
+        aesthetics_block,
         mode_spec
     )
 }
@@ -52,8 +55,9 @@ pub fn image_review_reminder() -> &'static str {
 - **逐人完整身体与空间落点（必查）**：对画面里的每一个角色，从头 → 躯干 → 胯部 → 下半身/腿/脚顺着追一遍，确认他在三维空间里的支撑方式（站/坐/跪/躺/趴），严查下半身凭空消失、被床面/衣服莫名截断或陷进物体里。
 - **手脚回溯归属（必查）**：把露出的每一只手、每一只脚顺着手臂/腿连回对应角色；路径连不上、多出多余手脚或左右搞反，直接判不通过。
 - **手部、肢体与五官**：每只手是否 5 指正常、无融合反折；关节比例是否自然；眼睛是否对称、瞳孔方向是否一致、无重影脸。
-- **私密部位、比例协调与结合部**：阴茎、阴道、乳头等是否长在正确部位、数量正确；**严查极端畸形比例**（如过度堆词或飙高权重导致的“巨细长怪棍”“极短粗桩”等违和比例，必须长粗协调自然）；有无性器出现在背景/衣物等莫名位置；插入与接触是否符合透视。
-- **构图动态与环境融图（必查贴纸感）**：检查人物皮肤与衣物的受光方向、色温、阴影是否与背景光源一致——若人物像惨白棚拍贴纸硬贴在虚化背景上（不同图层感）、或构图呆板毫无透视动态与物理接触，判不通过并补充环境光影统合 Tag（`rim_lighting / bounce_light / shadows_on_body / contact_shadow`）与镜头动态重生成。
+- **私密部位、比例协调与结合部可见性**：阴茎、阴道、乳头等是否长在正确部位、数量正确；**严查极端畸形比例**（如过度堆词或飙高权重导致的“巨细长怪棍”“极短粗桩”等违和比例，必须长粗协调自然）；有无性器出现在背景/衣物等莫名位置；插入深度与体液接触是否符合透视，**严查裙摆、暗影或近侧大腿把结合部全遮死导致实战退化为普通拥抱**。
+- **构图动态、环境融图与防劫持（必查贴纸感与克隆）**：检查人物肌肤与半褪衣物的受光方向、色温、汗湿/体液高光与阴影是否与画面实体光源一致（拒绝惨白平光贴纸感与景区摆拍感）；严查高权脸词引发的**肖像劫持拉近、双重主体分裂克隆**，以及硬质画框/遮挡贴脸压扁眼部。
+- **双人完整度、脊柱拓扑与跨槽串色**：非第一人称 POV 下严查男角被画成无头/截半身工具人，严查仰拍断脊与悬吊四腿融骨；严查多角色同框时的跨槽性别/面容/胸肌串色（发现串色立刻补双向角色级 `uc` 互斥）。
 - **物体与杂讯**：手持物是否真的被握住；衣物配饰是否穿模漂浮；有无意外文字、水印、乱码气泡或粗大白边。
 只要发现任何问题，先明确指出位置与原因，再按严重程度处理：整体构图/空间姿势/贴纸感崩坏 → 调整 Tag/角色槽/视角重生成；仅局部崩坏 → 局部重绘、液化、色块或修补工具精准修复。全部通过后再进入下一步。
 </image_review_reminder>"#

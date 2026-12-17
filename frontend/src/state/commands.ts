@@ -456,6 +456,29 @@ export function useCommands() {
     }
   }
 
+  async function exportEntriesBatch(batch: {
+    itemIds?: string[];
+    docIds?: string[];
+    albumIds?: string[];
+  }) {
+    const itemIds = batch.itemIds ?? [];
+    const docIds = batch.docIds ?? [];
+    const albumIds = batch.albumIds ?? [];
+    if (!itemIds.length && !docIds.length && !albumIds.length) return;
+    try {
+      const res = await galleryApi.exportEntries({ itemIds, docIds, albumIds });
+      if (res.cancelled) return;
+      const parts: string[] = [];
+      if (res.imageCount) parts.push(`${res.imageCount} 张图片`);
+      if (res.docCount) parts.push(`${res.docCount} 份文档`);
+      if (res.folderCount) parts.push(`${res.folderCount} 个目录`);
+      const summary = parts.length ? parts.join("、") : "0 项";
+      pushToast(`已导出 ${summary}至 ${res.exportDir}`, "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "导出失败", "error");
+    }
+  }
+
   async function submitDialog() {
     const dialog = useSession.getState().dialog;
     const trimmed = dialog?.name.trim() || "";
@@ -552,6 +575,7 @@ export function useCommands() {
     moveDocTo,
     deleteDocById,
     exportCurrentFolder,
+    exportEntriesBatch,
     submitDialog,
     selectAlbum: (id: string) => useSession.getState().setAlbumId(id),
     openItemById: (id: string | null) => useSession.getState().setOpenId(id),

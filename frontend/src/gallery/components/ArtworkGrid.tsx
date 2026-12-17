@@ -98,7 +98,7 @@ export function ArtworkGrid() {
   const picked = useMemo(() => pickSelected(catalog, sel).map((c) => c.item), [catalog, sel]);
 
   const qc = useQueryClient();
-  const { generateFrom, copyArtists, moveItemsBatch } = useCommands();
+  const { generateFrom, copyArtists, moveItemsBatch, exportEntriesBatch } = useCommands();
   const moveTargets = useMemo(
     () =>
       flattenAlbumTree(albumTree).filter(
@@ -204,6 +204,12 @@ export function ArtworkGrid() {
     group: 2,
     order: 0,
     build: ({ items: list }) => [
+      {
+        id: "export-batch",
+        label: list.length > 1 ? `导出选中的 ${list.length} 张图片` : "导出到本地…",
+        disabled: list.length === 0,
+        onSelect: () => void exportEntriesBatch({ itemIds: list.map((x) => x.id) }),
+      },
       {
         id: "move-batch",
         label: list.length > 1 ? `移动选中的 ${list.length} 张到目录` : "移动到目录",

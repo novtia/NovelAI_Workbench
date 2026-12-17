@@ -85,6 +85,35 @@ export type MediaSearchResult = {
   posts: MediaPost[];
 };
 
+export type MediaUrlFetchResult =
+  | {
+      kind: "post";
+      siteId: string;
+      url: string;
+      post: MediaPost;
+    }
+  | {
+      kind: "feed";
+      siteId: string;
+      url: string;
+      query: string;
+      promptQuery: string;
+      page: number;
+      sort: string;
+      aiTypeFilter?: string;
+      showR18: boolean;
+      site: MediaSite;
+      hasMore: boolean;
+      total: number | null;
+      posts: MediaPost[];
+    }
+  | {
+      kind: "raw";
+      siteId: string;
+      url: string;
+      data: unknown;
+    };
+
 export type MediaArtist = {
   id: string;
   name: string;

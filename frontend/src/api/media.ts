@@ -7,6 +7,7 @@ import type {
   MediaSite,
   MediaSitePatch,
   MediaTagSuggestion,
+  MediaUrlFetchResult,
 } from "@/data/media";
 import type { Artwork } from "@/data/types";
 
@@ -109,6 +110,16 @@ export async function suggestTags(params: {
 export async function getPost(siteId: string, postId: string): Promise<MediaPost> {
   const r = await call<{ post: MediaPost }>("media_get_post", { siteId, postId });
   return r.post;
+}
+
+export async function fetchByUrl(
+  url: string,
+  siteId?: string,
+): Promise<MediaUrlFetchResult> {
+  return call<MediaUrlFetchResult>("media_fetch_url", {
+    url,
+    siteId: siteId || null,
+  });
 }
 
 export async function openCfVerify(

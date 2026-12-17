@@ -1,19 +1,23 @@
-//! 画师串工作台模块化提示词体系（全面基于 NovelAI V5）。
+//! 画师串工作台模块化提示词体系（全面基于 NovelAI V5 · 以 NSFW / R18 成人插画与漫画为核心底座）。
 //!
 //! 子模块划分：
-//! - [`identity`]：共享第一人称身份自述 + NovelAI V5 通用提示词格式与描写技法（含自然融入的成人向可见物、角色槽归属、比例协调与光影融图）；
+//! - [`identity`]：共享第一人称 NSFW 创作者身份自述 + NovelAI V5 成人向通用提示词格式、可见物铁律、角色槽归属、比例协调与画风锁定；
+//! - [`aesthetics`]：NovelAI V5 NSFW 电影美学与生成动力学理论（注意力预算、绝对像素尺度、语义引力解耦、去摆拍融图与成人镜头视角经济学）；
 //! - [`tools`]：第一人称工作台工具协同指南；
-//! - [`modes`]：三大创作模式（`default` / `comic` / `single_panel_comic`）增量规范与精简提醒；
-//! - [`comic_bubbles`]：漫画文案去 AI 味规范、NAI 气泡 / 后期手绘气泡与 `ComicTypeset` 闭环；
-//! - [`stages`]：Gemini Interactions 轻底座、渐进阶段模块、验图清单与中途切换指令；
+//! - [`modes`]：三大 NSFW 创作模式（`default` / `comic` / `single_panel_comic`）增量规范与精简提醒；
+//! - [`comic_bubbles`]：成人漫画文案去 AI 味规范、NAI 气泡 / 后期手绘气泡与 `ComicTypeset` 闭环；
+//! - [`stages`]：Gemini Interactions 轻底座、渐进阶段模块、NSFW 验图清单与中途切换指令；
 //! - [`context`]：绑定漫画项目、项目规则与本地 Skills 渲染。
 
+pub mod aesthetics;
 pub mod comic_bubbles;
 pub mod context;
 pub mod identity;
 pub mod modes;
 pub mod stages;
 pub mod tools;
+
+pub use aesthetics::{render_aesthetics_prompt, NAI_V5_AESTHETICS_CORE};
 
 pub use comic_bubbles::bubble_mode_key;
 pub use context::{
@@ -33,7 +37,7 @@ pub use stages::{
 };
 
 pub const FORK_WHEN_TO_USE: &str =
-    "承接当前创作上下文的协作画手，负责专项标签核验、分镜草拟或提示词校验。";
+    "承接当前创作上下文的 NSFW 成人插画与漫画协作画手，负责专项标签核验、分镜草拟或提示词校验。";
 
 /// 内置三大创作模式（均运行在默认完整 Agent 架构上）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,9 +95,10 @@ impl BubblePromptMode {
 
 /// 按创作模式与气泡模式组装完整系统提示词（供非 Interactions 渠道与 `builtin.rs` 使用）。
 pub fn prompt_for_mode(creative_mode: CreativeMode, bubble_mode: BubblePromptMode) -> String {
+    let aesthetics_block = aesthetics::render_aesthetics_prompt(creative_mode);
     let mode_spec = modes::render_mode_spec(creative_mode, bubble_mode);
     let tools_block = tools::render_workbench_tools(creative_mode);
-    format!("{SHARED_IDENTITY_AND_V5_CORE}\n\n{mode_spec}\n\n{tools_block}")
+    format!("{SHARED_IDENTITY_AND_V5_CORE}\n\n{aesthetics_block}\n\n{mode_spec}\n\n{tools_block}")
 }
 
 /// 供 `builtin.rs` 组装默认模式（普通画）系统提示词。
@@ -168,14 +173,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompts_use_first_person_identity_and_no_standalone_nsfw_block() {
+    fn prompts_use_first_person_nsfw_identity_and_aesthetics() {
         let default_p = default_mode_prompt();
-        assert!(default_p.contains("我是画师串工作台的 NovelAI V5 创作画师与漫画导演"));
+        assert!(default_p.contains("我是画师串工作台的 NovelAI V5 NSFW 成人插画画师与 R18 漫画导演"));
         assert!(!default_p.contains("<nai_v5_nsfw_spec>"));
         assert!(!default_p.contains("4.5"));
         assert!(!default_p.contains("<!-- MODE_EXTRA_TOOLS -->"));
+        assert!(!default_p.contains("<!-- MODE_AESTHETICS_EXTRA -->"));
+        assert!(default_p.contains("<nai_v5_aesthetics>"));
+        assert!(default_p.contains("单图 / CG 专项 NSFW 美学纪律"));
         assert!(default_p.contains("<creative_mode mode=\"default\" />"));
-        assert!(default_p.contains("纯单幅画面，严禁任何漫画元素"));
+        assert!(default_p.contains("纯单幅成人画面，严禁任何漫画元素"));
 
         for (name, text) in [
             ("comic_nai", prompt_for_mode(CreativeMode::Comic, BubblePromptMode::NaiBubble)),
@@ -191,17 +199,22 @@ mod tests {
         ] {
             assert!(
                 !text.contains("<!-- MODE_EXTRA_TOOLS -->")
+                    && !text.contains("<!-- MODE_AESTHETICS_EXTRA -->")
                     && !text.contains("<!-- COMIC_BUBBLE_MODE_SPEC -->")
                     && !text.contains("<!-- COMIC_COPYWRITING_SPEC -->"),
                 "{name} prompt still contains unexpanded placeholder"
+            );
+            assert!(
+                text.contains("<nai_v5_aesthetics>"),
+                "{name} prompt missing aesthetics theory block"
             );
             assert!(
                 !text.contains("<nai_v5_nsfw_spec>"),
                 "{name} prompt should not contain standalone nsfw spec block"
             );
             assert!(
-                text.contains("我是画师串工作台的 NovelAI V5 创作画师与漫画导演"),
-                "{name} prompt missing shared first-person identity"
+                text.contains("我是画师串工作台的 NovelAI V5 NSFW 成人插画画师与 R18 漫画导演"),
+                "{name} prompt missing shared first-person nsfw identity"
             );
         }
 
@@ -210,7 +223,7 @@ mod tests {
 
         let sp_nai = prompt_for_mode(CreativeMode::SinglePanelComic, BubblePromptMode::NaiBubble);
         assert!(sp_nai.contains("一页一主分镜"));
-        assert!(sp_nai.contains("可选 1–2 个分镜叠图"));
+        assert!(sp_nai.contains("可选 1–2 个局部特写叠图"));
         assert!(sp_nai.contains("当前模式：NAI 生成气泡"));
     }
 
@@ -353,6 +366,12 @@ mod tests {
             BubblePromptMode::NaiBubble,
         );
         assert!(gen_sp.contains("creative_mode=\"single_panel_comic\""));
-        assert!(gen_sp.contains("我是画师串工作台的 NovelAI V5 创作画师与漫画导演"));
+        assert!(gen_sp.contains("我是画师串工作台的 NovelAI V5 NSFW 成人插画画师与 R18 漫画导演"));
+        assert!(gen_sp.contains("<nai_v5_aesthetics>"));
+        assert!(gen_sp.contains("单分镜成人漫画专项美学纪律"));
+        assert!(!gen_sp.contains("<!-- MODE_AESTHETICS_EXTRA -->"));
+
+        let comic_aesthetics = render_aesthetics_prompt(CreativeMode::Comic);
+        assert!(comic_aesthetics.contains("多格成人漫画专项美学纪律"));
     }
 }

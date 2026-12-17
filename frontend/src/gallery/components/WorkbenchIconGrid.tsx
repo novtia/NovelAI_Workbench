@@ -119,6 +119,7 @@ export function WorkbenchIconGrid() {
     moveItemById,
     moveItemsBatch,
     exportCurrentFolder,
+    exportEntriesBatch,
     pickFiles,
     generateFrom,
     copyArtists,
@@ -792,7 +793,15 @@ export function WorkbenchIconGrid() {
           onSelect: () => openEntry(primary),
         },
       ];
-      if (multi) return items;
+      if (multi) {
+        items.push({
+          id: "export-selected",
+          label: `导出 ${describe(list)}`,
+          icon: <Download size={14} />,
+          onSelect: () => void exportEntriesBatch(toBatch(list)),
+        });
+        return items;
+      }
       if (primary.kind === "dir") {
         items.push(
           {
@@ -829,13 +838,21 @@ export function WorkbenchIconGrid() {
         );
       } else if (primary.kind === "doc") {
         const doc = primary.doc;
-        items.push({
-          id: "copy",
-          label: "复制文档全文",
-          icon: <Copy size={14} />,
-          onSelect: () =>
-            void navigator.clipboard.writeText(doc.content || "").then(() => pushToast("已复制文档全文", "ok")),
-        });
+        items.push(
+          {
+            id: "copy",
+            label: "复制文档全文",
+            icon: <Copy size={14} />,
+            onSelect: () =>
+              void navigator.clipboard.writeText(doc.content || "").then(() => pushToast("已复制文档全文", "ok")),
+          },
+          {
+            id: "export-selected",
+            label: "导出到本地…",
+            icon: <Download size={14} />,
+            onSelect: () => void exportEntriesBatch(toBatch(list)),
+          },
+        );
       } else {
         const art = primary.art;
         items.push(
@@ -847,6 +864,12 @@ export function WorkbenchIconGrid() {
             label: "下载原图",
             icon: <Download size={14} />,
             onSelect: () => void downloadArtwork(art, "original"),
+          },
+          {
+            id: "export-selected",
+            label: "导出到本地…",
+            icon: <Download size={14} />,
+            onSelect: () => void exportEntriesBatch(toBatch(list)),
           },
         );
       }
@@ -1047,6 +1070,9 @@ export function WorkbenchIconGrid() {
             }}
           >
             移动
+          </button>
+          <button type="button" className="btn" onClick={() => void exportEntriesBatch(toBatch(selEntries))}>
+            <Download size={13} /> 导出
           </button>
           <button type="button" className="btn" onClick={() => doCut(selEntries)}>
             <Scissors size={13} /> 剪切

@@ -23,7 +23,7 @@ static BRIDGE_CHUNKS: Lazy<Mutex<HashMap<String, Vec<String>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static DOC_TITLES: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
-static BRIDGE_FETCH_LOCK: Lazy<tokio::sync::Mutex<()>> =
+static BRIDGE_INIT_LOCK: Lazy<tokio::sync::Mutex<()>> =
     Lazy::new(|| tokio::sync::Mutex::new(()));
 
 pub(crate) fn is_same_site_origin(current_url: &str, base_url: &str) -> bool {
@@ -381,7 +381,6 @@ pub fn harvest_user_agent(site: &MediaSite) -> String {
 /// 在验证窗口内执行轻量 DOM 探针，确认页面已完成加载且当前 DOM 中不存在 Cloudflare 质询元素。
 /// 用于应对“WebView2 因真实浏览器 TLS 指纹被 CF 直接放行、没有 `cf_clearance` Cookie”或“同标题重载后未再次触发 `on_document_title_changed`”的场景。
 async fn probe_dom_ready(win: &WebviewWindow) -> Option<(bool, String)> {
-    let _guard = BRIDGE_FETCH_LOCK.lock().await;
     let req_id = next_bridge_req_id();
     let req_id_json = serde_json::to_string(&req_id).unwrap_or_else(|_| "\"\"".to_string());
 
@@ -543,7 +542,6 @@ pub async fn webview_fetch_json(
     log: Option<&ScopedLogger>,
 ) -> Option<Res<Value>> {
     let label = cf_window_label(&site.id);
-    let _guard = BRIDGE_FETCH_LOCK.lock().await;
 
     let is_win_ready = |w: &WebviewWindow| -> bool {
         let current_url = w.url().map(|u| u.to_string()).unwrap_or_default();
@@ -561,27 +559,32 @@ pub async fn webview_fetch_json(
             && (has_clearance || !is_challenge_or_error_title(&doc_title, &site.base_url))
     };
 
-    // 应用重启后若桥接窗口尚未创建，先静默创建隐藏窗口以复用磁盘上持久化的有效浏览器会话；
-    // 若会话确实已过期落入 CF 质询页，则返回 None 交由前端弹出可见窗口让用户手动完成验证。
+    // 应用重启后若桥接窗口尚未创建，仅在初始化预热阶段持锁，避免并发重复建窗；
+    // 窗口就绪后立即释放锁，允许多个同源 fetch() 并发执行。
     let win = if let Some(existing) = app.get_webview_window(&label) {
         existing
     } else {
-        if let Some(l) = log {
-            l.info(
-                "bridge.lazy_warmup",
-                json!({ "siteId": site.id, "label": label }),
-            );
-        }
-        let Ok(created) = build_cf_verify_window(app, site, net, false) else {
-            return None;
-        };
-        for _ in 0..25 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if is_win_ready(&created) {
-                break;
+        let _init_guard = BRIDGE_INIT_LOCK.lock().await;
+        if let Some(existing) = app.get_webview_window(&label) {
+            existing
+        } else {
+            if let Some(l) = log {
+                l.info(
+                    "bridge.lazy_warmup",
+                    json!({ "siteId": site.id, "label": label }),
+                );
             }
+            let Ok(created) = build_cf_verify_window(app, site, net, false) else {
+                return None;
+            };
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if is_win_ready(&created) {
+                    break;
+                }
+            }
+            created
         }
-        created
     };
 
     if !is_win_ready(&win) {
@@ -623,27 +626,59 @@ pub async fn webview_fetch_json(
           if (origTitle.indexOf("__WB_") === 0) origTitle = "Danbooru";
           window.__WB_ORIG_TITLE__ = origTitle;
 
+          function enqueueTitleSend(task) {{
+            if (!window.__WB_TITLE_QUEUE__) {{
+              window.__WB_TITLE_QUEUE__ = [];
+              window.__WB_TITLE_BUSY__ = false;
+            }}
+            window.__WB_TITLE_QUEUE__.push(task);
+            if (window.__WB_TITLE_BUSY__) return;
+            window.__WB_TITLE_BUSY__ = true;
+            function drain() {{
+              var next = window.__WB_TITLE_QUEUE__.shift();
+              if (!next) {{
+                window.__WB_TITLE_BUSY__ = false;
+                setTimeout(function() {{
+                  if (!window.__WB_TITLE_BUSY__) {{
+                    try {{ document.title = origTitle; }} catch(e){{}}
+                  }}
+                }}, 15);
+                return;
+              }}
+              next(drain);
+            }}
+            drain();
+          }}
+
           function sendViaTitleChunks(resObj) {{
-            try {{
-              var payload = JSON.stringify({{ id: rid, res: resObj }});
-              var b64 = btoa(unescape(encodeURIComponent(payload)));
-              var chunkSize = 2400;
-              var total = Math.max(1, Math.ceil(b64.length / chunkSize));
-              var i = 0;
-              function nextChunk() {{
-                if (i >= total) {{
-                  setTimeout(function() {{ try {{ document.title = origTitle; }} catch(e){{}} }}, 15);
+            enqueueTitleSend(function(done) {{
+              try {{
+                var payload = JSON.stringify({{ id: rid, res: resObj }});
+                var b64 = btoa(unescape(encodeURIComponent(payload)));
+                var chunkSize = 16000;
+                if (b64.length <= chunkSize) {{
+                  document.title = "__WB_RES_" + rid + "__:" + b64;
+                  setTimeout(done, 2);
                   return;
                 }}
-                var part = b64.slice(i * chunkSize, (i + 1) * chunkSize);
-                document.title = "__WB_PART_" + rid + "_" + i + "_" + total + "__:" + part;
-                i++;
-                setTimeout(nextChunk, 12);
+                var total = Math.max(1, Math.ceil(b64.length / chunkSize));
+                var i = 0;
+                function nextChunk() {{
+                  if (i >= total) {{
+                    setTimeout(done, 2);
+                    return;
+                  }}
+                  var part = b64.slice(i * chunkSize, (i + 1) * chunkSize);
+                  document.title = "__WB_PART_" + rid + "_" + i + "_" + total + "__:" + part;
+                  i++;
+                  setTimeout(nextChunk, 2);
+                }}
+                nextChunk();
+              }} catch (err) {{
+                document.title = "__WB_RES_" + rid + "__:ERR";
+                setTimeout(done, 2);
               }}
-              nextChunk();
-            }} catch (err) {{
-              document.title = "__WB_RES_" + rid + "__:ERR";
-            }}
+            }});
           }}
 
           fetch(target, {{ credentials: "include", headers: {{ "Accept": "application/json, text/plain, */*" }} }})

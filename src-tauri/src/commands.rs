@@ -970,6 +970,50 @@ pub fn gallery_export_folder(
     Ok(report)
 }
 
+#[tauri::command(async)]
+pub fn gallery_export_entries(
+    app: tauri::AppHandle,
+    s: S<'_>,
+    item_ids: Option<Vec<String>>,
+    doc_ids: Option<Vec<String>>,
+    album_ids: Option<Vec<String>>,
+    dest_dir: Option<String>,
+    recursive: Option<bool>,
+    number_pages: Option<bool>,
+) -> R {
+    use tauri_plugin_dialog::DialogExt;
+    let items = item_ids.unwrap_or_default();
+    let docs = doc_ids.unwrap_or_default();
+    let albums = album_ids.unwrap_or_default();
+    if items.is_empty() && docs.is_empty() && albums.is_empty() {
+        return Err(DomainError::bad("未选择要导出的内容").into());
+    }
+    let target_dir = if let Some(raw) = dest_dir.filter(|d| !d.trim().is_empty()) {
+        std::path::PathBuf::from(raw.trim())
+    } else {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("选择导出目标文件夹")
+            .blocking_pick_folder()
+        else {
+            return Ok(json!({"cancelled": true}));
+        };
+        picked
+            .into_path()
+            .map_err(|e| DomainError::internal(format!("无法解析导出路径：{e}")))?
+    };
+    let report = s.gallery.export_entries_to_disk(
+        &items,
+        &docs,
+        &albums,
+        &target_dir,
+        recursive.unwrap_or(true),
+        number_pages.unwrap_or(false),
+    )?;
+    Ok(report)
+}
+
 // ---------- 抽奖 ----------
 
 #[tauri::command(async)]
@@ -1325,6 +1369,18 @@ pub async fn media_get_post(
 ) -> R {
     s.media
         .get_post_with_app(Some(&app), &site_id, &post_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn media_fetch_url(
+    app: tauri::AppHandle,
+    s: S<'_>,
+    url: String,
+    site_id: Option<String>,
+) -> R {
+    s.media
+        .fetch_by_url_with_app(Some(&app), &url, site_id.as_deref())
         .await
 }
 

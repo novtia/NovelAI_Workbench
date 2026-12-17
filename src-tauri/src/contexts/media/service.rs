@@ -4,13 +4,13 @@
 //! - 提供远程媒体图片代理下载（用于图库收藏夹一键导入与缩略图/原图受保护防盗链加载）。
 
 use super::bridge::{
-    harvest_cf_cookies, harvest_user_agent, has_cf_window, hide_cf_verify_window,
+    harvest_cf_cookies, harvest_user_agent, hide_cf_verify_window,
     open_cf_verify_window, probe_cf_ready, webview_fetch_json, DANBOORU_API_UA,
     DEFAULT_BROWSER_UA,
 };
 use super::domain::{
     MediaArtist, MediaPost, MediaPostPage, MediaSite, MediaTagItem, MediaTagSuggestion, KIND_AITAG,
-    KIND_DANBOORU, KIND_WEBPAGE, SITE_DANBOORU_ID,
+    KIND_DANBOORU, KIND_WEBPAGE, SITE_AITAG_ID, SITE_DANBOORU_ID,
 };
 use super::storage::MediaSiteStore;
 use crate::contexts::gallery::rules::extract_artists;
@@ -19,8 +19,9 @@ use crate::contexts::settings::application::SettingsService;
 use crate::kernel::logger::{AppLogger, ScopedLogger};
 use crate::kernel::{DomainError, Res};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tauri::AppHandle;
@@ -29,13 +30,57 @@ pub const CF_CHALLENGE_PREFIX: &str = "CF_CHALLENGE:";
 
 const AITAG_SENSITIVE_POLICY: &str = "260902a";
 const DEFAULT_AITAG_ASSET_BASE: &str = "https://ai-img.10118899.xyz/";
+const PROXY_CACHE_MAX_ITEMS: usize = 160;
+const PROXY_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+const PROXY_CACHE_MAX_SINGLE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct ProxyImageCache {
+    map: HashMap<String, (Vec<u8>, String)>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl ProxyImageCache {
+    fn get(&self, key: &str) -> Option<(Vec<u8>, String)> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, bytes: Vec<u8>, content_type: String) {
+        let len = bytes.len();
+        if len == 0 || len > PROXY_CACHE_MAX_SINGLE_BYTES {
+            return;
+        }
+        if let Some((old, _)) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            self.order.retain(|k| k != &key);
+        }
+        while (self.map.len() >= PROXY_CACHE_MAX_ITEMS
+            || self.total_bytes.saturating_add(len) > PROXY_CACHE_MAX_BYTES)
+            && !self.order.is_empty()
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some((removed, _)) = self.map.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                }
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.order.push_back(key.clone());
+        self.map.insert(key, (bytes, content_type));
+    }
+}
 
 pub struct MediaService {
     pub store: Arc<MediaSiteStore>,
     settings: Arc<SettingsService>,
     log: ScopedLogger,
     aitag_asset_base: RwLock<String>,
+    aitag_config_loaded: AtomicBool,
     aitag_work_cache: RwLock<HashMap<String, Value>>,
+    client_cache: RwLock<HashMap<(String, String, u64, String, u64), reqwest::Client>>,
+    cf_bridge_preferred: RwLock<HashSet<String>>,
+    proxy_cache: RwLock<ProxyImageCache>,
 }
 
 impl MediaService {
@@ -45,7 +90,11 @@ impl MediaService {
             settings,
             log: logger.scoped("media"),
             aitag_asset_base: RwLock::new(DEFAULT_AITAG_ASSET_BASE.to_string()),
+            aitag_config_loaded: AtomicBool::new(false),
             aitag_work_cache: RwLock::new(HashMap::new()),
+            client_cache: RwLock::new(HashMap::new()),
+            cf_bridge_preferred: RwLock::new(HashSet::new()),
+            proxy_cache: RwLock::new(ProxyImageCache::default()),
         }
     }
 
@@ -84,12 +133,33 @@ impl MediaService {
             DEFAULT_BROWSER_UA.to_string()
         };
 
+        let effective_timeout = timeout_sec.max(5);
+        let connect_ms = (cfg.connect_timeout.clamp(2.0, 60.0) * 1000.0).round() as u64;
+        let cache_key = (
+            cfg.mode.clone(),
+            cfg.proxy_url.trim().to_string(),
+            connect_ms,
+            ua.clone(),
+            effective_timeout,
+        );
+
+        if let Some(existing) = self
+            .client_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+
         let mut builder = reqwest::Client::builder()
             .user_agent(ua)
-            .timeout(Duration::from_secs(timeout_sec.max(5)))
-            .connect_timeout(Duration::from_secs_f64(
-                cfg.connect_timeout.clamp(2.0, 60.0),
-            ));
+            .timeout(Duration::from_secs(effective_timeout))
+            .connect_timeout(Duration::from_millis(connect_ms))
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30));
 
         match cfg.mode.as_str() {
             "none" => {
@@ -111,9 +181,19 @@ impl MediaService {
             _ => {}
         }
 
-        builder
+        let client = builder
             .build()
-            .map_err(|e| DomainError::internal(format!("创建网络客户端失败：{e}")))
+            .map_err(|e| DomainError::internal(format!("创建网络客户端失败：{e}")))?;
+
+        let mut cache = self
+            .client_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 16 {
+            cache.clear();
+        }
+        cache.insert(cache_key, client.clone());
+        Ok(client)
     }
 
     fn resolve_site_cookie(&self, site: &MediaSite, app: Option<&AppHandle>) -> (String, bool) {
@@ -481,7 +561,9 @@ impl MediaService {
         let base = site.base_url.trim_end_matches('/');
         let enc_tag =
             percent_encoding::utf8_percent_encode(&clean_tag, percent_encoding::NON_ALPHANUMERIC);
-        let posts_url = format!("{base}/posts.json?tags={enc_tag}&limit=5");
+        let posts_url = format!(
+            "{base}/posts.json?tags={enc_tag}&limit=2&only=id,preview_file_url,large_file_url,file_url,image_width,image_height,rating,score,fav_count,created_at,tag_string_artist,tag_string_character,tag_string_copyright,tag_string_general,tag_string_meta"
+        );
 
         let raw = self.send_json_request(app, &site, &posts_url).await?;
         let preview_post = raw
@@ -515,13 +597,276 @@ impl MediaService {
         }
     }
 
-    /// 供后端协议层或导入功能直接拉取远程图片字节（自动携带站点 Referer、Cookie 与代理）。
+    fn resolve_site_for_url(&self, kind: &str, origin: &str, site_id_hint: Option<&str>) -> MediaSite {
+        let fallback_id = if kind == KIND_DANBOORU {
+            SITE_DANBOORU_ID
+        } else {
+            SITE_AITAG_ID
+        };
+        let mut site = site_id_hint
+            .and_then(|id| self.store.get(id))
+            .filter(|s| s.kind == kind)
+            .or_else(|| self.store.get(fallback_id))
+            .unwrap_or_else(|| {
+                super::domain::builtin_sites()
+                    .into_iter()
+                    .find(|s| s.kind == kind)
+                    .unwrap_or_else(|| super::domain::builtin_sites()[0].clone())
+            });
+        if !origin.is_empty() {
+            site.base_url = origin.to_string();
+        }
+        site
+    }
+
+    /// 直接根据 AI TAG（或 Danbooru）URL 获取作品详情、列表数据或同源 API JSON。
+    /// 支持示例：
+    /// - `https://aitag.win/i/123456` / `https://aitag.win/work/123456` / `https://aitag.win/api/work/123456`
+    /// - `https://aitag.win/?q=xxx&prompt=yyy&page=2&show_r18=1`
+    /// - `https://aitag.win/rank/monthly?show_r18=1&page=1`
+    /// - `https://danbooru.donmai.us/posts/123456`
+    pub async fn fetch_by_url_with_app(
+        &self,
+        app: Option<&AppHandle>,
+        url_raw: &str,
+        site_id_hint: Option<&str>,
+    ) -> Res<Value> {
+        let trimmed = url_raw.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::bad("URL 地址不能为空"));
+        }
+
+        // 兼容直接传入纯作品 ID（如 "123456" 或 "#123456"）
+        let bare_id = trimmed.trim_start_matches('#');
+        if !bare_id.is_empty() && bare_id.chars().all(|c| c.is_ascii_digit()) {
+            let sid = site_id_hint
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(SITE_AITAG_ID);
+            let res = self.get_post_with_app(app, sid, bare_id).await?;
+            let source_url = res["post"]["sourceUrl"]
+                .as_str()
+                .unwrap_or(trimmed)
+                .to_string();
+            return Ok(json!({
+                "kind": "post",
+                "siteId": sid,
+                "url": source_url,
+                "post": res["post"],
+            }));
+        }
+
+        let normalized_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else if trimmed.starts_with('/') {
+            let sid = site_id_hint.unwrap_or(SITE_AITAG_ID);
+            let base = self
+                .store
+                .get(sid)
+                .map(|s| s.base_url)
+                .unwrap_or_else(|| "https://aitag.win".to_string());
+            format!("{}{}", base.trim_end_matches('/'), trimmed)
+        } else {
+            format!("https://{trimmed}")
+        };
+
+        let parsed = tauri::Url::parse(&normalized_url)
+            .map_err(|e| DomainError::bad(format!("无法解析 URL 地址：{e}")))?;
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
+        if host.is_empty() || !matches!(parsed.scheme(), "http" | "https") {
+            return Err(DomainError::bad("请输入有效的 http/https URL 地址"));
+        }
+        let origin = match parsed.port() {
+            Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+            None => format!("{}://{}", parsed.scheme(), host),
+        };
+
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|it| it.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let query_map: HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+
+        let is_danbooru_host = host.contains("danbooru")
+            || host.contains("donmai.us")
+            || (site_id_hint == Some(SITE_DANBOORU_ID)
+                && matches!(segments.as_slice(), ["posts", ..]));
+
+        // 1) Danbooru 单帖 URL：/posts/{id} 或 /posts/{id}.json
+        if is_danbooru_host {
+            if let Some(raw_id) = segments.get(1).filter(|_| segments.first() == Some(&"posts")) {
+                let clean_id = raw_id.trim_end_matches(".json");
+                if !clean_id.is_empty() && clean_id.chars().all(|c| c.is_ascii_digit()) {
+                    let site = self.resolve_site_for_url(KIND_DANBOORU, &origin, site_id_hint);
+                    let res = self.get_danbooru_post(app, &site, clean_id).await?;
+                    return Ok(json!({
+                        "kind": "post",
+                        "siteId": site.id,
+                        "url": parsed.as_str(),
+                        "post": res["post"],
+                    }));
+                }
+            }
+            if segments.is_empty() || segments.first() == Some(&"posts") || segments.first() == Some(&"posts.json") {
+                let site = self.resolve_site_for_url(KIND_DANBOORU, &origin, site_id_hint);
+                let tags = query_map.get("tags").cloned().unwrap_or_default();
+                let page = query_map
+                    .get("page")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let limit = query_map
+                    .get("limit")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(40)
+                    .clamp(1, 100);
+                let res = self
+                    .search_danbooru(app, &site, &tags, page, limit, "new", "all")
+                    .await?;
+                return Ok(json!({
+                    "kind": "feed",
+                    "siteId": site.id,
+                    "url": parsed.as_str(),
+                    "query": tags,
+                    "promptQuery": "",
+                    "page": page,
+                    "sort": "new",
+                    "showR18": false,
+                    "site": res["site"],
+                    "hasMore": res["hasMore"],
+                    "total": res["total"],
+                    "posts": res["posts"],
+                }));
+            }
+        }
+
+        // 2) AI TAG 单作品 URL：/i/{id}、/work/{id}、/works/{id}、/api/work/{id}
+        let aitag_work_id = match segments.as_slice() {
+            ["i", id] | ["work", id] | ["works", id] | ["api", "work", id] => {
+                let clean = id
+                    .trim_end_matches(".json")
+                    .trim_end_matches(".html")
+                    .trim();
+                if !clean.is_empty() {
+                    Some(clean.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(work_id) = aitag_work_id {
+            let site = self.resolve_site_for_url(KIND_AITAG, &origin, site_id_hint);
+            let res = self.get_aitag_post(app, &site, &work_id).await?;
+            return Ok(json!({
+                "kind": "post",
+                "siteId": site.id,
+                "url": parsed.as_str(),
+                "post": res["post"],
+            }));
+        }
+
+        // 3) AI TAG 列表 / 搜索 / 排行榜 URL
+        let site = self.resolve_site_for_url(KIND_AITAG, &origin, site_id_hint);
+        let is_standard_aitag_feed = segments.is_empty()
+            || matches!(
+                segments.as_slice(),
+                ["search"]
+                    | ["works"]
+                    | ["rank"]
+                    | ["rank", "monthly"]
+                    | ["api", "ai_works_search"]
+                    | ["api", "rank", "monthly"]
+            );
+
+        if is_standard_aitag_feed {
+            let q = query_map
+                .get("q")
+                .or_else(|| query_map.get("query"))
+                .or_else(|| query_map.get("tag"))
+                .or_else(|| query_map.get("tags"))
+                .cloned()
+                .unwrap_or_default();
+            let prompt_q = query_map.get("prompt").cloned().unwrap_or_default();
+            let page = query_map
+                .get("page")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(1)
+                .max(1);
+            let show_r18 = query_map
+                .get("show_r18")
+                .or_else(|| query_map.get("r18"))
+                .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            let ai_type = query_map
+                .get("ai_type")
+                .or_else(|| query_map.get("aiType"))
+                .cloned()
+                .unwrap_or_else(|| "all".to_string());
+            let sort = if parsed.path().contains("rank")
+                || parsed.path().contains("monthly")
+                || query_map.get("sort").map(|s| s.as_str()) == Some("monthly")
+            {
+                "monthly"
+            } else {
+                "new"
+            };
+
+            let res = self
+                .search_aitag(app, &site, &q, &prompt_q, page, sort, &ai_type, show_r18)
+                .await?;
+            return Ok(json!({
+                "kind": "feed",
+                "siteId": site.id,
+                "url": parsed.as_str(),
+                "query": q,
+                "promptQuery": prompt_q,
+                "page": page,
+                "sort": sort,
+                "aiTypeFilter": ai_type,
+                "showR18": show_r18,
+                "site": res["site"],
+                "hasMore": res["hasMore"],
+                "total": res["total"],
+                "posts": res["posts"],
+            }));
+        }
+
+        // 4) 其他 /api/... 同源 JSON 接口直接抓取原始 JSON
+        if segments.first() == Some(&"api") {
+            let raw = self.send_json_request(app, &site, parsed.as_str()).await?;
+            return Ok(json!({
+                "kind": "raw",
+                "siteId": site.id,
+                "url": parsed.as_str(),
+                "data": raw,
+            }));
+        }
+
+        Err(DomainError::bad(
+            "暂不支持该 URL 格式；请输入 AI TAG 作品链接（如 https://aitag.win/i/123456）、搜索/排行榜链接或 API 地址",
+        ))
+    }
+
+    /// 供后端协议层或导入功能直接拉取远程图片字节（自动携带站点 Referer、Cookie 与代理，并带轻量内存缓存）。
     pub async fn fetch_remote_bytes(
         &self,
         app: Option<&AppHandle>,
         site_id: &str,
         image_url: &str,
     ) -> Res<(Vec<u8>, String)> {
+        let cache_key = format!("{site_id}|{image_url}");
+        if let Some(hit) = self
+            .proxy_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            return Ok(hit);
+        }
+
         let site = self
             .store
             .get(site_id)
@@ -554,7 +899,26 @@ impl MediaService {
             .bytes()
             .await
             .map_err(|e| DomainError::bad(format!("读取远程图片内容失败：{e}")))?;
-        Ok((bytes.to_vec(), content_type))
+        let vec = bytes.to_vec();
+        self.proxy_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, vec.clone(), content_type.clone());
+        Ok((vec, content_type))
+    }
+
+    fn prefer_cf_bridge(&self, site_id: &str) -> bool {
+        self.cf_bridge_preferred
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(site_id)
+    }
+
+    fn mark_cf_bridge_preferred(&self, site_id: &str) {
+        self.cf_bridge_preferred
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(site_id.to_string());
     }
 
     async fn send_json_request(
@@ -563,9 +927,10 @@ impl MediaService {
         site: &MediaSite,
         url: &str,
     ) -> Res<Value> {
-        // 1) 对非 Danbooru 站点，或 Danbooru 已存在存活的 WebView2 桥接窗口时，优先走同源桥接，避免重复浪费 403 往返。
+        // 1) 仅对已确认被 Cloudflare 拦截过（需要 WebView2 真实 TLS 会话）的站点优先走同源桥接；
+        //    其余情况优先使用高并发、复用连接池的 reqwest 直连，避免不必要的 WebView2 冷启动与桥接开销。
         if let Some(handle) = app {
-            if site.kind != KIND_DANBOORU || has_cf_window(handle, &site.id) {
+            if self.prefer_cf_bridge(&site.id) {
                 let net = self.net_config();
                 if let Some(bridge_res) =
                     webview_fetch_json(handle, site, &net, url, Some(&self.log)).await
@@ -655,6 +1020,9 @@ impl MediaService {
                 if let Some(bridge_res) =
                     webview_fetch_json(handle, site, &net, url, Some(&self.log)).await
                 {
+                    if bridge_res.is_ok() {
+                        self.mark_cf_bridge_preferred(&site.id);
+                    }
                     return bridge_res;
                 }
             }
@@ -687,6 +1055,9 @@ impl MediaService {
                         if let Some(bridge_res) =
                             webview_fetch_json(handle, site, &net, url, Some(&self.log)).await
                         {
+                            if bridge_res.is_ok() {
+                                self.mark_cf_bridge_preferred(&site.id);
+                            }
                             return bridge_res;
                         }
                     }
@@ -806,17 +1177,17 @@ impl MediaService {
         app: Option<&AppHandle>,
         site: &MediaSite,
     ) -> String {
-        let current = self
-            .aitag_asset_base
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if !current.is_empty() && current != DEFAULT_AITAG_ASSET_BASE {
-            return current;
+        if self.aitag_config_loaded.load(Ordering::Relaxed) {
+            return self
+                .aitag_asset_base
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
         }
         let base = site.base_url.trim_end_matches('/');
         let cfg_url = format!("{base}/api/config");
         if let Ok(cfg) = self.send_json_request(app, site, &cfg_url).await {
+            self.aitag_config_loaded.store(true, Ordering::Relaxed);
             if let Some(asset_url) = cfg["asset_base_url"].as_str().filter(|s| !s.trim().is_empty())
             {
                 let normalized = if asset_url.ends_with('/') {
@@ -831,7 +1202,10 @@ impl MediaService {
                 return normalized;
             }
         }
-        current
+        self.aitag_asset_base
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     async fn search_aitag(

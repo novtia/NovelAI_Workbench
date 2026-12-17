@@ -582,6 +582,29 @@
   width: 220px;
 }
 
+.m-url-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.m-search-box.url {
+  width: 270px;
+  max-width: 40vw;
+}
+
+.m-search-box.url input {
+  padding-left: 28px;
+  padding-right: 26px;
+}
+
+.m-url-submit {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .m-search-ico {
   position: absolute;
   left: 9px;
