@@ -43,6 +43,7 @@ import {
   useSession,
   useStudioStore,
   useTabs,
+  type MediaAiTypeFilter,
 } from "@/state";
 
 type AiMetaMode = "readable" | "json" | "instruction";
@@ -108,6 +109,21 @@ function formatInstructionText(page: MediaPostPage, post: MediaPost): string {
     lines.push(metaParts.join(" | "));
   }
   return lines.join("\n\n");
+}
+
+function formatPostDate(raw?: string): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  // 兼容 ISO8601（如 2026-12-18T14:55:10+09:00 / 2026-12-18T14:55:10Z）与标准空格格式
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}:\d{2})/);
+  if (m) return `${m[1]} ${m[2]}`;
+  return s;
+}
+
+function formatAiTagSearchQuery(tag: string): string {
+  const clean = tag.trim();
+  if (!clean) return "";
+  return /\s/.test(clean) ? `"${clean}"` : clean;
 }
 
 function Field({ label, value }: { label: string; value: string }) {
@@ -314,6 +330,8 @@ export function MediaPostDetailView({
   const goBack = useMediaStore((s) => s.goBackFromDetail);
   const submitSearch = useMediaStore((s) => s.submitSearch);
   const openArtistDetail = useMediaStore((s) => s.openArtistDetail);
+  const setAiTypeFilter = useMediaStore((s) => s.setAiTypeFilter);
+  const setShowR18 = useMediaStore((s) => s.setShowR18);
 
   const [pageIdx, setPageIdx] = useState(0);
   const [metaMode, setMetaMode] = useState<AiMetaMode>("readable");
@@ -382,6 +400,54 @@ export function MediaPostDetailView({
   const sizeStr = `${pageW} × ${pageH}`;
   const chars = extractCharPrompts(pageParams);
   const isAiTag = full.siteKind === "aitag";
+  const createdAtStr = formatPostDate(full.createdAt);
+  const authorDisplay = full.authorName
+    ? full.authorId
+      ? `${full.authorName} (${full.authorId})`
+      : full.authorName
+    : full.authorId || "";
+  const pixivArtworkUrl =
+    isAiTag && /^\d+$/.test(full.id)
+      ? `https://www.pixiv.net/artworks/${full.id}`
+      : "";
+  const pixivAuthorUrl =
+    isAiTag && /^\d+$/.test(full.authorId)
+      ? `https://www.pixiv.net/users/${full.authorId}`
+      : "";
+
+  function handleJumpAiType(aiTypeRaw: string) {
+    const upper = aiTypeRaw.trim().toUpperCase();
+    const mapped: MediaAiTypeFilter =
+      upper === "NAI"
+        ? "NAI"
+        : upper === "SD"
+          ? "SD"
+          : upper === "COMFYUI"
+            ? "ComfyUI"
+            : "all";
+    setAiTypeFilter(mapped);
+    submitSearch(mapped === "all" ? aiTypeRaw.trim() : "", "");
+  }
+
+  function handleJumpAiTag(tagName: string) {
+    const clean = tagName.trim();
+    if (!clean) return;
+    if (/^r-?18g?$/i.test(clean)) {
+      setShowR18(true);
+    }
+    submitSearch(formatAiTagSearchQuery(clean), "");
+  }
+
+  function handleJumpAuthor() {
+    const q = (full.authorId || full.authorName || "").trim();
+    if (!q) return;
+    submitSearch(q, "");
+  }
+
+  function handleOpenPixivExternal(url: string) {
+    if (!url) return;
+    void mediaApi.openExternalUrl(url);
+  }
 
   async function handleCopyPrompt() {
     const text =
@@ -629,6 +695,142 @@ export function MediaPostDetailView({
             <div className="m-drawer-loading">正在同步完整元数据…</div>
           ) : null}
 
+          {/* AI TAG 作品基础信息头：标题 / 类型 / Pixiv ID / 作者 / 标签 / 投稿时间 / 浏览·收藏（全项支持跳转） */}
+          {isAiTag ? (
+            <div className="m-aitag-meta-card">
+              <div className="m-aitag-meta-title-row">
+                <h2 className="m-aitag-meta-title" title={full.title}>
+                  {full.title || `作品 #${full.id}`}
+                </h2>
+                <button
+                  type="button"
+                  className="mini"
+                  title="复制作品标题"
+                  onClick={() => {
+                    void copyText(full.title || full.id);
+                    pushToast("已复制作品标题");
+                  }}
+                >
+                  <Copy />
+                </button>
+              </div>
+
+              <div className="m-aitag-meta-rows">
+                {full.aiType ? (
+                  <div className="m-aitag-meta-row">
+                    <span className="m-aitag-meta-k">类型:</span>
+                    <button
+                      type="button"
+                      className={`m-aitag-pill type kind-${full.aiType.toLowerCase()}`}
+                      title={`点击筛选「${full.aiType}」类型作品`}
+                      onClick={() => handleJumpAiType(full.aiType)}
+                    >
+                      {full.aiType}
+                    </button>
+                  </div>
+                ) : null}
+
+                {full.id ? (
+                  <div className="m-aitag-meta-row">
+                    <span className="m-aitag-meta-k">Pixiv ID:</span>
+                    <button
+                      type="button"
+                      className="m-aitag-pill id"
+                      title={
+                        pixivArtworkUrl
+                          ? `点击在浏览器打开 Pixiv 作品页 (${pixivArtworkUrl})`
+                          : "点击检索该作品 ID"
+                      }
+                      onClick={() => {
+                        if (pixivArtworkUrl) {
+                          handleOpenPixivExternal(pixivArtworkUrl);
+                        } else {
+                          submitSearch(full.id, "");
+                        }
+                      }}
+                    >
+                      <span>{full.id}</span>
+                      {pixivArtworkUrl ? <ExternalLink /> : null}
+                    </button>
+                  </div>
+                ) : null}
+
+                {authorDisplay ? (
+                  <div className="m-aitag-meta-row">
+                    <span className="m-aitag-meta-k">作者:</span>
+                    <button
+                      type="button"
+                      className="m-aitag-pill author"
+                      title={`点击在 AI TAG 中检索作者「${full.authorName || full.authorId}」的全部作品`}
+                      onClick={handleJumpAuthor}
+                    >
+                      {authorDisplay}
+                    </button>
+                    {pixivAuthorUrl ? (
+                      <button
+                        type="button"
+                        className="m-aitag-link-sub"
+                        title={`在浏览器打开 Pixiv 作者主页 (${pixivAuthorUrl})`}
+                        onClick={() => handleOpenPixivExternal(pixivAuthorUrl)}
+                      >
+                        <ExternalLink /> Pixiv 主页
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {(full.tagTranslations && full.tagTranslations.length > 0) ||
+                full.tagsGeneral.length > 0 ? (
+                  <div className="m-aitag-meta-row tags">
+                    <span className="m-aitag-meta-k">标签:</span>
+                    <div className="m-tag-list m-aitag-meta-tags">
+                      {full.tagTranslations && full.tagTranslations.length > 0
+                        ? full.tagTranslations.map((item) => (
+                            <button
+                              key={item.name}
+                              type="button"
+                              className={`m-tag m-aitag-tag${/^r-?18g?$/i.test(item.name) ? " r18" : ""}`}
+                              title={`点击跳转检索标签「${item.name}」`}
+                              onClick={() => handleJumpAiTag(item.name)}
+                            >
+                              <span>{item.name}</span>
+                              {item.translated ? (
+                                <em className="m-tag-trans">({item.translated})</em>
+                              ) : null}
+                            </button>
+                          ))
+                        : full.tagsGeneral.slice(0, 80).map((t) => (
+                            <button
+                              key={t}
+                              type="button"
+                              className={`m-tag m-aitag-tag${/^r-?18g?$/i.test(t) ? " r18" : ""}`}
+                              title={`点击跳转检索标签「${t}」`}
+                              onClick={() => handleJumpAiTag(t)}
+                            >
+                              {t}
+                            </button>
+                          ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {createdAtStr ? (
+                  <div className="m-aitag-meta-row stat">
+                    <span className="m-aitag-meta-k">投稿时间:</span>
+                    <span className="m-aitag-meta-v">{createdAtStr}</span>
+                  </div>
+                ) : null}
+
+                <div className="m-aitag-meta-row stat">
+                  <span className="m-aitag-meta-v">
+                    浏览: <strong>{full.score.toLocaleString()}</strong> · 收藏:{" "}
+                    <strong>{full.favCount.toLocaleString()}</strong>
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           {/* 识别出的画师行 */}
           <div className="artist-row m-pd-artist-row">
             {artists.length > 0 ? (
@@ -799,9 +1001,10 @@ export function MediaPostDetailView({
             </section>
           )}
 
-          {/* 作品标签（含中文翻译，点击直接搜该标签） */}
-          {(full.tagTranslations && full.tagTranslations.length > 0) ||
-          full.tagsGeneral.length > 0 ? (
+          {/* 作品标签（Danbooru 详情保留在底部；AI TAG 已在顶部信息卡片中完整展示并支持跳转） */}
+          {!isAiTag &&
+          ((full.tagTranslations && full.tagTranslations.length > 0) ||
+            full.tagsGeneral.length > 0) ? (
             <section className="album-col">
               <div className="k">
                 作品标签 ({full.tagsGeneral.length}) · 点击检索

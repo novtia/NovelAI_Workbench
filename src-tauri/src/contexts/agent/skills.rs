@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::error::{AppError, AppResult};
 
 pub const SKILL_MAIN_FILE: &str = "SKILL.md";
+pub const BUILTIN_MULTI_PANEL_COMIC_SKILL_ID: &str = "multi-panel-comic";
 const MAX_RESOURCE_FILES: usize = 128;
 const MAX_RESOURCE_BYTES: usize = 256 * 1024;
 const MAX_READ_CHARS: usize = 32_000;
@@ -92,6 +93,24 @@ impl SkillStore {
     pub fn ensure_root(&self) -> AppResult<&Path> {
         fs::create_dir_all(&self.root).map_err(|e| io_err("创建 skills 目录失败", e))?;
         Ok(&self.root)
+    }
+
+    /// 首次启动时播种内置技能（仅在对应 `SKILL.md` 不存在时写入，不覆盖用户后续修改）。
+    pub fn ensure_builtin_skills(&self) -> AppResult<()> {
+        self.ensure_root()?;
+        let comic_dir = self.root.join(BUILTIN_MULTI_PANEL_COMIC_SKILL_ID);
+        if !comic_dir.join(SKILL_MAIN_FILE).is_file() {
+            let _ = self.save_skill(&SaveSkillInput {
+                id: BUILTIN_MULTI_PANEL_COMIC_SKILL_ID.to_string(),
+                name: "多格整页漫画分镜".to_string(),
+                description: "NSFW 4–6 格整页成人漫画分镜编排、细白沟纯矩形网格与破格构图、分格像素预算、跨格电影剪辑及坏格高清修补规范。".to_string(),
+                enabled: true,
+                always_on: false,
+                tags: vec!["comic".into(), "multi-panel".into(), "storyboard".into()],
+                body: BUILTIN_MULTI_PANEL_COMIC_BODY.to_string(),
+            })?;
+        }
+        Ok(())
     }
 
     /// 扫描 `<data_dir>/skills/` 下所有包含 `SKILL.md` 的合法技能目录。
@@ -607,6 +626,42 @@ fn parse_inline_list(s: &str) -> Vec<String> {
         .collect()
 }
 
+pub const BUILTIN_MULTI_PANEL_COMIC_BODY: &str = r#"# 多格整页成人漫画分镜规范（4–6 格整页排布）
+
+当用户需要绘制 **4–6 格多格整页漫画**（或显式指定多格分镜页）时，遵循以下专项规范，并与当前系统激活的气泡模式（NAI 生成气泡 / 后期手绘矢量气泡）及去 AI 味文案规范协同执行：
+
+## 1. 分格像素预算与电影剪辑纪律
+- 多格整页将画布切分成多块，**单个小格的绝对像素高度远低于单图**——因此小格严禁硬塞双人完整中远景 3/4 全身交合（必然触发脸崩或四肢糊成一团），而应顺应像素尺度律：
+  - **小格**：专注**纯侧颜、情欲失神/阿黑颜脸部特写、插入结合部/体液拉丝局部特写或道具反应格**；
+  - **主冲击大格**：承接需要高像素支撑的双人完整头身实战交合、高潮大动态与环境纵深。
+- **电影级跨格剪辑语法**：
+  - **正反打动作匹配（Match Cut）**：用同一只伸出的手或关键道具跨越两格无缝缝合视线与空间；
+  - **同轴逐格推进特写**：2–3 格保持同一视角轴线由半身→面部→眼部递进逼近，无对白即可营造心跳压迫；
+  - **荷兰角（`dutch_angle`）**：在惊变或秩序崩塌前夕倾斜构图制造生理不安；
+  - **宏观冷酷外景反衬与空间地标回环**：情绪崩溃瞬间猛拉远景切至雨夜/建筑外景留白，或跨幕复用同一扇门/小路记录关系演变。
+
+## 2. 4–6 格九方位统筹排布与细节特写格去噪
+- 除用户明确指定格数外，整页设计 **4–6 格**（1 个主冲击成人大格 + 剧情推进格 + 至少 **1–2 个独立局部细节特写格**，如插入结合部、体液拉丝、小腹隆起、阿黑颜/失神微表情、手部揉捏或关键道具湿印），在全画布九方位（`top-left / top-center / top-right / middle-left / center / middle-right / bottom-left / bottom-center / bottom-right`）中灵活变换行列切分，不偷懒只画 1–2 格、不把小格全堆右侧一列、不连续多页复用同一套骨架或动作递进，也不让全页清一色中景站桩。
+- **细节特写格去噪**：关键道具/痕迹（湿印、凌乱床单、手机屏幕、遗落衣物等）开 `Other` 槽写 `no humans, object focus, extreme close-up`；结合部/手足/部位局部特写用 `lower body only / pussy focus / penis focus / feet focus / hands focus / extreme close-up, cropped, no head, no face` 强锁镜头，绝不把未入画的头脸与全身衣物抄进该槽。
+- 高张力悬疑或情绪爆发页可按需采用无对白默片留白（借 `thought bubble` 心理意象对比或空间化拟声词叙事）。
+
+## 3. 默认「细白沟纯矩形网格」+ 推荐主格「人物破格/出格」
+- 主体 `[[#漫画元件|...]]` 写 `comic, manga, comic page, 1.3::multiple views, split screen, panel layout, thin straight white gutters::`（按当前气泡模式决定是否加气泡词；未获用户明确要求时不写 `inset, drop_shadow, floating, overlay, background, full-bleed`）。
+- 主体 `[[#画面剧情|...]]` **只写切格总句 + 每格一行极简方位骨架行**（主冲击格可加一句人物头肩/曲线/手臂自然跨过细白沟破格到邻格前景的描述），**绝不在主体写单格具体体位、表情或剧情**，也绝不出现 `panel 1 / border / frame / no frame` 等编号或实体相框词——每格具体演什么 100% 交给落在对应画布区域的角色槽具象差分 Tag。
+- 特殊分镜手法（斜切/对角沟/L 形/锯齿/原生叠图浮窗）仅在用户明确要求时增量附加，不使用「升档」类黑话。
+
+## 4. 多格漫画主体模板
+```text
+[[#画质画风|原样照搬生图室，禁增删]]§[[#画师串|原样照搬生图室，禁增删]]§[[#风格特效|原样照搬生图室，禁增删]]§[[#人物外貌|全页去重人数 + 单性别唯一时的完整外貌与穿脱状态]]§[[#环境场景|整页同一空间时写；各格不同则省略并下沉到各格槽位]]§[[#漫画元件|comic, manga, comic page, 1.3::multiple views, split screen, panel layout, thin straight white gutters::（按当前气泡模式增减气泡词）]]§[[#画面剧情|nsfw, explicit, The page is a cleanly divided [4-6]-panel rectangular comic grid tightly filling the entire canvas with thin straight white gutters and zero overlapping panels: [行列排布]. [可选主格人物破格句]
+top-left: Separate rectangular comic panel in the upper-left cell.
+...]]
+```
+
+## 5. 坏格高清修补（`ImageOverlay`）与卡片交付
+- **坏格高清修补**：`ImageOverlay` 仅用于修补已生成多格漫画中因单格过小导致的远景坏脸/局部鬼图（先 `grid` 定位，单独出高清修补单图时省略全局 `uc` 并完整继承画师串、外貌发饰、光影与体位朝向，`border_width` 默认 `0`、最多 `1~2` 极细线）。
+- **`WritePromptCard` 交付**：`mode` 填 `"multi_panel_comic"`，`layout_xml` 与切格骨架及角色槽坐标一致；建议先调 `WritePromptCard` 目视确认分镜格与角色圆点落点，再调 `NovelAI` 出图自检。
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,5 +743,35 @@ mod tests {
             vec!["manga-pacing", "pose_guide"]
         );
         assert!(extract_explicit_skill_mentions("普通对话 https://example.com/skill:abc").is_empty());
+    }
+
+    #[test]
+    fn seeds_builtin_multi_panel_comic_skill_without_overwriting_user_edits() {
+        let dir = tempdir().unwrap();
+        let store = SkillStore::new(dir.path().join("skills"));
+        store.ensure_builtin_skills().unwrap();
+
+        let seeded = store.get_skill(BUILTIN_MULTI_PANEL_COMIC_SKILL_ID).unwrap();
+        assert_eq!(seeded.summary.name, "多格整页漫画分镜");
+        assert!(seeded.summary.enabled);
+        assert!(!seeded.summary.always_on);
+        assert!(seeded.body.contains("4–6 格"));
+
+        // 用户修改后再次调用 ensure_builtin_skills 不应覆盖
+        store
+            .save_skill(&SaveSkillInput {
+                id: BUILTIN_MULTI_PANEL_COMIC_SKILL_ID.into(),
+                name: "我的自定义多格规范".into(),
+                description: "自定义".into(),
+                enabled: true,
+                always_on: false,
+                tags: vec!["comic".into()],
+                body: "# 自定义正文".into(),
+            })
+            .unwrap();
+        store.ensure_builtin_skills().unwrap();
+        let after = store.get_skill(BUILTIN_MULTI_PANEL_COMIC_SKILL_ID).unwrap();
+        assert_eq!(after.summary.name, "我的自定义多格规范");
+        assert!(after.body.contains("自定义正文"));
     }
 }

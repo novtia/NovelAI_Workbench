@@ -6,41 +6,22 @@
 //! 并将生成结果图以 MCP `image` 多模态块 + 本地 `filePath` 一并返回。
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use base64::Engine as _;
-use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::app::Services;
-use crate::contexts::agent::ai::agent::config::prompts::{
-    self, BubblePromptMode, CreativeMode,
-};
+use crate::contexts::agent::ai::agent::config::prompts::{self, BubblePromptMode};
 use crate::contexts::agent::ai::agent::core::context::ToolUseContext;
 use crate::contexts::agent::ai::agent::tools::{
     resolved_tool_description, resolved_tool_schema, ToolInvocation,
 };
 use crate::contexts::agent::ai::agent::types::{AgentId, MessageId};
+use crate::contexts::agent::skills::BUILTIN_MULTI_PANEL_COMIC_SKILL_ID;
 use crate::kernel::logger::LogLevel;
-
-/// MCP 服务端当前激活的创作模式（默认 `CreativeMode::Default`，可通过 `CreativeMode` 工具切换）。
-static MCP_CREATIVE_MODE: Lazy<RwLock<CreativeMode>> =
-    Lazy::new(|| RwLock::new(CreativeMode::Default));
-
-fn current_mcp_mode() -> CreativeMode {
-    MCP_CREATIVE_MODE
-        .read()
-        .map(|g| *g)
-        .unwrap_or(CreativeMode::Default)
-}
-
-fn set_mcp_mode(mode: CreativeMode) {
-    if let Ok(mut g) = MCP_CREATIVE_MODE.write() {
-        *g = mode;
-    }
-}
 
 fn resolve_bubble_mode(services: &Services) -> BubblePromptMode {
     BubblePromptMode::from_setting(
@@ -50,35 +31,6 @@ fn resolve_bubble_mode(services: &Services) -> BubblePromptMode {
             .as_str()
             .unwrap_or("nai_bubble"),
     )
-}
-
-fn parse_creative_mode_strict(raw: &str) -> Option<CreativeMode> {
-    match raw.trim() {
-        "default" => Some(CreativeMode::Default),
-        "comic" => Some(CreativeMode::Comic),
-        "single_panel_comic" => Some(CreativeMode::SinglePanelComic),
-        _ => None,
-    }
-}
-
-fn available_modes_json() -> Value {
-    json!([
-        {
-            "id": CreativeMode::Default.as_key(),
-            "name": "默认模式",
-            "description": prompts::DEFAULT_WHEN_TO_USE
-        },
-        {
-            "id": CreativeMode::Comic.as_key(),
-            "name": "漫画模式",
-            "description": prompts::COMIC_WHEN_TO_USE
-        },
-        {
-            "id": CreativeMode::SinglePanelComic.as_key(),
-            "name": "单分镜漫画",
-            "description": prompts::SINGLE_PANEL_COMIC_WHEN_TO_USE
-        }
-    ])
 }
 
 pub const DEFAULT_MCP_PORT: u16 = 19876;
@@ -97,6 +49,7 @@ const EXPOSED_TOOLS: &[&str] = &[
     "GalleryProject",
     "MediaDanbooru",
     "ReadImage",
+    "ReadSkill",
     "ComicTypeset",
     "ImageOverlay",
 ];
@@ -548,7 +501,7 @@ async fn handle_single_rpc(
                     Some(jsonrpc_error(
                         id,
                         -32602,
-                        format!("Unknown prompt: {name} (expected: default | comic | single_panel_comic)"),
+                        format!("Unknown prompt: {name} (expected: default)"),
                     )),
                     incoming_session,
                 ),
@@ -584,14 +537,13 @@ async fn handle_single_rpc(
 }
 
 fn render_stage_spec(
-    mode: CreativeMode,
     bubble_mode: BubblePromptMode,
     stage: &str,
 ) -> Result<(String, &'static str), String> {
     match stage.trim() {
         "" | "prompt_and_generate" => {
-            let gen = prompts::stage_prompt_prompt_and_gen(mode, bubble_mode);
-            let prohibitions = prompts::first_user_prohibitions_for(mode, bubble_mode);
+            let gen = prompts::stage_prompt_prompt_and_gen(bubble_mode);
+            let prohibitions = prompts::first_user_prohibitions_for(bubble_mode);
             Ok((format!("{gen}\n\n{prohibitions}"), "prompt_and_generate"))
         }
         "visual_repair" => Ok((
@@ -604,21 +556,13 @@ fn render_stage_spec(
         )),
         "typeset" => Ok((prompts::stage_prompt_typeset(bubble_mode), "typeset")),
         "full" => {
-            let full = prompts::prompt_for_mode(mode, bubble_mode);
-            let prohibitions = prompts::first_user_prohibitions_for(mode, bubble_mode);
+            let full = prompts::prompt_for_bubble_mode(bubble_mode);
+            let prohibitions = prompts::first_user_prohibitions_for(bubble_mode);
             Ok((format!("{full}\n\n{prohibitions}"), "full"))
         }
         other => Err(format!(
             "无效的 stage `{other}`，仅支持：prompt_and_generate / visual_repair / typeset / full"
         )),
-    }
-}
-
-fn next_stages_for_mode(mode: CreativeMode) -> Value {
-    if mode.uses_comic_bubbles() {
-        json!(["visual_repair", "typeset"])
-    } else {
-        json!(["visual_repair"])
     }
 }
 
@@ -628,35 +572,25 @@ fn list_mcp_prompts() -> Vec<Value> {
         "description": "渐进式披露阶段：prompt_and_generate（默认，写词与出图）/ visual_repair（审图与局部精修）/ typeset（漫画气泡与中文嵌字）/ full（完整规范）",
         "required": false
     });
-    vec![
-        json!({
-            "name": CreativeMode::Default.as_key(),
-            "description": prompts::DEFAULT_WHEN_TO_USE,
-            "arguments": [stage_arg.clone()]
-        }),
-        json!({
-            "name": CreativeMode::Comic.as_key(),
-            "description": prompts::COMIC_WHEN_TO_USE,
-            "arguments": [stage_arg.clone()]
-        }),
-        json!({
-            "name": CreativeMode::SinglePanelComic.as_key(),
-            "description": prompts::SINGLE_PANEL_COMIC_WHEN_TO_USE,
-            "arguments": [stage_arg]
-        }),
-    ]
+    vec![json!({
+        "name": "default",
+        "description": prompts::DEFAULT_WHEN_TO_USE,
+        "arguments": [stage_arg]
+    })]
 }
 
 fn get_mcp_prompt(name: &str, arguments: &Value, services: &Services) -> Option<Value> {
-    let mode = parse_creative_mode_strict(name)?;
+    if !matches!(name.trim(), "default" | "comic" | "single_panel_comic") {
+        return None;
+    }
     let bubble_mode = resolve_bubble_mode(services);
     let stage = arguments
         .get("stage")
         .and_then(Value::as_str)
         .unwrap_or("prompt_and_generate");
-    let (spec, _) = render_stage_spec(mode, bubble_mode, stage).ok()?;
+    let (spec, _) = render_stage_spec(bubble_mode, stage).ok()?;
     Some(json!({
-        "description": mode.display_name(),
+        "description": prompts::DEFAULT_WHEN_TO_USE,
         "messages": [
             {
                 "role": "user",
@@ -673,7 +607,7 @@ fn list_mcp_tools(services: &Services) -> Vec<Value> {
     let mut out = vec![
         json!({
             "name": "WorkbenchStatus",
-            "description": "查询画师串工作台当前运行状态：当前创作模式（default/comic/single_panel_comic）、NovelAI 账号可用状态、画师串篮子内容、最近 5 条生图任务摘要，以及数据目录路径。适合在生图前快速核对连接与账号状态。",
+            "description": "查询画师串工作台当前运行状态：气泡模式、已启用 Skills 清单（含多格整页漫画技能 multi-panel-comic）、NovelAI 账号可用状态、画师串篮子内容、最近 5 条生图任务摘要，以及数据目录路径。",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -682,24 +616,19 @@ fn list_mcp_tools(services: &Services) -> Vec<Value> {
         }),
         json!({
             "name": "CreativeMode",
-            "description": "渐进式披露画师串工作台三大创作模式的官方 V5 提示词规范（唯一真相源，实时同步工作台气泡模式设置）：default=默认模式（普通画/单张插画/CG，严禁写漫画/分格/气泡 Tag）；comic=漫画模式（多格整页漫画）；single_panel_comic=单分镜漫画（一页一主分镜连续差分图，可选另加 1–2 个分镜叠图）。支持按 stage 分阶段按需加载：prompt_and_generate（默认，写词与出图规范+禁令）/ visual_repair（视觉审图与局部精修）/ typeset（后期漫画气泡与中文嵌字+去 AI 味文案铁律）/ full（完整规范）。",
+            "description": "渐进式披露画师串工作台统一默认创作模式的官方 V5 提示词规范（已融合单张插画/R18 CG 与单分镜连续差分漫画，实时同步工作台气泡模式设置；多格整页漫画规范已迁移为内置 Skill，请通过 ReadSkill(skill_id: \"multi-panel-comic\") 按需加载）。支持按 stage 分阶段按需加载：prompt_and_generate（默认）/ visual_repair / typeset / full。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["get", "list", "set", "get_spec"],
-                        "description": "操作类型：get=查看当前激活模式；list=列出三大创作模式说明；set=切换当前激活模式并返回对应阶段规范；get_spec=按阶段读取指定模式（省略 mode 则读当前模式）的 V5 创作规范。"
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["default", "comic", "single_panel_comic"],
-                        "description": "目标创作模式（action 为 set 时必填；action 为 get_spec 时可选，省略则使用当前激活模式）。"
+                        "description": "操作类型：get_spec（推荐，按阶段读取统一默认 V5 创作规范）；get/list/set 均保留向后兼容。"
                     },
                     "stage": {
                         "type": "string",
                         "enum": ["prompt_and_generate", "visual_repair", "typeset", "full"],
-                        "description": "渐进式披露阶段（默认 prompt_and_generate）：写词出图前载 prompt_and_generate；需修图时按需载 visual_repair；仅漫画/单分镜模式准备嵌字前按需载 typeset。"
+                        "description": "渐进式披露阶段（默认 prompt_and_generate）：写词出图前载 prompt_and_generate；需修图时按需载 visual_repair；准备嵌字前按需载 typeset。"
                     }
                 },
                 "required": []
@@ -796,93 +725,36 @@ fn call_creative_mode(arguments: Value, services: &Services) -> Value {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("get");
+        .unwrap_or("get_spec");
     let bubble_mode = resolve_bubble_mode(services);
     let bubble_mode_key = prompts::bubble_mode_key(bubble_mode);
 
     let payload = match action {
-        "list" => {
-            let cur = current_mcp_mode();
-            json!({
-                "ok": true,
-                "activeMode": cur.as_key(),
-                "activeModeName": cur.display_name(),
-                "bubbleMode": bubble_mode_key,
-                "modes": available_modes_json(),
-            })
-        }
-        "get" => {
-            let cur = current_mcp_mode();
-            json!({
-                "ok": true,
-                "mode": cur.as_key(),
-                "name": cur.display_name(),
-                "usesComicBubbles": cur.uses_comic_bubbles(),
-                "bubbleMode": bubble_mode_key,
-                "modes": available_modes_json(),
-            })
-        }
-        "set" => {
-            let Some(raw_mode) = arguments.get("mode").and_then(Value::as_str) else {
-                return mcp_tool_error(
-                    "CreativeMode(action: \"set\") 缺少必填参数 `mode`（可选：default / comic / single_panel_comic）",
-                );
-            };
-            let Some(next) = parse_creative_mode_strict(raw_mode) else {
-                return mcp_tool_error(format!(
-                    "无效的创作模式 `{raw_mode}`，仅支持：default / comic / single_panel_comic"
-                ));
-            };
+        "get" | "list" => json!({
+            "ok": true,
+            "mode": "default",
+            "name": "统一默认模式（单张插画 / 单分镜连续漫画）",
+            "bubbleMode": bubble_mode_key,
+            "multiPanelComicSkill": BUILTIN_MULTI_PANEL_COMIC_SKILL_ID,
+            "note": "已移除模式切换：默认模式原生支持单张插画与单分镜连续漫画；4–6 格多格整页漫画请调用 ReadSkill(skill_id: \"multi-panel-comic\") 读取专项规范。"
+        }),
+        "set" | "get_spec" => {
             let stage_raw = arguments
                 .get("stage")
                 .and_then(Value::as_str)
                 .unwrap_or("prompt_and_generate");
-            let (spec, stage_key) = match render_stage_spec(next, bubble_mode, stage_raw) {
-                Ok(v) => v,
-                Err(msg) => return mcp_tool_error(msg),
-            };
-            let prev = current_mcp_mode();
-            set_mcp_mode(next);
-            json!({
-                "ok": true,
-                "previousMode": prev.as_key(),
-                "mode": next.as_key(),
-                "name": next.display_name(),
-                "stage": stage_key,
-                "nextStages": next_stages_for_mode(next),
-                "usesComicBubbles": next.uses_comic_bubbles(),
-                "bubbleMode": bubble_mode_key,
-                "spec": spec,
-            })
-        }
-        "get_spec" => {
-            let target = match arguments.get("mode").and_then(Value::as_str) {
-                Some(raw) if !raw.trim().is_empty() => match parse_creative_mode_strict(raw) {
-                    Some(m) => m,
-                    None => {
-                        return mcp_tool_error(format!(
-                            "无效的创作模式 `{raw}`，仅支持：default / comic / single_panel_comic"
-                        ));
-                    }
-                },
-                _ => current_mcp_mode(),
-            };
-            let stage_raw = arguments
-                .get("stage")
-                .and_then(Value::as_str)
-                .unwrap_or("prompt_and_generate");
-            let (spec, stage_key) = match render_stage_spec(target, bubble_mode, stage_raw) {
+            let (spec, stage_key) = match render_stage_spec(bubble_mode, stage_raw) {
                 Ok(v) => v,
                 Err(msg) => return mcp_tool_error(msg),
             };
             json!({
                 "ok": true,
-                "mode": target.as_key(),
-                "name": target.display_name(),
+                "mode": "default",
+                "name": "统一默认模式（单张插画 / 单分镜连续漫画）",
                 "stage": stage_key,
-                "nextStages": next_stages_for_mode(target),
-                "usesComicBubbles": target.uses_comic_bubbles(),
+                "nextStages": ["visual_repair", "typeset"],
                 "bubbleMode": bubble_mode_key,
+                "multiPanelComicSkill": BUILTIN_MULTI_PANEL_COMIC_SKILL_ID,
                 "spec": spec,
             })
         }
@@ -903,11 +775,25 @@ fn call_creative_mode(arguments: Value, services: &Services) -> Value {
 }
 
 fn call_workbench_status(services: &Services) -> Value {
-    let cur_mode = current_mcp_mode();
     let bubble_mode = resolve_bubble_mode(services);
     let accounts = services.generation.accounts.list();
     let has_usable_account = services.generation.accounts.has_usable();
     let basket = services.gallery.basket().unwrap_or_default();
+    let skills: Vec<Value> = services
+        .agent
+        .list_skills()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.enabled)
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "description": s.description,
+                "alwaysOn": s.always_on,
+            })
+        })
+        .collect();
     let recent_jobs = services
         .generation
         .list_jobs()
@@ -929,10 +815,9 @@ fn call_workbench_status(services: &Services) -> Value {
         "ok": true,
         "server": SERVER_NAME,
         "version": SERVER_VERSION,
-        "creativeMode": cur_mode.as_key(),
-        "creativeModeName": cur_mode.display_name(),
         "bubbleMode": prompts::bubble_mode_key(bubble_mode),
-        "availableModes": available_modes_json(),
+        "multiPanelComicSkill": BUILTIN_MULTI_PANEL_COMIC_SKILL_ID,
+        "skills": skills,
         "dataDir": services.data_dir.to_string_lossy(),
         "accountCount": accounts.len(),
         "hasUsableAccount": has_usable_account,
@@ -1085,6 +970,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"WorkbenchStatus"));
         assert!(names.contains(&"CreativeMode"));
+        assert!(names.contains(&"ReadSkill"));
         assert!(names.contains(&"NovelAI"));
         assert!(names.contains(&"StudioWorkspace"));
         assert!(names.contains(&"ArtistBasket"));
@@ -1107,29 +993,29 @@ mod tests {
             .iter()
             .filter_map(|p| p.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(prompt_names, vec!["default", "comic", "single_panel_comic"]);
+        assert_eq!(prompt_names, vec!["default"]);
 
-        let (set_mode_resp, _) = dispatch_jsonrpc(
+        let (get_spec_resp, _) = dispatch_jsonrpc(
             json!({
                 "jsonrpc": "2.0",
                 "id": 22,
                 "method": "tools/call",
                 "params": {
                     "name": "CreativeMode",
-                    "arguments": { "action": "set", "mode": "single_panel_comic" }
+                    "arguments": { "action": "get_spec" }
                 }
             }),
             sid.clone(),
             services.clone(),
         )
         .await;
-        let set_mode_resp = set_mode_resp.unwrap();
-        assert_eq!(set_mode_resp["result"]["isError"], false);
-        assert!(set_mode_resp["result"]["content"][0]["text"]
+        let get_spec_resp = get_spec_resp.unwrap();
+        assert_eq!(get_spec_resp["result"]["isError"], false);
+        let spec_text = get_spec_resp["result"]["content"][0]["text"]
             .as_str()
-            .unwrap()
-            .contains("single_panel_comic"));
-        set_mcp_mode(CreativeMode::Default);
+            .unwrap();
+        assert!(spec_text.contains("multi-panel-comic"));
+        assert!(spec_text.contains("single_panel_comic"));
 
         let (status_resp, _) = dispatch_jsonrpc(
             json!({

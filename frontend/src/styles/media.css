@@ -2534,6 +2534,163 @@ dialog.modal.m-artist-filter-dialog h3 {
   margin-left: 3px;
 }
 
+/* AI TAG 作品详情顶部基础信息卡（标题 / 类型 / Pixiv ID / 作者 / 标签 / 投稿时间 / 浏览·收藏） */
+.m-aitag-meta-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--paper-2);
+}
+
+.m-aitag-meta-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.m-aitag-meta-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.m-aitag-meta-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.m-aitag-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.m-aitag-meta-row.tags {
+  align-items: flex-start;
+}
+
+.m-aitag-meta-k {
+  color: var(--ink-3);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.m-aitag-meta-row.tags .m-aitag-meta-k {
+  padding-top: 3px;
+}
+
+.m-aitag-meta-v {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.m-aitag-meta-v strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.m-aitag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--paper-3);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.m-aitag-pill svg {
+  width: 11px;
+  height: 11px;
+  opacity: 0.75;
+}
+
+.m-aitag-pill:hover {
+  border-color: var(--zhu);
+  color: var(--zhu);
+  background: var(--zhu-soft);
+}
+
+.m-aitag-pill.type.kind-nai {
+  border-color: transparent;
+  background: #1d74f5;
+  color: #fff;
+}
+
+.m-aitag-pill.type.kind-nai:hover {
+  background: #1662d1;
+  color: #fff;
+}
+
+.m-aitag-pill.type.kind-sd {
+  border-color: transparent;
+  background: #0e8a5f;
+  color: #fff;
+}
+
+.m-aitag-pill.type.kind-comfyui {
+  border-color: transparent;
+  background: #8c4ae2;
+  color: #fff;
+}
+
+.m-aitag-link-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.m-aitag-link-sub svg {
+  width: 11px;
+  height: 11px;
+}
+
+.m-aitag-link-sub:hover {
+  color: var(--ink);
+  border-color: var(--line-2);
+  background: var(--paper-3);
+}
+
+.m-aitag-meta-tags {
+  flex: 1;
+  min-width: 0;
+}
+
+.m-aitag-tag {
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.m-aitag-tag.r18 {
+  border-color: rgba(220, 68, 68, 0.45);
+  color: #e55b5b;
+}
+
 /* ---------- 添加自定义页面弹窗 (SiteDialog) ---------- */
 dialog.modal.m-site-dialog {
   width: min(460px, calc(100vw - 40px));

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use crate::contexts::agent::ai::agent::config::prompts::{
     image_review_reminder, stage_prompt_prompt_and_gen, stage_prompt_typeset,
-    stage_prompt_visual_repair, BubblePromptMode, CreativeMode,
+    stage_prompt_visual_repair, BubblePromptMode,
 };
 
 /// 产出新画面的工具：成功执行后每轮都插入验图提醒。
@@ -34,7 +34,6 @@ pub enum CreativeStage {
 pub struct StageController {
     active: CreativeStage,
     loaded_stages: HashSet<CreativeStage>,
-    creative_mode: CreativeMode,
     bubble_mode: BubblePromptMode,
     available_tool_names: HashSet<String>,
 }
@@ -42,7 +41,6 @@ pub struct StageController {
 impl StageController {
     pub fn new(
         initial_stage: CreativeStage,
-        creative_mode: CreativeMode,
         bubble_mode: BubblePromptMode,
         tools: &[ToolDefinition],
     ) -> Self {
@@ -51,7 +49,6 @@ impl StageController {
         Self {
             active: initial_stage,
             loaded_stages: loaded,
-            creative_mode,
             bubble_mode,
             available_tool_names: tools.iter().map(|t| t.name.clone()).collect(),
         }
@@ -136,7 +133,7 @@ impl StageController {
         match next {
             CreativeStage::Discovery => None,
             CreativeStage::PromptAndGenerate => Some(MidTurnSystemUpdate {
-                text: stage_prompt_prompt_and_gen(self.creative_mode, self.bubble_mode),
+                text: stage_prompt_prompt_and_gen(self.bubble_mode),
                 added_tools: Vec::new(),
                 removed_tool_names: Vec::new(),
                 reason: MidTurnUpdateReason::StageTransition,
@@ -187,7 +184,6 @@ mod tests {
         let tools = dummy_tools(&["NovelAI", "ComicTypeset", "MediaDanbooru", "ArtistTags"]);
         let mut sc = StageController::new(
             CreativeStage::Discovery,
-            CreativeMode::Comic,
             BubblePromptMode::PostDraw,
             &tools,
         );

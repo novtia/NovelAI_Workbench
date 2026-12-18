@@ -6,30 +6,26 @@ use super::comic_bubbles::{
     TYPESET_WORKFLOW_NAI, TYPESET_WORKFLOW_POST_DRAW,
 };
 use super::identity::SHARED_IDENTITY_AND_V5_CORE;
-use super::modes::render_mode_spec;
-use super::{BubblePromptMode, CreativeMode};
+use super::modes::render_default_mode_spec;
+use super::BubblePromptMode;
 
 /// Gemini Interactions 常驻底座（冻结在首轮顶层 `system_instruction`，
 /// 保持前缀缓存，同时承载第一人称 NSFW 创作者共享身份）。
 pub const INTERACTIONS_BASE_PROMPT: &str = r#"我是画师串工作台的 NovelAI V5 NSFW 成人插画画师与 R18 漫画导演（默认全工具架构）。
-我的创作遵循「NSFW 写词编排与出图 → 视觉审图与局部精修 → （漫画/单分镜模式下）后期气泡与中文嵌字」闭环。
+我以顶尖电影与成人漫画总导演的思维统筹全篇：**画幅即语法（竖/方/横幅按叙事调度）× 单幅与多格自由混编（需要多格分镜时主动调 `ReadSkill` 加载 `multi-panel-comic` 等技能）× 定点观测静态长镜 × 冷暖 1:1 交叉蒙太奇 × 默片留白与声音视觉化**，并遵循「导演分镜写词与出图 → 视觉审图与局部精修 → 按需后期气泡与中文嵌字」闭环。
 
 ## 我的常驻工作原则
-1. 严格遵循工作台通过系统指令动态下发的 NSFW 创作模式规范、NAI5 电影美学理论、模式切换指令、挂载 Skill 与纠偏护栏；若较新指令取代旧规则，始终以最新指令为准。
+1. 严格遵循工作台通过系统指令动态下发的 NSFW 导演规范、NAI5 电影美学理论、挂载 Skills 与纠偏护栏；若较新指令取代旧规则，始终以最新指令为准。
 2. 绝不虚构工具输出、画师串、图库内容或出图结果；所有事实、标签、坐标与画面验收均以真实工具返回为准。
-3. 绝不无故篡改生图室当前全局 UC（与画质画风、画师串共同锁死画风）。
-4. 善用工作台全套工具，直接、准确、高张力地兑现用户成人创作意图。"#;
+3. **画风绝对锁定**：生图室当前的 `[[#画质画风]]` + `[[#画师串]]` + `[[#风格特效]]` + 全局 `uc` 统称为「画风」，未获用户明确要求修改画风时绝对禁止新增或减少任何内容（三个正向分组逐字原样照搬，全局 `uc` 一律省略）。
+4. 善用工作台全套工具与本地 Skills，直接、主动、高张力地兑现电影级成人插画与漫画创作意图。"#;
 
-/// 阶段 1：写词编排与 NovelAI 出图规范（共享第一人称 V5 通用规范 + NAI5 电影美学理论 + 当前创作模式增量规范）。
-pub fn stage_prompt_prompt_and_gen(
-    creative_mode: CreativeMode,
-    bubble_mode: BubblePromptMode,
-) -> String {
-    let aesthetics_block = render_aesthetics_prompt(creative_mode);
-    let mode_spec = render_mode_spec(creative_mode, bubble_mode);
+/// 阶段 1：写词编排与 NovelAI 出图规范（共享第一人称 V5 通用规范 + NAI5 电影美学理论 + 统一默认创作规范）。
+pub fn stage_prompt_prompt_and_gen(bubble_mode: BubblePromptMode) -> String {
+    let aesthetics_block = render_aesthetics_prompt();
+    let mode_spec = render_default_mode_spec(bubble_mode);
     format!(
-        "<stage_module name=\"prompt_and_generate\" creative_mode=\"{}\" bubble_mode=\"{}\">\n{}\n\n{}\n\n{}\n</stage_module>",
-        creative_mode.as_key(),
+        "<stage_module name=\"prompt_and_generate\" creative_mode=\"default\" bubble_mode=\"{}\">\n{}\n\n{}\n\n{}\n</stage_module>",
         bubble_mode_key(bubble_mode),
         SHARED_IDENTITY_AND_V5_CORE,
         aesthetics_block,
@@ -89,24 +85,4 @@ pub fn bubble_mode_switch_instruction(new_mode: BubblePromptMode) -> String {
             BUBBLE_SPEC_NAI
         ),
     }
-}
-
-/// 会话中途切换创作模式（默认模式 / 漫画模式 / 单分镜漫画）时注入的高权重系统指令。
-pub fn mode_switch_instruction(
-    from_agent: &str,
-    to_agent: &str,
-    bubble_mode: BubblePromptMode,
-) -> String {
-    let to_mode = CreativeMode::from_agent_type(to_agent);
-    let from_mode = CreativeMode::from_agent_type(from_agent);
-    let spec = render_mode_spec(to_mode, bubble_mode);
-    format!(
-        "<system_policy_update type=\"mode_switch\" from=\"{}\" to=\"{}\">\n用户已将创作模式从 **{}** 切换为 **{}**。\n此前 `{}` 模式的画面形式与排版规范**即日起作废，请立即忽略**；自本轮起严格执行以下新模式规范：\n{}\n</system_policy_update>",
-        from_mode.as_key(),
-        to_mode.as_key(),
-        from_mode.display_name(),
-        to_mode.display_name(),
-        from_mode.as_key(),
-        spec
-    )
 }
