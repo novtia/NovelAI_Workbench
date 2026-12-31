@@ -1,4 +1,5 @@
 import type { Settings, ThemeMode } from "@/data/settings";
+import { themeWipe } from "./themeWipe";
 
 export function resolveTheme(mode: ThemeMode): "light" | "dark" {
   if (mode === "auto") {
@@ -13,9 +14,11 @@ export function applySettingsToDom(s: Settings, root: HTMLElement = document.doc
   const g = s.gallery;
   const theme = resolveTheme(a.theme);
   root.dataset.theme = theme;
-  // 背景层和界面的深浅（见 styles/theme.css）；都跟着主题走
-  root.dataset.bg = theme;
-  root.dataset.ui = theme;
+  // 背景层和界面的深浅（见 styles/theme.css）；都跟着主题走。
+  // 主题切换的墨迹扩散期间页面固定按浅色渲染，深色那一侧由墨幕反相（见 ui/themeInk.ts），结束时由它落回真实主题
+  const look = themeWipe.active ? "light" : theme;
+  root.dataset.bg = look;
+  root.dataset.ui = look;
   root.dataset.font = a.font;
   root.dataset.grain = a.grain ? "on" : "off";
   root.dataset.motion = a.reduceMotion ? "reduce" : "full";

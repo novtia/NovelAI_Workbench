@@ -860,6 +860,20 @@
   pointer-events: none;
 }
 
+.wb-tile-busy {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(168, 117, 58, 0.9);
+  color: var(--paper-3);
+  pointer-events: none;
+}
+
 .wb-tile-check {
   position: absolute;
   top: 6px;

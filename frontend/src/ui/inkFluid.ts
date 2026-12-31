@@ -6,7 +6,7 @@
  * WebGL2，半精度浮点纹理；不支持时返回 null，由静态泼墨底兜底。
  */
 
-import { INK_LIGHT, TEA_LIGHT, darkTheme, themeWipe, wipeSize } from "./themeWipe";
+import { INK_LIGHT, TEA_LIGHT, themeWipe, wipeSize } from "./themeWipe";
 
 const SPLAT_MAX = 16;
 const DYE_LONG = 512;
@@ -170,10 +170,9 @@ void main() {
   float reveal = 0.0;
   float rim = 0.0;
   if (uWipe.w > 0.5) {
-    // 像素在视口里的位置（CSS 像素，y 向下），换算到遮罩图的 uv；流动的墨让前沿随墨的浓淡轻轻起伏
+    // 像素在视口里的位置（CSS 像素，y 向下），换算到遮罩图的 uv；与墨幕 SVG 遮罩严格对齐，避免放大后湿墨边脱节
     vec2 px = vec2(vUv.x * uView.x, (1.0 - vUv.y) * uView.y);
     vec2 bu = (px - uWipe.xy) / uWipe.z + 0.5;
-    bu += vec2(dr - dl, db - dt) * 0.012 + (d.x - 0.35) * 0.004;
     if (bu.x > 0.0 && bu.x < 1.0 && bu.y > 0.0 && bu.y < 1.0) reveal = texture(uBlot, bu).a;
     // 前沿上的一圈湿墨边：墨在这里最浓，向两侧晕开
     float edge = reveal * (1.0 - reveal) * 4.0;
@@ -442,16 +441,12 @@ export function bindInkFluid(canvas: HTMLCanvasElement): (() => void) | null {
     gl!.uniform1f(pDisp.u.uAsp, asp);
     gl!.uniform1f(pDisp.u.uT, t);
 
-    // 主题切换：前沿之外画旧主题的墨色，之内画新主题的墨色；平时两边都是原来的浅色墨（深色靠 CSS 滤镜）
+    // 主题切换：着色器只在前沿画一圈湿墨边；墨色始终是浅色原墨——深色靠 CSS 滤镜，过渡中深色那一侧由墨幕（ui/themeInk.ts）反相
     const wiping = themeWipe.active && syncBlot();
-    const from = themeWipe.from === "dark" ? darkTheme(INK_LIGHT) : INK_LIGHT;
-    const to = themeWipe.to === "dark" ? darkTheme(INK_LIGHT) : INK_LIGHT;
-    const teaFrom = themeWipe.from === "dark" ? darkTheme(TEA_LIGHT) : TEA_LIGHT;
-    const teaTo = themeWipe.to === "dark" ? darkTheme(TEA_LIGHT) : TEA_LIGHT;
-    gl!.uniform3fv(pDisp.u.uInkA, wiping ? from : INK_LIGHT);
-    gl!.uniform3fv(pDisp.u.uInkB, wiping ? to : INK_LIGHT);
-    gl!.uniform3fv(pDisp.u.uTeaA, wiping ? teaFrom : TEA_LIGHT);
-    gl!.uniform3fv(pDisp.u.uTeaB, wiping ? teaTo : TEA_LIGHT);
+    gl!.uniform3fv(pDisp.u.uInkA, INK_LIGHT);
+    gl!.uniform3fv(pDisp.u.uInkB, INK_LIGHT);
+    gl!.uniform3fv(pDisp.u.uTeaA, TEA_LIGHT);
+    gl!.uniform3fv(pDisp.u.uTeaB, TEA_LIGHT);
     gl!.uniform4f(pDisp.u.uWipe, themeWipe.x, themeWipe.y, wiping ? wipeSize(now) : 1, wiping ? 1 : 0);
     gl!.uniform2f(pDisp.u.uView, window.innerWidth, window.innerHeight);
     gl!.activeTexture(gl!.TEXTURE0 + 3);

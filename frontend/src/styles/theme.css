@@ -16,53 +16,38 @@ html[data-ui="dark"] :is(#app, .artist-hover-pop, .artist-suggest, .ink-drop, di
 html[data-ui="dark"] img,
 html[data-ui="dark"] video { filter: invert(1) hue-rotate(180deg); }
 
-/* ---- 主题切换：墨迹扩散（由 ui/themeInk.ts 驱动，<html> 上有 .ink-running 时生效） ----
-   用 View Transitions 给「静态的纸/纸纹」和「界面 #app」各拍新旧两张图，新图盖在旧图上，只是套了一张泼墨形状的遮罩，
-   遮罩从点击处放大——界面和纸面在同一条墨迹边缘上同步换色（界面里的图片也不会变成底片）。
-   「活墨画布」单独命名：它不套遮罩，永远是实时画面，扩散由它自己的 WebGL 着色器画（前沿内新主题的墨、前沿外旧主题的墨、
-   前沿上一圈湿墨边），所以背景的墨一直在流动，并且和界面共用同一张遮罩图、同一个半径。 */
-html.ink-running .bg-ink-live { view-transition-name: ink-bg; filter: none !important; }
-html.ink-running #app { view-transition-name: ink-ui; }
-
-html.ink-running::view-transition-group(*),
-html.ink-running::view-transition-image-pair(*) { animation: none; }
-html.ink-running::view-transition-old(*),
-html.ink-running::view-transition-new(*) { animation: none; mix-blend-mode: normal; }
-
-/* 活墨画布：新画面一出来就从旧快照快速交叠成实时画面（取不到新画面的那一小段时间里，旧快照撑着，墨不会消失）。
-   两张图用 plus-lighter 叠加，交叠过程里墨的浓度不会变淡。 */
-@keyframes ink-bg-out { to { opacity: 0; } }
-@keyframes ink-bg-in { from { opacity: 0; } }
-html.ink-running::view-transition-old(ink-bg) { animation: ink-bg-out .22s linear forwards; mix-blend-mode: plus-lighter; }
-html.ink-running::view-transition-new(ink-bg) { animation: ink-bg-in .22s linear; mix-blend-mode: plus-lighter; }
-
-/* 界面 #app 的快照背景是透明的：新界面半透明的地方会透出下面的旧界面，所以旧界面要用「反向遮罩」挖掉墨迹已到之处
-   （一层铺满的遮罩 exclude 掉泼墨遮罩 = 泼墨遮罩的反相）。纸面快照自带不透明底色，不需要。 */
-html.ink-running::view-transition-old(ink-ui) {
-  -webkit-mask-image: linear-gradient(#000, #000), var(--ink-blot);
-  mask-image: linear-gradient(#000, #000), var(--ink-blot);
-  -webkit-mask-repeat: no-repeat, no-repeat;
-  mask-repeat: no-repeat, no-repeat;
-  -webkit-mask-size: 100% 100%, var(--ink-s) var(--ink-s);
-  mask-size: 100% 100%, var(--ink-s) var(--ink-s);
-  -webkit-mask-position: 0 0, calc(var(--ink-x) - var(--ink-s) / 2) calc(var(--ink-y) - var(--ink-s) / 2);
-  mask-position: 0 0, calc(var(--ink-x) - var(--ink-s) / 2) calc(var(--ink-y) - var(--ink-s) / 2);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
+/* ---- 主题切换：墨迹扩散（由 ui/themeInk.ts 驱动） ----
+   过渡期间页面按浅色渲染、完全可操作；最上层的「墨幕」不接收鼠标，backdrop-filter 与深色滤镜相同，
+   用单个 SVG <mask>（#ink-veil-mask）露出应当是深色的区域（并在真彩元素上用可复用圆角 <rect> 挖洞）。
+   它会被放进 top layer（popover），所以要把 popover 的默认样式全部清掉。 */
+.ink-veil {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+  pointer-events: none !important;
+  user-select: none;
+  z-index: 2147483647;
+  -webkit-backdrop-filter: invert(1) hue-rotate(180deg);
+  backdrop-filter: invert(1) hue-rotate(180deg);
+  -webkit-mask: url(#ink-veil-mask);
+  mask: url(#ink-veil-mask);
 }
-
-/* 纸面和界面：新图用泼墨遮罩盖在旧图上 */
-html.ink-running::view-transition-new(root),
-html.ink-running::view-transition-new(ink-ui) {
-  -webkit-mask-image: var(--ink-blot);
-  mask-image: var(--ink-blot);
-  -webkit-mask-repeat: no-repeat;
-  mask-repeat: no-repeat;
-  -webkit-mask-size: var(--ink-s) var(--ink-s);
-  mask-size: var(--ink-s) var(--ink-s);
-  -webkit-mask-position: calc(var(--ink-x) - var(--ink-s) / 2) calc(var(--ink-y) - var(--ink-s) / 2);
-  mask-position: calc(var(--ink-x) - var(--ink-s) / 2) calc(var(--ink-y) - var(--ink-s) / 2);
-}
+/* 换主题的那一刻仅关闭 filter 相关元素的 CSS 过渡（缩略图的 filter 带过渡，否则会从底片慢慢褪回来），
+   不打断按钮图标旋转等无关交互动效 */
+html.ink-switching :is(
+  .bg-paper, .bg-ink, .bg-ink-live, .bg-grain,
+  #app, .artist-hover-pop, .artist-suggest, .ink-drop, dialog.modal,
+  img, video, iframe.w-frame, .ied canvas, .ied-color, .be-swatch, .be-color-picker
+) { transition: none !important; }
 
 html[data-font="sans"] {
   --serif: "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", "Source Han Sans SC", system-ui, sans-serif;

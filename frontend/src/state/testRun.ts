@@ -9,6 +9,7 @@ import {
   buildTestTargets,
   formToPayload,
   hasInsertTag,
+  indexSkins,
   placeChain,
   isSingleArtistAlbum,
   jobIsActive,
@@ -43,7 +44,12 @@ function stamp(withSeconds: boolean) {
 }
 
 /** 和抽奖 buildPayload 一致：预设表单 + 画师串放最前，每位画师 1 张。 */
-function buildPayload(preset: ParamSet, target: TestTarget, testSetId: string, replaceItemId = "") {
+function buildPayload(
+  preset: ParamSet,
+  target: TestTarget,
+  dest: { testSetId?: string; targetAlbumId?: string },
+  replaceItemId = "",
+) {
   const form: StudioForm = {
     ...preset.form,
     nSamples: 1,
@@ -61,7 +67,7 @@ function buildPayload(preset: ParamSet, target: TestTarget, testSetId: string, r
       : formToPayload(form, { artists: target.artistLine, source: "gallery" })),
     source: "gallery",
     client: {
-      testSetId,
+      ...(dest.testSetId ? { testSetId: dest.testSetId } : { targetAlbumId: dest.targetAlbumId }),
       testIndex: target.index,
       artist: target.name,
       artists: [target.name],
@@ -94,8 +100,34 @@ export function useTestRun() {
   const preset = findPreset(presetId);
   const run = testSetId ? runs[testSetId] || null : null;
   const isSubmitting = Boolean(testSetId) && submitting === testSetId;
-  // 继续生成沿用这个测试集当初用的预设；记录丢了就用当前选中的预设。
-  const runPreset = (run && findPreset(run.presetId)) || preset;
+  // 测试集自己的预设（绝不串用顶栏下拉里别的预设）：
+  // 1) 创建记录里的 presetId；2) 按测试集名称前缀「预设名 · 时间」反查；3) 从该测试集历史任务的 client.form 还原。
+  const runPreset = useMemo<ParamSet | null>(() => {
+    if (!testSet) return null;
+    if (run) {
+      const hit = run.presetId === ARTIST_TEST_PRESET_ID ? defaultPreset : sets.find((s) => s.id === run.presetId) || null;
+      if (hit) return hit;
+    }
+    const prefix = testSet.name.split(" · ")[0].trim();
+    if (prefix) {
+      const byName = sets.find((s) => s.name.trim() === prefix) || null;
+      if (byName) return byName;
+      if (prefix === defaultPreset.name || prefix === ARTIST_TEST_PRESET_NAME) return defaultPreset;
+    }
+    const jobForm = jobs.find(
+      (j) =>
+        j.source === "gallery" &&
+        String(j.client?.testSetId || "") === testSet.id &&
+        j.client?.form &&
+        typeof j.client.form === "object",
+    )?.client?.form as StudioForm | undefined;
+    if (jobForm) {
+      return { id: `__testset:${testSet.id}`, name: prefix || testSet.name, form: jobForm, createdAt: 0 };
+    }
+    return null;
+  }, [testSet, run, sets, defaultPreset, jobs]);
+  // 「默认（导入的原图）」固定用设置里的默认测试参数（defaultPreset），其他测试集固定用该测试集自己的预设。
+  const redrawPreset = testSet ? runPreset : defaultPreset;
 
   // 进度按整个默认集算；网格显示按搜索过滤后的默认集算。两者无搜索时是同一份。
   const fullLayout = useMemo(
@@ -109,6 +141,21 @@ export function useTestRun() {
   const progress = testSet ? fullLayout.progress : null;
   const running = Boolean(progress && progress.pending > 0) || isSubmitting;
   const canResume = Boolean(testSet) && !running && Boolean(progress && progress.missing > 0);
+  const busyKeys = useMemo(() => {
+    const set = new Set<string>();
+    const isSingle = isSingleArtistAlbum(album);
+    if (!testSetId && !(isSingle && album?.id)) return set;
+    for (const j of jobs) {
+      if (j.source !== "gallery" || !jobIsActive(j)) continue;
+      const hit = testSetId
+        ? String(j.client?.testSetId || "") === testSetId
+        : !j.client?.testSetId && String(j.client?.targetAlbumId || "") === album?.id;
+      if (!hit) continue;
+      const k = testJobKey(j);
+      if (k) set.add(k);
+    }
+    return set;
+  }, [jobs, testSetId, album]);
 
   async function cancelActive(id: string, list: Job[]) {
     const pending = list.filter((j) => j.source === "gallery" && String(j.client?.testSetId || "") === id && jobIsActive(j));
@@ -149,7 +196,7 @@ export function useTestRun() {
           break;
         }
         try {
-          const job = await generationApi.submitJob(buildPayload(p, target, id));
+          const job = await generationApi.submitJob(buildPayload(p, target, { testSetId: id }));
           n += 1;
           if (n <= 3 || n === targets.length) {
             log.debug("submitAll.item", { testSetId: id, n, targetIndex: target.index, artist: target.name, jobId: job.id });
@@ -233,29 +280,92 @@ export function useTestRun() {
     await submitAll(runPreset, targets, id);
   }
 
-  /** 重绘测试集里这位画师的皮肤：用这个测试集当初的预设重新生成 1 张，成功后替换旧图。 */
+  /** 重绘（或补生）单画师 / 当前测试集里这位画师的测试图：默认视图固定用默认测试参数，测试集固定用该测试集自己的预设。 */
   async function redraw(item: Artwork) {
-    if (!testSet || item.albumId !== testSet.id) return;
-    if (!presetReady(runPreset)) return;
+    if (!isSingleArtistAlbum(album) || !album?.id) return;
+    if (!redrawPreset) {
+      pushToast(testSet ? "找不到该测试集对应的预设或参数" : "请先在「设置 → 画师测试」里配置默认测试参数", "warn");
+      return;
+    }
+    if (!presetReady(redrawPreset)) return;
     const key = skinKeyOf(item);
     const target = buildTestTargets(baseItems).find((t) => t.key === key);
     if (!target) {
       pushToast("找不到这张图对应的画师", "warn");
       return;
     }
-    const busy = jobs.some(
-      (j) => j.source === "gallery" && String(j.client?.testSetId || "") === testSet.id && testJobKey(j) === key && jobIsActive(j),
-    );
-    if (busy) {
+    if (busyKeys.has(key)) {
       pushToast("这位画师正在生成中", "warn");
       return;
     }
+    const dest = testSet ? { testSetId: testSet.id } : { targetAlbumId: album.id };
+    const replaceId = testSet
+      ? (item.albumId === testSet.id ? item : indexSkins(skinItems).get(key) || null)?.id || ""
+      : item.albumId === album.id
+        ? item.id
+        : "";
     try {
-      await generationApi.submitJob(buildPayload(runPreset, target, testSet.id, item.id));
+      await generationApi.submitJob(buildPayload(redrawPreset, target, dest, replaceId));
       await qc.invalidateQueries({ queryKey: queryKeys.jobs });
-      pushToast("已加入重绘队列，完成后替换旧图", "ok");
+      pushToast(
+        replaceId
+          ? `已用「${redrawPreset.name}」加入重绘队列，完成后原位替换旧图`
+          : `已用「${redrawPreset.name}」加入生成队列，完成后写入当前测试集`,
+        "ok",
+      );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "排队失败", "error");
+    }
+  }
+
+  /** 批量单独重绘（或补生）所选画师的测试图：按画师去重，跳过正在生成中或无法匹配画师的项。 */
+  async function redrawMany(items: Artwork[]) {
+    if (!isSingleArtistAlbum(album) || !album?.id || !items.length) return;
+    if (!redrawPreset) {
+      pushToast(testSet ? "找不到该测试集对应的预设或参数" : "请先在「设置 → 画师测试」里配置默认测试参数", "warn");
+      return;
+    }
+    if (!presetReady(redrawPreset)) return;
+    const targetByKey = new Map(buildTestTargets(baseItems).map((t) => [t.key, t]));
+    const skinsByKey = testSet ? indexSkins(skinItems) : null;
+    const dest = testSet ? { testSetId: testSet.id } : { targetAlbumId: album.id };
+    const seen = new Set<string>();
+    const queue: Array<{ target: TestTarget; replaceId: string }> = [];
+    let skipped = 0;
+    for (const item of items) {
+      const key = skinKeyOf(item);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const target = targetByKey.get(key);
+      if (!target || busyKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      const replaceId = testSet
+        ? (item.albumId === testSet.id ? item : skinsByKey?.get(key) || null)?.id || ""
+        : item.albumId === album.id
+          ? item.id
+          : "";
+      queue.push({ target, replaceId });
+    }
+    if (!queue.length) {
+      pushToast(skipped ? "所选画师正在生成中或无法匹配" : "没有可生成的画师", "warn");
+      return;
+    }
+    let queued = 0;
+    try {
+      for (const entry of queue) {
+        await generationApi.submitJob(buildPayload(redrawPreset, entry.target, dest, entry.replaceId));
+        queued += 1;
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "排队失败", "error");
+    } finally {
+      await qc.invalidateQueries({ queryKey: queryKeys.jobs });
+    }
+    if (queued) {
+      const suffix = skipped ? `（跳过 ${skipped} 位）` : "";
+      pushToast(`已用「${redrawPreset.name}」加入 ${queued} 张测试图生成队列${suffix}`, "ok");
     }
   }
 
@@ -326,9 +436,12 @@ export function useTestRun() {
     running,
     canResume,
     submitting: isSubmitting,
+    busyKeys,
+    redrawPreset,
     start,
     resume,
     redraw,
+    redrawMany,
     cancel,
     selectTestSet,
     renameTestSet,

@@ -1247,7 +1247,7 @@ impl GenerationService {
                 json!("nai-v5")
             };
             params_v.insert("source".into(), source);
-            let payload_meta = json!({
+            let mut payload_meta = json!({
                 "name": if truthy(get(meta, "name")) { get(meta, "name").clone() } else { json!("nai.png") },
                 "artists": artists,
                 "artistLine": line_text,
@@ -1255,6 +1255,12 @@ impl GenerationService {
                 "width": get(meta, "width").clone(),
                 "height": get(meta, "height").clone(),
             });
+            if truthy(get(meta, "addedAt")) {
+                payload_meta["addedAt"] = get(meta, "addedAt").clone();
+            }
+            if !get(meta, "sortOrder").is_null() {
+                payload_meta["sortOrder"] = get(meta, "sortOrder").clone();
+            }
             match self.gallery.import_bytes(
                 album_id,
                 &data,
@@ -1360,18 +1366,32 @@ impl GenerationService {
         if truthy(get(client, "testSetId")) {
             meta.insert("testSetId".into(), json!(set_id));
         }
+        let replace_id = pick("replaceItemId");
+        let rid = replace_id.trim();
+        // 只允许替换同一个收藏夹 / 测试集里的图，防止误删别的收藏夹。
+        let replace_target = if !rid.is_empty() {
+            self.gallery
+                .get_item(rid, false)
+                .ok()
+                .flatten()
+                .filter(|it| it["albumId"].as_str() == Some(set_id.as_str()))
+        } else {
+            None
+        };
+        if let Some(ref old_item) = replace_target {
+            if truthy(get(old_item, "addedAt")) {
+                meta.insert("addedAt".into(), get(old_item, "addedAt").clone());
+            }
+            if !get(old_item, "sortOrder").is_null() {
+                meta.insert("sortOrder".into(), get(old_item, "sortOrder").clone());
+            }
+        }
         let saved = self
             .promote(&set_id, &hashes, &Value::Object(meta))
             .unwrap_or_default();
         // 重绘：新图已经落库，再删掉被替换的旧图（新图没存成功就保留旧图）。
-        let replace_id = pick("replaceItemId");
-        if !saved.is_empty() && !replace_id.is_empty() && truthy(get(client, "testSetId")) {
-            let rid = replace_id.trim();
-            // 只允许删同一个测试集里的图，防止误删别的收藏夹。
-            let same_set = matches!(self.gallery.get_item(rid, false), Ok(Some(it)) if it["albumId"].as_str() == Some(set_id.as_str()));
-            if same_set {
-                let _ = self.gallery.delete_item(rid);
-            }
+        if !saved.is_empty() && replace_target.is_some() {
+            let _ = self.gallery.delete_item(rid);
         }
         saved
     }

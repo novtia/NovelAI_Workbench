@@ -1185,7 +1185,7 @@ impl GalleryService {
             .iter()
             .map(|a| Value::String(py_str(a)))
             .collect();
-        let payload = json!({
+        let mut payload = json!({
             "albumId": album_id,
             "addedAt": added_at,
             "name": take_chars(&name, 240),
@@ -1199,6 +1199,11 @@ impl GalleryService {
             "artistLine": if truthy(get(meta, "artistLine")) { py_str(get(meta, "artistLine")) } else { String::new() },
             "params": params_v,
         });
+        if has_value(meta, "sortOrder") {
+            if let Some(so) = to_int(get(meta, "sortOrder")) {
+                payload["sortOrder"] = json!(so);
+            }
+        }
         let mut art: Artwork = self.k.load(&item_id)?;
         art.import(payload, opts.command_id)?;
         // 幂等键带上图片 id：同一次请求重试不会重复写入；删除 / 移走后再导入同一张图（新 id）必须能成功。

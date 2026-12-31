@@ -25,6 +25,7 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   Pencil,
+  RefreshCw,
   Scissors,
   Sparkles,
   Trash2,
@@ -34,10 +35,11 @@ import {
   getAlbumPathLabel,
   isComicProjectAlbum,
   isSingleArtistAlbum,
+  skinKeyOf,
   writeStudioShotDrag,
 } from "@/data";
 import type { Album, Artwork, GalleryDoc, GalleryDocType, GalleryIconSize } from "@/data/types";
-import { pushToast, useCollection, useCommands, useSession, useTabs } from "@/state";
+import { pushToast, useCollection, useCommands, useSession, useTabs, useTestRun } from "@/state";
 import { downloadArtwork } from "@/ui/DownloadMenu";
 import { useContextMenu, useRegisterMenu, type MenuItem } from "@/ui/contextMenu";
 
@@ -135,6 +137,7 @@ export function WorkbenchIconGrid() {
   const openCreateDocDialog = useSession((s) => s.openCreateDocDialog);
 
   const isSingle = isSingleArtistAlbum(album);
+  const { testSet, busyKeys, redrawPreset, redraw, redrawMany } = useTestRun();
   const parentId = (album?.parentId || "").trim();
 
   // ---- 统一条目列表（显示顺序：目录 → 文档 → 图片） ----
@@ -794,6 +797,19 @@ export function WorkbenchIconGrid() {
         },
       ];
       if (multi) {
+        if (isSingle) {
+          const arts = list.filter((e): e is Extract<Entry, { kind: "art" }> => e.kind === "art").map((e) => e.art);
+          if (arts.length > 0) {
+            const allMissing = Boolean(testSet) && arts.every((a) => a.albumId !== testSet!.id);
+            items.push({
+              id: "regen-test-batch",
+              label: allMissing ? `生成 ${arts.length} 张测试图` : `重新生成 ${arts.length} 张测试图`,
+              hint: redrawPreset?.name,
+              icon: <RefreshCw size={14} />,
+              onSelect: () => void redrawMany(arts),
+            });
+          }
+        }
         items.push({
           id: "export-selected",
           label: `导出 ${describe(list)}`,
@@ -855,8 +871,23 @@ export function WorkbenchIconGrid() {
         );
       } else {
         const art = primary.art;
+        const canRegenTest = isSingle;
+        const missingInSet = Boolean(testSet && art.albumId !== testSet.id);
+        const busy = canRegenTest && busyKeys.has(skinKeyOf(art));
         items.push(
           { id: "to-studio", label: "发送到生图室", icon: <Sparkles size={14} />, onSelect: () => generateFrom(art) },
+          ...(canRegenTest
+            ? [
+                {
+                  id: "regen-test",
+                  label: busy ? "测试图生成中…" : missingInSet ? "生成测试图" : "重新生成测试图",
+                  hint: busy ? undefined : redrawPreset?.name,
+                  icon: <RefreshCw size={14} />,
+                  disabled: busy,
+                  onSelect: () => void redraw(art),
+                } satisfies MenuItem,
+              ]
+            : []),
           { id: "copy-artists", label: "复制画师串", icon: <Copy size={14} />, onSelect: () => void copyArtists(art) },
           { id: "copy-prompt", label: "复制 Prompt", icon: <Copy size={14} />, onSelect: () => void copyPrompt(art) },
           {
@@ -1071,6 +1102,22 @@ export function WorkbenchIconGrid() {
           >
             移动
           </button>
+          {isSingle && selArtIds.length > 0 && (
+            <button
+              type="button"
+              className="btn"
+              title={redrawPreset ? `使用「${redrawPreset.name}」` : undefined}
+              onClick={() => {
+                const arts = selEntries
+                  .filter((e): e is Extract<Entry, { kind: "art" }> => e.kind === "art")
+                  .map((e) => e.art);
+                if (arts.length === 1) void redraw(arts[0]);
+                else if (arts.length > 1) void redrawMany(arts);
+              }}
+            >
+              <RefreshCw size={13} /> 重新生成
+            </button>
+          )}
           <button type="button" className="btn" onClick={() => void exportEntriesBatch(toBatch(selEntries))}>
             <Download size={13} /> 导出
           </button>
@@ -1173,6 +1220,7 @@ export function WorkbenchIconGrid() {
               const it = e.art;
               const pageTag = `P${String(e.page).padStart(2, "0")}`;
               const capText = isSingle && it.artists?.[0] ? `artist:${it.artists[0]}` : it.name;
+              const isTestBusy = isSingle && busyKeys.has(skinKeyOf(it));
               const { key, ...rest } = tileProps(e);
               return (
                 <div key={key} {...rest}>
@@ -1185,6 +1233,7 @@ export function WorkbenchIconGrid() {
                       draggable={false}
                     />
                     <span className="wb-tile-page">{pageTag}</span>
+                    {isTestBusy && <span className="wb-tile-busy">生成中…</span>}
                     {checkbox(e)}
                   </div>
                   {renderCaption(e, capText, isSingle && it.artists?.[0] ? `${capText} · ${it.name}` : it.name)}

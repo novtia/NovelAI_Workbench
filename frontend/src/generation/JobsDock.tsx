@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { generationApi } from "@/api";
 import { isSingleArtistAlbum, jobIsActive, jobProgressText, queryKeys } from "@/data";
-import { closeStudioMenus, pushToast, useJobsQuery, useSession, useSettings, useStudioStore } from "@/state";
+import { closeStudioMenus, confirmDialog, pushToast, useJobsQuery, useSession, useSettings, useStudioStore } from "@/state";
 import { createLogger } from "@/lib/logger";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Album, Job } from "@/data/types";
@@ -28,6 +28,7 @@ export function JobsDock() {
   const setView = useSession((s) => s.setView);
   const jobsOpen = useStudioStore((s) => s.jobsOpen);
   const setJobsOpen = useStudioStore((s) => s.setJobsOpen);
+  const [clearing, setClearing] = useState(false);
   const jobs = jobsQ.data || [];
   const active = jobs.filter((j) => jobIsActive(j));
   const rows = active.length ? active : jobs.slice(-6).reverse();
@@ -82,7 +83,44 @@ export function JobsDock() {
         <span>后台</span>
       </button>
       <div className={`pop-panel jobs-pop${jobsOpen ? " open" : ""}`} id="act-jobs-pop" ref={popRef} onClick={(e) => e.stopPropagation()}>
-        <div className="pop-h">后台生图</div>
+        <div className="pop-h jobs-pop-h">
+          <span>后台生图</span>
+          {active.length > 0 && (
+            <button
+              type="button"
+              className="jobs-clear-btn"
+              disabled={clearing}
+              title="取消并移除所有排队中和进行中的任务"
+              onClick={async (e) => {
+                e.stopPropagation();
+                if (clearing) return;
+                const snapshot = active.slice();
+                if (!snapshot.length) return;
+                if (snapshot.length > 1) {
+                  const ok = await confirmDialog(`取消全部 ${snapshot.length} 个后台生图任务？排队中和进行中的任务都会被终止。`, {
+                    title: "全部删除",
+                    confirmText: "全部删除",
+                  });
+                  if (!ok) return;
+                }
+                setClearing(true);
+                try {
+                  log.info("cancel_all.click", { count: snapshot.length });
+                  const results = await Promise.allSettled(snapshot.map((j) => generationApi.cancelJob(j.id)));
+                  const okCount = results.filter((r) => r.status === "fulfilled").length;
+                  const failCount = results.length - okCount;
+                  await qc.invalidateQueries({ queryKey: queryKeys.jobs });
+                  if (failCount) pushToast(`已删除 ${okCount} 个任务，${failCount} 个失败`, "warn");
+                  else pushToast(`已删除全部 ${okCount} 个后台任务`, "ok");
+                } finally {
+                  setClearing(false);
+                }
+              }}
+            >
+              {clearing ? "删除中…" : "全部删除"}
+            </button>
+          )}
+        </div>
         <div className="jobs-pop-list" id="act-jobs-list">
           {!rows.length && <p className="jobs-pop-empty">没有后台任务</p>}
           {rows.map((job) => (

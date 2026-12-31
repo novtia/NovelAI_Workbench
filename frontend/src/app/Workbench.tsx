@@ -48,7 +48,6 @@ export function Workbench() {
   const themeMode = useSettings((s) => s.appearance.theme);
   const setSetting = useSettingsStore((s) => s.set);
   const isDark = resolveTheme(themeMode) === "dark";
-  const ThemeIcon = isDark ? NAV_ICONS.themeToLight : NAV_ICONS.themeToDark;
 
   function toggleTheme(e: MouseEvent<HTMLButtonElement>) {
     inkSwitchTheme(e.currentTarget, (theme) => flushSync(() => setSetting("appearance", "theme", theme)));
@@ -164,16 +163,20 @@ export function Workbench() {
               <JobsDock />
               {showBattery ? <QuotaBattery /> : null}
               <button
-                className="act-btn act-theme"
+                className={`act-btn act-theme${isDark ? " is-dark" : ""}`}
                 type="button"
                 title={isDark ? "切换到浅色（宣纸）" : "切换到深色（墨夜）"}
                 aria-label={isDark ? "切换到浅色模式" : "切换到深色模式"}
                 onClick={toggleTheme}
               >
-                <span className="glyph" aria-hidden="true">
-                  <ThemeIcon />
+                <span className="glyph theme-glyph" aria-hidden="true">
+                  <NAV_ICONS.themeToDark className="theme-ico-moon" />
+                  <NAV_ICONS.themeToLight className="theme-ico-sun" />
                 </span>
-                <span className="lab">{isDark ? "浅色" : "深色"}</span>
+                <span className="lab theme-lab">
+                  <span className="theme-lab-dark">深色</span>
+                  <span className="theme-lab-light">浅色</span>
+                </span>
               </button>
               <button
                 className={`act-btn${view === "settings" ? " active" : ""}`}
