@@ -10,6 +10,7 @@ import { ImageSettings } from "../components/ImageSettings";
 import { ModelRow } from "../components/ModelRow";
 import { ParamDock } from "../components/ParamDock";
 import { ParamSetPop } from "../components/ParamSetPop";
+import { PreciseRefSection } from "../components/PreciseRefSection";
 import { PromptCard } from "../components/PromptCard";
 import { SamplerPop } from "../components/SamplerPop";
 import { SplitHandle } from "../components/SplitHandle";
@@ -75,6 +76,7 @@ export function StudioSkeleton() {
             <PromptCard />
             <CharacterList />
             <I2iSection />
+            <PreciseRefSection />
             <ImageSettings />
           </div>
           <ParamDock />

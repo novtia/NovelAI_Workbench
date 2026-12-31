@@ -1,7 +1,7 @@
 import { createTabScopedStore } from "./scoped";
-import { defaultEnhanceOpts, defaultForm, defaultImportOpts, loadDraft, loadSelectedSet } from "@/data/studio";
+import { defaultEnhanceOpts, defaultForm, defaultImportOpts, loadDraft, loadSelectedSet, MAX_PRECISE_REFS } from "@/data/studio";
 import { getSettings } from "./settingsStore";
-import type { EditorMode, EnhanceOpts, I2iBase, StudioForm, StudioImportOpts, StudioPop, StudioShot } from "@/data/types";
+import type { EditorMode, EnhanceOpts, I2iBase, PreciseRef, StudioForm, StudioImportOpts, StudioPop, StudioShot } from "@/data/types";
 
 export type StudioDd = "model" | "mode" | "qtags" | "preset" | "";
 
@@ -14,6 +14,8 @@ export type StudioState = {
   i2iOpen: boolean;
   /** 图生图底图（可带蒙版）；有底图时「生成」走 img2img / infill。不进草稿。 */
   i2i: I2iBase | null;
+  /** V5 精确参考列表（按标签隔离，不进草稿或 ParamSet）。 */
+  references: PreciseRef[];
   enhance: EnhanceOpts;
   /** 全屏编辑器：null 表示关闭。 */
   editor: EditorMode | null;
@@ -53,6 +55,10 @@ export type StudioState = {
   setI2iOpen: (i2iOpen: boolean) => void;
   setI2i: (i2i: I2iBase | null) => void;
   patchI2i: (patch: Partial<I2iBase>) => void;
+  addRef: (ref: PreciseRef) => boolean;
+  patchRef: (id: string, patch: Partial<PreciseRef>) => void;
+  removeRef: (id: string) => void;
+  clearRefs: () => void;
   patchEnhance: (patch: Partial<EnhanceOpts>) => void;
   setEditor: (editor: EditorMode | null) => void;
   setDirecting: (directing: boolean) => void;
@@ -92,6 +98,7 @@ export const useStudioStore = createTabScopedStore<StudioState>((tabId) => (set,
   aiSettled: false,
   i2iOpen: false,
   i2i: null,
+  references: [],
   enhance: defaultEnhanceOpts(),
   editor: null,
   directing: false,
@@ -130,6 +137,18 @@ export const useStudioStore = createTabScopedStore<StudioState>((tabId) => (set,
   setI2iOpen: (i2iOpen) => set({ i2iOpen }),
   setI2i: (i2i) => set({ i2i }),
   patchI2i: (patch) => set((s) => (s.i2i ? { i2i: { ...s.i2i, ...patch } } : {})),
+  addRef: (ref) => {
+    if (get().references.length >= MAX_PRECISE_REFS) return false;
+    set((s) => ({ references: [...s.references, ref] }));
+    return true;
+  },
+  patchRef: (id, patch) =>
+    set((s) => {
+      if (!s.references.some((r) => r.id === id)) return {};
+      return { references: s.references.map((r) => (r.id === id ? { ...r, ...patch } : r)) };
+    }),
+  removeRef: (id) => set((s) => ({ references: s.references.filter((r) => r.id !== id) })),
+  clearRefs: () => set({ references: [] }),
   patchEnhance: (patch) => set((s) => ({ enhance: { ...s.enhance, ...patch } })),
   setEditor: (editor) => set({ editor }),
   setDirecting: (directing) => set({ directing }),

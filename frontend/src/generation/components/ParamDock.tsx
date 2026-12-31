@@ -1,4 +1,4 @@
-import { isMediumEffort, SAMPLER_LABEL } from "@/data/studio";
+import { hasActiveRefs, infillRefWarning, isMediumEffort, SAMPLER_LABEL } from "@/data/studio";
 import { accountLabel, costLabel, extraUsagePercent, extraUsageText, genLabel, formatTokenStatus } from "@/data";
 import { useShallow } from "zustand/react/shallow";
 import { openStudioPop, openTokenPop, useNaiStatusQuery, useStudioActions, useStudioEstimate, useStudioStore } from "@/state";
@@ -27,9 +27,12 @@ export function ParamDock() {
   const status = useNaiStatusQuery().data || null;
   // 增强面板开着时，生图按钮就是“增强图片”，点数跟着面板参数变。
   const enhancing = useStudioStore((s) => s.pop === "enhance");
+  const hasRefs = useStudioStore((s) => hasActiveRefs(s.references));
+  const hasMask = useStudioStore((s) => Boolean(s.i2i?.maskHash));
   const estimate = useStudioEstimate();
   const cost = estimate ? (enhancing ? estimate.enhance : estimate.generate) : null;
-  const medium = isMediumEffort(form);
+  const medium = isMediumEffort(form, hasRefs);
+  const infillBlocked = hasRefs && hasMask && !enhancing;
   const steps = medium ? 14 : form.steps;
   const sampler = medium ? "k_euler_ancestral" : form.sampler;
   const cfgRescale = medium ? 0 : form.cfgRescale;
@@ -225,8 +228,8 @@ export function ParamDock() {
         className={`gen${busy ? " busy" : ""}${enhancing ? " enhancing" : ""}`}
         type="button"
         onClick={() => void (enhancing ? enhanceCurrent() : generate())}
-        disabled={busy}
-        title={estimate ? "Anlas 为按官方公式的估算值" : undefined}
+        disabled={busy || infillBlocked}
+        title={infillBlocked ? infillRefWarning(form.model) : estimate ? "Anlas 为按官方公式的估算值" : undefined}
       >
         <span>{enhancing && !busy ? "增强图片" : genLabel(form.nSamples, busy, genProgress || (busy ? "排队中" : ""))}</span>
         <span className="cost">

@@ -9,6 +9,8 @@ import type {
   EnhanceOpts,
   GenderId,
   I2iBase,
+  PreciseRef,
+  PreciseRefType,
   StudioDownloadKind,
   StudioForm,
   StudioImportOpts,
@@ -44,7 +46,89 @@ export const MODEL_LABEL: Record<string, string> = {
 export const EFFORT_LABEL = { high: "通常", medium: "节约" } as const;
 export const MEDIUM_MODEL = "nai-diffusion-5-full-medium";
 
-export function isMediumEffort(form: { model?: string; effort?: string }) {
+/** 精确参考张数上限（对齐网页端/逆向 SDK 校验，非官方主文档声明上限）。 */
+export const MAX_PRECISE_REFS = 16;
+/** 每张精确参考图每张成图额外收取的 Anlas（含 Opus 免费首图）。 */
+export const PRECISE_REF_PRICE = 5;
+export const PRECISE_REF_LABEL: Record<PreciseRefType, string> = {
+  "character&style": "角色&画风",
+  character: "角色",
+  style: "画风",
+  outfit: "服装",
+};
+/** 分段滑块步进：保证 0.5（strength=1.0）精确落点；左段每格 0.005，右段每格 0.02。 */
+export const REF_SLIDER_STEP = 0.0025;
+
+export function defaultPreferSameOutfit(type: PreciseRefType): boolean {
+  return type === "character&style";
+}
+
+function makeRefId() {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `ref-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function defaultPreciseRef(
+  base: Pick<PreciseRef, "blobHash" | "url" | "width" | "height">,
+  type: PreciseRefType = "character&style",
+): PreciseRef {
+  return {
+    id: makeRefId(),
+    blobHash: base.blobHash.trim().toLowerCase(),
+    url: base.url,
+    width: base.width,
+    height: base.height,
+    type,
+    preferSameOutfit: defaultPreferSameOutfit(type),
+    strength: 1,
+    enabled: true,
+  };
+}
+
+export function activeRefs(refs?: PreciseRef[]): PreciseRef[] {
+  return (refs || []).filter((r) => r.enabled !== false);
+}
+
+export function hasActiveRefs(refs?: PreciseRef[]): boolean {
+  return activeRefs(refs).length > 0;
+}
+
+export function activeCharRefCount(refs?: PreciseRef[]): number {
+  return activeRefs(refs).filter((r) => r.type === "character" || r.type === "character&style").length;
+}
+
+export function activeRefPayload(refs?: PreciseRef[]) {
+  return activeRefs(refs).map((r) => ({
+    blobHash: r.blobHash.trim().toLowerCase(),
+    type: r.type,
+    preferSameOutfit: r.preferSameOutfit,
+    strength: r.strength,
+    enabled: true,
+  }));
+}
+
+export function refStrengthToSlider(strength: number): number {
+  if (!Number.isFinite(strength) || strength <= 0) return 0;
+  if (strength <= 1) return strength * 0.5;
+  if (strength >= 5) return 1;
+  return 0.5 + ((strength - 1) / 4) * 0.5;
+}
+
+export function sliderToRefStrength(t: number): number {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0.5));
+  if (clamped <= 0.5) return Math.round(clamped * 2 * 1000) / 1000;
+  return Math.round((1 + (clamped - 0.5) * 8) * 100) / 100;
+}
+
+export function infillRefWarning(model: string): string {
+  return String(model || "").includes("curated")
+    ? "当前 V5 精选模型的局部重绘尚未接入 V4.5 回退，暂不支持精确参考，请移除蒙版或禁用参考图"
+    : "V5 完整模型的局部重绘暂不支持精确参考，请移除蒙版或禁用参考图";
+}
+
+export function isMediumEffort(form: { model?: string; effort?: string }, hasRefs = false) {
+  if (hasRefs) return false;
   return form.model === "nai-diffusion-5-full" && form.effort === "medium";
 }
 

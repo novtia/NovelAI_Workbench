@@ -1,5 +1,5 @@
 import { copyText, stripMutedArtists, stripPromptGroups } from "@/data";
-import { isMediumEffort, QUALITY_LABEL, UC } from "@/data/studio";
+import { hasActiveRefs, isMediumEffort, QUALITY_LABEL, UC } from "@/data/studio";
 import { useShallow } from "zustand/react/shallow";
 import { pushToast, useStudioActions, useStudioStore } from "@/state";
 import { IconChevron, IconCopy, IconX } from "./icons";
@@ -12,7 +12,8 @@ export function PromptCard() {
   const setPromptTab = useStudioStore((s) => s.setPromptTab);
   const setOpenDd = useStudioStore((s) => s.setOpenDd);
   const patch = useStudioActions().patch;
-  const medium = isMediumEffort(form);
+  const hasRefs = useStudioStore((s) => hasActiveRefs(s.references));
+  const medium = isMediumEffort(form, hasRefs);
   const active = promptTab === "uc" ? form.uc : form.prompt;
 
   return (

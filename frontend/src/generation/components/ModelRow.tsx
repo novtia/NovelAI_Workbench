@@ -1,10 +1,12 @@
-import { isMediumEffort, MODE_LABEL, MODEL_LABEL } from "@/data/studio";
+import { hasActiveRefs, isMediumEffort, MODE_LABEL, MODEL_LABEL } from "@/data/studio";
 import { useShallow } from "zustand/react/shallow";
 import { openStudioPop, useParamSetsQuery, useStudioActions, useStudioStore } from "@/state";
 import { IconChevron, IconSpark } from "./icons";
 
 export function ModelRow() {
   const form = useStudioStore(useShallow((s) => ({ model: s.form.model, v5Mode: s.form.v5Mode, effort: s.form.effort })));
+  const hasRefs = useStudioStore((s) => hasActiveRefs(s.references));
+  const medium = isMediumEffort(form, hasRefs);
   const openDd = useStudioStore((s) => s.openDd);
   const currentSetId = useStudioStore((s) => s.currentSetId);
   const setOpenDd = useStudioStore((s) => s.setOpenDd);
@@ -33,10 +35,16 @@ export function ModelRow() {
             className="effort-toggle"
             title="节约模式使用蒸馏模型，固定 14 步和 Euler Ancestral，不发送负面提示，大约少用 42% 额度。引导仍可调。"
           >
-            <button type="button" className={isMediumEffort(form) ? "" : "on"} onClick={() => patch({ effort: "high" })}>
+            <button type="button" className={medium ? "" : "on"} onClick={() => patch({ effort: "high" })}>
               通常
             </button>
-            <button type="button" className={isMediumEffort(form) ? "on" : ""} onClick={() => patch({ effort: "medium" })}>
+            <button
+              type="button"
+              className={medium ? "on" : ""}
+              disabled={hasRefs}
+              title={hasRefs ? "精确参考仅支持通常力度（已恢复步数与负面词）" : undefined}
+              onClick={() => patch({ effort: "medium" })}
+            >
               节约
             </button>
           </div>

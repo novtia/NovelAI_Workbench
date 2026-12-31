@@ -1,8 +1,14 @@
 import { useEffect, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, galleryApi, generationApi } from "@/api";
+import { blobUrl } from "@/api/assets";
 import {
+  activeRefPayload,
+  activeRefs,
   artistLibraryNames,
+  defaultPreciseRef,
+  infillRefWarning,
+  MAX_PRECISE_REFS,
   expandFormulas,
   findFormulas,
   formulaItems,
@@ -77,8 +83,9 @@ const log = createLogger("studio");
 const notified = new Set<string>();
 const trackedJobs = new Set<string>();
 let draftTimer = 0;
-/** 最近一次拖进来的图片文件；元数据弹窗里点「图生图」时拿它当底图。 */
+/** 最近一次拖进来的图片文件或应用内预览图；元数据弹窗里点「图生图 / 精确参考」时使用。 */
 let lastDropped: File | null = null;
+let lastDroppedShot: StudioShot | null = null;
 
 /** 设置里可以关掉草稿自动保存。 */
 function saveDraft() {
@@ -471,9 +478,15 @@ export function useStudioEstimate() {
   const effort = useStudioStore((s) => s.form.effort);
   const nSamples = useStudioStore((s) => s.form.nSamples);
   const i2iStrength = useStudioStore((s) => (s.i2i ? (s.i2i.maskHash ? s.i2i.inpaintStrength : s.i2i.strength) : null));
+  const hasI2i = useStudioStore((s) => Boolean(s.i2i));
+  const hasMask = useStudioStore((s) => Boolean(s.i2i?.maskHash));
+  const refCount = useStudioStore((s) => s.references.filter((r) => r.enabled !== false).length);
   const enhance = useStudioStore((s) => s.enhance);
-  const opus = Boolean(useNaiStatusQuery().data?.subscription?.opus);
+  const sub = useNaiStatusQuery().data?.subscription;
+  const opus = Boolean(sub?.opus);
+  const usageNegative = Boolean(sub?.usageNegative);
   return useEstimateQuery({
+    kind: hasI2i ? (hasMask ? "infill" : "img2img") : "generate",
     width: curW || width,
     height: curH || height,
     steps,
@@ -487,7 +500,9 @@ export function useStudioEstimate() {
     genHeight: height,
     genSamples: nSamples,
     genStrength: i2iStrength,
+    refCount: hasMask ? 0 : refCount,
     opus,
+    usageNegative,
   }).data;
 }
 
@@ -593,6 +608,12 @@ export function useStudioActions() {
     saveDraft();
     // 有底图就走图生图；底图带蒙版就走局部重绘。
     const i2i = store.i2i;
+    const enabledRefs = activeRefs(store.references);
+    if (enabledRefs.length > 0 && i2i?.maskHash) {
+      if (chain) stopLoop();
+      pushToast(infillRefWarning(form.model), "warn");
+      return;
+    }
     const formulas = [form.prompt, ...form.characters.map((c) => c.prompt || "")].flatMap((text) => findFormulas(text));
     const hasFormula = formulas.length > 0;
     let sendForm = form;
@@ -626,7 +647,11 @@ export function useStudioActions() {
       if (missing.length) pushToast(`画师库为空，公式未展开：${[...new Set(missing)].join(" ")}`, "warn");
       sendForm = { ...form, prompt: main.text, characters: chars.map(({ c, r }) => ({ ...c, prompt: r.text })) };
     }
-    const jobId = await submitStudioJob(i2i ? i2iJobPayload(sendForm, i2i) : formToPayload(sendForm), tabId);
+    const body: Record<string, unknown> = i2i ? i2iJobPayload(sendForm, i2i) : formToPayload(sendForm);
+    if (enabledRefs.length > 0 && !i2i?.maskHash) {
+      body.references = activeRefPayload(store.references);
+    }
+    const jobId = await submitStudioJob(body, tabId);
     if (!jobId) {
       if (loopRun?.tabId === tabId) stopLoop();
       return;
@@ -953,6 +978,101 @@ export function useStudioActions() {
     store.setI2i(null);
   }
 
+  function addRefFromShot(shot?: StudioShot | null) {
+    const cur = shot || requireShot();
+    if (!cur?.blobHash) return false;
+    const added = store.addRef(
+      defaultPreciseRef({
+        blobHash: cur.blobHash,
+        url: cur.url || cur.thumbUrl || blobUrl(cur.blobHash),
+        width: cur.width || 0,
+        height: cur.height || 0,
+      }),
+    );
+    if (!added) {
+      pushToast(`最多 ${MAX_PRECISE_REFS} 张精确参考`, "warn");
+      return false;
+    }
+    return true;
+  }
+
+  async function addRefFromFile(file: File) {
+    if (!isImageFile(file)) {
+      pushToast("只能用图片作参考图", "warn");
+      return false;
+    }
+    if (store.references.length >= MAX_PRECISE_REFS) {
+      pushToast(`最多 ${MAX_PRECISE_REFS} 张精确参考`, "warn");
+      return false;
+    }
+    const tabId = currentTabId();
+    try {
+      const up = await generationApi.uploadBlob(file);
+      let added = false;
+      runInTab(tabId, () => {
+        added = useStudioStore.getState().addRef(
+          defaultPreciseRef({
+            blobHash: up.blobHash,
+            url: up.url,
+            width: up.width || 0,
+            height: up.height || 0,
+          }),
+        );
+      });
+      if (!added) {
+        pushToast(`最多 ${MAX_PRECISE_REFS} 张精确参考`, "warn");
+        return false;
+      }
+      return true;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "上传失败", "warn");
+      return false;
+    }
+  }
+
+  async function replaceRefFromFile(id: string, file: File) {
+    if (!isImageFile(file)) {
+      pushToast("只能用图片作参考图", "warn");
+      return false;
+    }
+    const tabId = currentTabId();
+    try {
+      const up = await generationApi.uploadBlob(file);
+      let replaced = false;
+      runInTab(tabId, () => {
+        const s = useStudioStore.getState();
+        if (!s.references.some((r) => r.id === id)) return;
+        s.patchRef(id, {
+          blobHash: up.blobHash.trim().toLowerCase(),
+          url: up.url,
+          width: up.width || 0,
+          height: up.height || 0,
+        });
+        replaced = true;
+      });
+      return replaced;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "上传失败", "warn");
+      return false;
+    }
+  }
+
+  async function addRefFromDropped() {
+    let ok = false;
+    if (lastDroppedShot?.blobHash) {
+      ok = addRefFromShot(lastDroppedShot);
+    } else if (lastDropped) {
+      ok = await addRefFromFile(lastDropped);
+    } else {
+      pushToast("没有可用的图片", "warn");
+      return;
+    }
+    if (ok) {
+      closeMetaDialog();
+      pushToast("已加入精确参考", "ok");
+    }
+  }
+
   /** 打开编辑器；没有底图时先拿当前预览图当底图。 */
   function openEditor(mode: EditorMode) {
     if (store.busy) return;
@@ -1016,6 +1136,10 @@ export function useStudioActions() {
     setI2iFromFile,
     setI2iFromDropped,
     clearI2i,
+    addRefFromShot,
+    addRefFromFile,
+    replaceRefFromFile,
+    addRefFromDropped,
     openEditor,
     saveEditor,
     showShot,
@@ -1033,10 +1157,13 @@ async function openDroppedShot(shot: StudioShotDrag) {
     name: shot.name || stored?.name,
   });
   if (file) {
-    await openDroppedImages([file], stored?.meta);
+    await openDroppedImages([file], stored?.meta, stored || null);
     return;
   }
   if (stored && hasImportableMeta(stored.meta)) {
+    // 显式清空上一个文件，避免弹窗内点「精确参考 / 图生图」串入无关图片。
+    lastDropped = null;
+    lastDroppedShot = stored;
     useSession.getState().setView("studio");
     const s = useStudioStore.getState();
     if (s.metaUrl) URL.revokeObjectURL(s.metaUrl);
@@ -1053,7 +1180,7 @@ async function openDroppedShot(shot: StudioShotDrag) {
   pushToast("无法读取这张图", "warn");
 }
 
-async function openDroppedImages(files: File[], fallbackMeta?: Record<string, unknown>) {
+async function openDroppedImages(files: File[], fallbackMeta?: Record<string, unknown>, sourceShot?: StudioShot | null) {
   const images = [...(files || [])].filter((f) => isImageFile(f));
   if (!images.length) {
     pushToast("没有可读取的图片", "warn");
@@ -1061,6 +1188,7 @@ async function openDroppedImages(files: File[], fallbackMeta?: Record<string, un
   }
   const file = images[0];
   lastDropped = file;
+  lastDroppedShot = sourceShot || null;
   if (images.length > 1) pushToast("已取第一张图", "ok");
   useSession.getState().setView("studio");
   const s = useStudioStore.getState();

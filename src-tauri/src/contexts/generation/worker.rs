@@ -114,7 +114,7 @@ async fn run_upscale(
         return Err(NaiError::new(400, "无法读取底图").into());
     };
     let (acct, _) = svc
-        .pick_account(|_, _| upscale_need(src_w as i64, src_h as i64))
+        .pick_account(|_, _, _| upscale_need(src_w as i64, src_h as i64))
         .await?;
     let factor = upscale_factor(body);
     svc.emit(json!({"type": "preview", "id": job_id, "text": "放大中", "sample": 0}));
@@ -252,7 +252,7 @@ async fn run_inner(
     log.debug("run_inner.pick_account.start", json!({"jobId": job_id, "kind": kind}));
     svc.emit(json!({"type": "preview", "id": job_id, "text": "选择账号中", "sample": 0}));
     let (acct, bump) = svc
-        .pick_account(|opus, bump| account_need(&payload, opus, bump))
+        .pick_account(|opus, usage_negative, bump| account_need(&payload, opus, usage_negative, bump))
         .await?;
     log.debug(
         "run_inner.pick_account.ok",

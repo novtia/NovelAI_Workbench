@@ -42,12 +42,26 @@ fn add(conn: &Connection, hash: &str, slot: &Slot, owner: &str) -> Res<()> {
     Ok(())
 }
 
-/// 生图请求里用到的底图 / 蒙版。
+/// 生图请求里用到的底图 / 蒙版 / 精确参考图（保序去重）。
 pub fn input_hashes(request: &Value) -> Vec<String> {
-    ["imageHash", "maskHash"]
-        .iter()
-        .filter_map(|k| hash_of(get(request, k)))
-        .collect()
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |v: &Value| {
+        if let Some(h) = hash_of(v) {
+            if seen.insert(h.clone()) {
+                out.push(h);
+            }
+        }
+    };
+    for k in ["imageHash", "maskHash"] {
+        push(get(request, k));
+    }
+    if let Some(refs) = get(request, "references").as_array() {
+        for r in refs {
+            push(get(r, "blobHash"));
+        }
+    }
+    out
 }
 
 /// 任务结果条目在哪个桶：条目自己记了 `bucket` 就用它，否则按任务来源推断。
@@ -391,4 +405,31 @@ pub fn sync_files(store: &EventStore, blobs: &BlobStore, apply: bool) -> Res<Fil
     }
     blobs.prune_dirs();
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn input_hashes_includes_deduped_reference_hashes() {
+        let img = "A".repeat(64);
+        let ref1 = "b".repeat(64);
+        let ref2 = "C".repeat(64);
+        let req = json!({
+            "imageHash": img,
+            "maskHash": "invalid",
+            "references": [
+                { "blobHash": ref1 },
+                { "blobHash": img.to_lowercase() },
+                { "blobHash": format!("  {ref2}  ") },
+                { "blobHash": "short" }
+            ]
+        });
+        assert_eq!(
+            input_hashes(&req),
+            vec!["a".repeat(64), "b".repeat(64), "c".repeat(64)]
+        );
+    }
 }

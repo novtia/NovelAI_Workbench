@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { agentApi } from "@/api/agent";
 import { generationApi } from "@/api";
 import {
+  activeRefs,
   applySizeToForm,
   defaultChar,
   formToPayload,
@@ -240,12 +241,18 @@ export async function handleStudioRpc(payload: StudioRpcPayload): Promise<Record
   }
 
   if (payload.action === "generate") {
-    const form = useStudioStore.forTab(tabId).getState().form;
-    const req = formToPayload(form);
+    const state = useStudioStore.forTab(tabId).getState();
+    const ignoredReferenceCount = activeRefs(state.references).length;
+    const req = formToPayload(state.form);
     const job = await generationApi.submitJob(req);
     if (job?.id) setJobTab(job.id, tabId);
-    pushToast("智能体已提交生图室任务");
-    return { tabId, submitted: true, jobId: job?.id || "" };
+    pushToast(
+      ignoredReferenceCount > 0
+        ? "智能体已提交生图室任务（暂未携带当前精确参考）"
+        : "智能体已提交生图室任务",
+      ignoredReferenceCount > 0 ? "warn" : undefined,
+    );
+    return { tabId, submitted: true, jobId: job?.id || "", ignoredReferenceCount };
   }
 
   throw new Error(`未知生图室操作: ${payload.action}`);

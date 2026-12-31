@@ -1,13 +1,13 @@
 import { memo } from "react";
 import { inferGender } from "@/data";
-import { isMediumEffort } from "@/data/studio";
+import { hasActiveRefs, isMediumEffort } from "@/data/studio";
 import { useStudioActions, useStudioStore } from "@/state";
 import type { Character } from "@/data/types";
 import { GenderSvg, IconCheck, IconDown, IconTrash, IconUp } from "./icons";
 import { PromptWell, TokenBar } from "./PromptWell";
 
 export const CharacterCard = memo(function CharacterCard({ ch, index }: { ch: Character; index: number }) {
-  const medium = useStudioStore((s) => isMediumEffort(s.form));
+  const medium = useStudioStore((s) => isMediumEffort(s.form, hasActiveRefs(s.references)));
   const tab = useStudioStore((s) => s.charTabs[index] || "prompt");
   const setCharTab = useStudioStore((s) => s.setCharTab);
   const { patch, mutateChar } = useStudioActions();

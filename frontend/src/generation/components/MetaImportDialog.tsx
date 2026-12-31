@@ -11,7 +11,7 @@ export function MetaImportDialog() {
   const metaForm = useStudioStore((s) => s.metaForm);
   const importOpts = useStudioStore((s) => s.importOpts);
   const setImportOpts = useStudioStore((s) => s.setImportOpts);
-  const { importMeta, soon, setI2iFromDropped } = useStudioActions();
+  const { importMeta, soon, setI2iFromDropped, addRefFromDropped } = useStudioActions();
   const ref = useRef<HTMLDialogElement>(null);
   const ok = metaStatus === "ok" && Boolean(metaForm);
 
@@ -54,7 +54,7 @@ export function MetaImportDialog() {
         <button type="button" onClick={() => soon("Vibe Transfer 暂未接入")}>
           Vibe Transfer
         </button>
-        <button type="button" onClick={() => soon("精确参考暂未接入")}>
+        <button type="button" onClick={() => void addRefFromDropped()}>
           精确参考
         </button>
       </div>

@@ -351,4 +351,29 @@ export type EditorMode = "draw" | "mask";
 export type JobKind = "generate" | "img2img" | "variation" | "infill" | "enhance" | "upscale";
 
 /** 工具栏按钮旁边显示的 Anlas 估算（后端 /api/nai/estimate）。 */
-export type AnlasEstimate = { generate: number; variation: number; upscale: number; enhance: number; upscaleScale: number; estimated: boolean };
+export type AnlasEstimate = {
+  generate: number;
+  variation: number;
+  upscale: number;
+  enhance: number;
+  upscaleScale: number;
+  refSurcharge?: number;
+  estimated: boolean;
+};
+
+export type PreciseRefType = "character&style" | "character" | "style" | "outfit";
+
+/** 精确参考条目（图片已上传至后端 Bucket::Inputs，仅存哈希与预览地址）。 */
+export type PreciseRef = {
+  id: string;
+  blobHash: string;
+  url: string;
+  width: number;
+  height: number;
+  type: PreciseRefType;
+  /** 仅 character / character&style 生效：character 默认 false，character&style 默认 true。 */
+  preferSameOutfit: boolean;
+  /** V5 滑块 0..5（1.0 居中），数字输入支持负值与 >5。 */
+  strength: number;
+  enabled: boolean;
+};

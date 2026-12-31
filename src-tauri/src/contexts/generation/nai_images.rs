@@ -9,6 +9,177 @@ use image::imageops::{self, FilterType};
 use image::{DynamicImage, GrayImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use serde_json::{json, Value};
 use std::io::{Cursor, Read};
+use std::sync::OnceLock;
+
+const STEALTH_MAGIC: &[u8; 15] = b"stealth_pngcomp";
+const STEALTH_MAX_PIXELS: u64 = 0x100_0000;
+const DIRECTOR_TARGET_PIXELS: u32 = 1_048_576;
+
+/// V5 精确参考的 97 个 1MP 分辨率桶（对齐网页端 `DIRECTOR_BUCKETS`）。
+pub fn director_buckets() -> &'static Vec<(u32, u32)> {
+    static BUCKETS: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
+    BUCKETS.get_or_init(|| {
+        let mut portrait = Vec::new();
+        let mut h = 4096u32;
+        while h >= 1024 {
+            let w = (DIRECTOR_TARGET_PIXELS / (h * 64)) * 64;
+            portrait.push((w, h));
+            if h == 1024 {
+                break;
+            }
+            h -= 64;
+        }
+        let mut all = portrait.clone();
+        for &(w, h) in portrait[..portrait.len() - 1].iter().rev() {
+            all.push((h, w));
+        }
+        all
+    })
+}
+
+pub fn closest_director_bucket(w: u32, h: u32) -> (u32, u32) {
+    let log_aspect = (w.max(1) as f64 / h.max(1) as f64).ln();
+    director_buckets()
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            let da = (log_aspect - (a.0 as f64 / a.1 as f64).ln()).abs();
+            let db = (log_aspect - (b.0 as f64 / b.1 as f64).ln()).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or((1024, 1024))
+}
+
+/// 清除 NovelAI 写在 PNG alpha 最低位里的 `stealth_pngcomp` 隐写元数据（列主序 + MSB-first）。
+/// 仅处理带 alpha 通道且像素数在 `[120, 16MP]` 内的 PNG；其他格式或未命中时返回 `None`。
+pub fn strip_stealth_metadata(raw: &[u8]) -> Option<Vec<u8>> {
+    if !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let img = decode(raw).ok()?;
+    if !img.color().has_alpha() {
+        return None;
+    }
+    let (w, h) = (img.width(), img.height());
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels < (STEALTH_MAGIC.len() as u64 * 8) || pixels > STEALTH_MAX_PIXELS {
+        return None;
+    }
+    let mut rgba = img.to_rgba8();
+    let mut header = [0u8; 15];
+    let mut bit_idx = 0usize;
+    'outer: for x in 0..w {
+        for y in 0..h {
+            let a = rgba.get_pixel(x, y)[3];
+            header[bit_idx / 8] = (header[bit_idx / 8] << 1) | (a & 1);
+            bit_idx += 1;
+            if bit_idx == STEALTH_MAGIC.len() * 8 {
+                break 'outer;
+            }
+        }
+    }
+    if &header != STEALTH_MAGIC {
+        return None;
+    }
+    for p in rgba.pixels_mut() {
+        if p[3] == 254 {
+            p[3] = 255;
+        } else if p[3] == 1 {
+            p[3] = 0;
+        }
+    }
+    Some(encode_png(&DynamicImage::ImageRgba8(rgba)))
+}
+
+/// 按 V5 网页端规则将参考图缩放并居中裁剪到最接近的 1MP 分辨率桶，输出 PNG base64。
+/// 无 alpha 通道的图保持 RGB PNG 编码，避免 base64 体积无谓膨胀。
+pub fn prepare_director_ref_b64(raw: &[u8]) -> NaiRes<String> {
+    let stripped = strip_stealth_metadata(raw);
+    let bytes = stripped.as_deref().unwrap_or(raw);
+    let img = decode(bytes).map_err(|_| NaiError::new(400, "无法读取参考图"))?;
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let (bw, bh) = closest_director_bucket(w, h);
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    if is_png && (w, h) == (bw, bh) {
+        return Ok(STANDARD.encode(bytes));
+    }
+    let has_alpha = img.color().has_alpha();
+    let scale = (bw as f64 / w as f64).max(bh as f64 / h as f64);
+    let rw = ((w as f64 * scale) + 0.5).floor().max(bw as f64) as u32;
+    let rh = ((h as f64 * scale) + 0.5).floor().max(bh as f64) as u32;
+    let left = (rw - bw) / 2;
+    let top = (rh - bh) / 2;
+    let png = if has_alpha {
+        let mut rgba = img.to_rgba8();
+        if (w, h) != (rw, rh) {
+            rgba = imageops::resize(&rgba, rw, rh, FilterType::Lanczos3);
+        }
+        let cropped = imageops::crop_imm(&rgba, left, top, bw, bh).to_image();
+        encode_png(&DynamicImage::ImageRgba8(cropped))
+    } else {
+        let mut rgb = img.to_rgb8();
+        if (w, h) != (rw, rh) {
+            rgb = imageops::resize(&rgb, rw, rh, FilterType::Lanczos3);
+        }
+        let cropped = imageops::crop_imm(&rgb, left, top, bw, bh).to_image();
+        encode_png(&DynamicImage::ImageRgb8(cropped))
+    };
+    Ok(STANDARD.encode(png))
+}
+
+pub fn infill_ref_error(model: &str) -> NaiError {
+    if model.contains("curated") {
+        NaiError::new(
+            400,
+            "当前 V5 精选模型的局部重绘尚未接入 V4.5 回退，暂不支持精确参考，请移除蒙版或禁用参考图",
+        )
+    } else {
+        NaiError::new(
+            400,
+            "V5 完整模型的局部重绘暂不支持精确参考，请移除蒙版或禁用参考图",
+        )
+    }
+}
+
+/// 将精确参考 5 个等长平行数组写入 `payload["parameters"]`，并作为唯一写入点记录轻量 `meta["references"]`。
+pub fn attach_references(
+    payload: &mut Value,
+    meta: &mut Value,
+    refs: &[PreciseRefSpec],
+    images: &[Vec<u8>],
+) -> NaiRes<()> {
+    if refs.is_empty() {
+        return Ok(());
+    }
+    if refs.len() != images.len() {
+        return Err(NaiError::new(500, "参考图数量与数据不匹配"));
+    }
+    let mut b64_images = Vec::with_capacity(refs.len());
+    let mut descriptions = Vec::with_capacity(refs.len());
+    let mut info_extracted = Vec::with_capacity(refs.len());
+    let mut strengths = Vec::with_capacity(refs.len());
+    let mut secondary = Vec::with_capacity(refs.len());
+    let mut meta_refs = Vec::with_capacity(refs.len());
+    for (spec, bytes) in refs.iter().zip(images.iter()) {
+        b64_images.push(json!(prepare_director_ref_b64(bytes)?));
+        descriptions.push(json!({
+            "caption": { "base_caption": spec.base_caption(), "char_captions": [] },
+            "legacy_uc": false,
+        }));
+        info_extracted.push(json!(1.0));
+        strengths.push(num_f(spec.strength));
+        secondary.push(json!(0));
+        meta_refs.push(spec.to_meta_json());
+    }
+    let params = &mut payload["parameters"];
+    params["director_reference_images"] = Value::Array(b64_images);
+    params["director_reference_descriptions"] = Value::Array(descriptions);
+    params["director_reference_information_extracted"] = Value::Array(info_extracted);
+    params["director_reference_strength_values"] = Value::Array(strengths);
+    params["director_reference_secondary_strength_values"] = Value::Array(secondary);
+    meta["references"] = Value::Array(meta_refs);
+    Ok(())
+}
 
 fn decode(data: &[u8]) -> Result<DynamicImage, ()> {
     image::load_from_memory(data).map_err(|_| ())
@@ -225,6 +396,10 @@ pub fn build_image_payload(
     if kind == "infill" && mask_bytes.is_none() {
         return Err(NaiError::new(400, "局部重绘需要蒙版"));
     }
+    if kind == "infill" && !parse_references(body)?.is_empty() {
+        let model_str = get(body, "model").as_str().unwrap_or(FULL_MODEL);
+        return Err(infill_ref_error(model_str));
+    }
     let mut src = flatten_rgb(image_bytes, "底图")?;
     let mut work = body.clone();
     let mut enh: Option<EnhanceParams> = None;
@@ -329,4 +504,136 @@ pub fn build_image_payload(
         }
     }
     Ok((payload, meta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn director_buckets_count_and_crop_preserves_rgb() {
+        let buckets = director_buckets();
+        assert_eq!(buckets.len(), 97);
+        assert!(buckets.contains(&(1024, 1024)));
+        let (bw, bh) = closest_director_bucket(1600, 900);
+        let src = DynamicImage::ImageRgb8(RgbImage::from_pixel(1600, 900, Rgb([20, 40, 60])));
+        let b64 = prepare_director_ref_b64(&encode_png(&src)).unwrap();
+        let out_bytes = STANDARD.decode(b64).unwrap();
+        let out = decode(&out_bytes).unwrap();
+        assert_eq!((out.width(), out.height()), (bw, bh));
+        assert!(!out.color().has_alpha());
+    }
+
+    #[test]
+    fn strip_stealth_metadata_clears_column_major_msb_first() {
+        let mut rgba = RgbaImage::from_pixel(16, 16, Rgba([10, 20, 30, 255]));
+        let mut idx = 0usize;
+        for x in 0..16 {
+            for y in 0..16 {
+                if idx < STEALTH_MAGIC.len() * 8 {
+                    let bit = (STEALTH_MAGIC[idx / 8] >> (7 - (idx % 8))) & 1;
+                    rgba.put_pixel(x, y, Rgba([10, 20, 30, if bit == 1 { 255 } else { 254 }]));
+                    idx += 1;
+                }
+            }
+        }
+        let png = encode_png(&DynamicImage::ImageRgba8(rgba));
+        let cleaned = strip_stealth_metadata(&png).expect("should detect stealth magic");
+        let after = decode(&cleaned).unwrap().to_rgba8();
+        assert!(after.pixels().all(|p| p[3] == 255));
+        assert!(strip_stealth_metadata(&cleaned).is_none());
+
+        // 1x1 小图与无 alpha PNG 直接跳过
+        let tiny = encode_png(&DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            1,
+            1,
+            Rgba([0, 0, 0, 254]),
+        )));
+        assert!(strip_stealth_metadata(&tiny).is_none());
+        let rgb = encode_png(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+            16,
+            16,
+            Rgb([0, 0, 0]),
+        )));
+        assert!(strip_stealth_metadata(&rgb).is_none());
+    }
+
+    #[test]
+    fn attach_references_writes_parallel_arrays_and_meta() {
+        let h = "a".repeat(64);
+        let img = encode_png(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+            1024,
+            1024,
+            Rgb([1, 2, 3]),
+        )));
+        let specs = vec![
+            PreciseRefSpec {
+                blob_hash: h.clone(),
+                ref_type: "character".into(),
+                prefer_same_outfit: true,
+                strength: 1.5,
+            },
+            PreciseRefSpec {
+                blob_hash: h.clone(),
+                ref_type: "outfit".into(),
+                prefer_same_outfit: false,
+                strength: -0.25,
+            },
+        ];
+        let mut payload = json!({ "parameters": {} });
+        let mut meta = json!({});
+        attach_references(&mut payload, &mut meta, &specs, &[img.clone(), img]).unwrap();
+        let params = &payload["parameters"];
+        assert_eq!(params["director_reference_images"].as_array().unwrap().len(), 2);
+        assert_eq!(params["director_reference_information_extracted"], json!([1.0, 1.0]));
+        assert_eq!(params["director_reference_strength_values"], json!([1.5, -0.25]));
+        assert_eq!(params["director_reference_secondary_strength_values"], json!([0, 0]));
+        assert_eq!(
+            params["director_reference_descriptions"][0]["caption"]["base_caption"],
+            "character_mainoutfit"
+        );
+        assert_eq!(
+            params["director_reference_descriptions"][1]["caption"]["base_caption"],
+            "costume"
+        );
+        assert_eq!(meta["references"].as_array().unwrap().len(), 2);
+        assert!(meta["references"][0].get("image").is_none());
+    }
+
+    #[test]
+    fn infill_rejects_references_with_model_specific_message() {
+        let h = "a".repeat(64);
+        let png = encode_png(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+            64,
+            64,
+            Rgb([0, 0, 0]),
+        )));
+        let full_err = build_image_payload(
+            &json!({
+                "kind": "infill",
+                "prompt": "1girl",
+                "model": FULL_MODEL,
+                "references": [{ "blobHash": h }]
+            }),
+            &png,
+            Some(&png),
+        )
+        .unwrap_err();
+        assert_eq!(full_err.status, 400);
+        assert!(full_err.message.contains("完整"));
+
+        let cur_err = build_image_payload(
+            &json!({
+                "kind": "infill",
+                "prompt": "1girl",
+                "model": CURATED_MODEL,
+                "references": [{ "blobHash": h }]
+            }),
+            &png,
+            Some(&png),
+        )
+        .unwrap_err();
+        assert_eq!(cur_err.status, 400);
+        assert!(cur_err.message.contains("精选"));
+    }
 }

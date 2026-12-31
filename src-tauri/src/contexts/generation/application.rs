@@ -192,11 +192,11 @@ impl GenerationService {
     }
 
     /// 按顺序挑第一个能干这件事的账号：开着、开关允许、点数够。
-    /// `need(opus, bump)` 返回 (会不会动用免费额度, 要花多少点数)；`bump` 表示把请求推出免费范围。
+    /// `need(opus, usage_negative, bump)` 返回 (会不会动用免费额度, 要花多少点数)；`bump` 表示把请求推出免费范围。
     /// 账号关了免费额度、开着点数，而这次本来会走免费时，返回的第二项为 true，调用方要把请求推出免费范围。
     pub async fn pick_account(
         &self,
-        need: impl Fn(bool, bool) -> (bool, i64),
+        need: impl Fn(bool, bool, bool) -> (bool, i64),
     ) -> Result<(Account, bool), NaiError> {
         let list = self.accounts.list();
         if !list.iter().any(Account::usable) {
@@ -234,8 +234,9 @@ impl GenerationService {
                 continue;
             }
             let opus = truthy(get(sub, "opus"));
+            let usage_negative = truthy(get(sub, "usageNegative"));
             let anlas = to_int(get(sub, "anlas")).unwrap_or(0);
-            let (mut free, mut points) = need(opus, false);
+            let (mut free, mut points) = need(opus, usage_negative, false);
             let mut bump = false;
             if free && !acct.use_free {
                 if !acct.use_points {
@@ -244,7 +245,7 @@ impl GenerationService {
                 }
                 // 只用点数：把请求推出免费范围，让它按点数计费
                 bump = true;
-                (free, points) = need(opus, true);
+                (free, points) = need(opus, usage_negative, true);
             }
             if free && !acct.use_free {
                 why.push(format!("「{}」已关闭免费额度，而这次生图会用到", acct.name));
@@ -481,6 +482,33 @@ impl GenerationService {
         }
         data.insert("kind".into(), json!(kind));
         let mut data_v = Value::Object(data);
+        if kind == "infill" {
+            let refs = parse_references(&data_v)
+                .map_err(|e| DomainError::new(e.message, e.status))?;
+            if !refs.is_empty() {
+                let model = get(&data_v, "model").as_str().unwrap_or(FULL_MODEL);
+                let err = super::nai_images::infill_ref_error(model);
+                return Err(DomainError::new(err.message, err.status));
+            }
+            if let Some(o) = data_v.as_object_mut() {
+                o.remove("references");
+            }
+        } else if refs_enabled_for_kind(&kind) {
+            let refs = parse_references(&data_v)
+                .map_err(|e| DomainError::new(e.message, e.status))?;
+            if let Some(o) = data_v.as_object_mut() {
+                if refs.is_empty() {
+                    o.remove("references");
+                } else {
+                    o.insert(
+                        "references".into(),
+                        Value::Array(refs.iter().map(PreciseRefSpec::to_normalized_json).collect()),
+                    );
+                }
+            }
+        } else if let Some(o) = data_v.as_object_mut() {
+            o.remove("references");
+        }
         let mut size: Option<(i64, i64)> = None;
         if kind != "generate" {
             size = Some(self.validate_image_job(&kind, &mut data_v)?);
@@ -609,8 +637,21 @@ impl GenerationService {
         Ok(plan_size(kind, data, width, height))
     }
 
-    /// 图生图的底图和蒙版归这个任务所有：从别的桶复制一份到 inputs。
+    /// 图生图的底图、蒙版及精确参考图归这个任务所有：从别的桶复制一份到 inputs。
     fn own_inputs(&self, data: &Value) -> Res<()> {
+        let copy_one = |hash: &str, missing_msg: &str| -> Res<()> {
+            if hash.is_empty() {
+                return Ok(());
+            }
+            if !self
+                .k
+                .blobs
+                .copy_into(&Slot::image(Bucket::Inputs), hash)?
+            {
+                return Err(DomainError::new(missing_msg, 404));
+            }
+            Ok(())
+        };
         for key in ["imageHash", "maskHash"] {
             let v = get(data, key);
             let hash = if truthy(v) {
@@ -618,15 +659,17 @@ impl GenerationService {
             } else {
                 String::new()
             };
-            if hash.is_empty() {
-                continue;
-            }
-            if !self
-                .k
-                .blobs
-                .copy_into(&Slot::image(Bucket::Inputs), &hash)?
-            {
-                return Err(DomainError::new("底图不存在，请重新选择", 404));
+            copy_one(&hash, "底图不存在，请重新选择")?;
+        }
+        if let Some(refs) = get(data, "references").as_array() {
+            for r in refs {
+                let v = get(r, "blobHash");
+                let hash = if truthy(v) {
+                    py_str(v).trim().to_lowercase()
+                } else {
+                    String::new()
+                };
+                copy_one(&hash, "参考图不存在，请重新选择")?;
             }
         }
         Ok(())
@@ -730,7 +773,7 @@ impl GenerationService {
         Ok(n)
     }
 
-    /// 按任务类型构造发给 NovelAI 的请求；图片和蒙版从 blob 读取。
+    /// 按任务类型构造发给 NovelAI 的请求；图片、蒙版与精确参考图从 blob 读取。
     pub fn prepare_request(&self, body: &Value) -> NaiRes<(Value, Value)> {
         let kind = {
             let v = get(body, "kind");
@@ -740,34 +783,52 @@ impl GenerationService {
                 "generate".into()
             }
         };
-        if kind == "generate" {
-            return build_payload(body);
-        }
-        let hash_of = |key: &str| {
-            let v = get(body, key);
-            if truthy(v) {
-                py_str(v)
-            } else {
-                String::new()
+        let (mut payload, mut meta) = if kind == "generate" {
+            build_payload(body)?
+        } else {
+            let hash_of = |key: &str| {
+                let v = get(body, key);
+                if truthy(v) {
+                    py_str(v)
+                } else {
+                    String::new()
+                }
+            };
+            let image = self
+                .k
+                .blobs
+                .get(&hash_of("imageHash"))
+                .filter(|d| !d.is_empty())
+                .ok_or_else(|| NaiError::new(404, "底图已不存在"))?;
+            let mut mask = None;
+            if kind == "infill" {
+                mask = Some(
+                    self.k
+                        .blobs
+                        .get(&hash_of("maskHash"))
+                        .filter(|d| !d.is_empty())
+                        .ok_or_else(|| NaiError::new(404, "蒙版已不存在"))?,
+                );
             }
+            super::nai_images::build_image_payload(body, &image, mask.as_deref())?
         };
-        let image = self
-            .k
-            .blobs
-            .get(&hash_of("imageHash"))
-            .filter(|d| !d.is_empty())
-            .ok_or_else(|| NaiError::new(404, "底图已不存在"))?;
-        let mut mask = None;
-        if kind == "infill" {
-            mask = Some(
-                self.k
-                    .blobs
-                    .get(&hash_of("maskHash"))
-                    .filter(|d| !d.is_empty())
-                    .ok_or_else(|| NaiError::new(404, "蒙版已不存在"))?,
-            );
+        if refs_enabled_for_kind(&kind) {
+            let refs = parse_references(body)?;
+            if !refs.is_empty() {
+                let mut raw_images = Vec::with_capacity(refs.len());
+                for r in &refs {
+                    let bytes = self
+                        .k
+                        .blobs
+                        .get(&r.blob_hash)
+                        .filter(|d| !d.is_empty())
+                        .ok_or_else(|| NaiError::new(404, "参考图已不存在"))?;
+                    raw_images.push(bytes);
+                }
+                super::nai_images::attach_references(&mut payload, &mut meta, &refs, &raw_images)?;
+            }
         }
-        super::nai_images::build_image_payload(body, &image, mask.as_deref())
+        Ok((payload, meta))
     }
 
     /// 前端上传的底图 / 蒙版：统一转成 PNG 后入库。
@@ -986,7 +1047,10 @@ impl GenerationService {
                 .map(str::trim)
                 .unwrap_or("");
             if !payload_prompt.is_empty() {
-                return Ok(Some((id, Value::Object(job.payload))));
+                // 剥离精确参考，防止 Agent reuse_job_id="latest" 在不知情情况下重复携带并多扣参考费。
+                let mut payload = job.payload;
+                payload.remove("references");
+                return Ok(Some((id, Value::Object(payload))));
             }
             let meta_prompt = job
                 .meta
@@ -995,7 +1059,9 @@ impl GenerationService {
                 .map(str::trim)
                 .unwrap_or("");
             if !meta_prompt.is_empty() {
-                return Ok(Some((id, Value::Object(job.meta))));
+                let mut meta = job.meta;
+                meta.remove("references");
+                return Ok(Some((id, Value::Object(meta))));
             }
         }
         Ok(None)
